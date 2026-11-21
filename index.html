@@ -18,7 +18,7 @@
         <div class="sep"></div>
         <div class="segmented" id="layoutSwitch">
           <button class="seg-btn active" data-layout="split" title="Split View: Plan + 3D + Live Section (1)">Split</button>
-          <button class="seg-btn" data-layout="plan" title="Plan Bubble Diagram (2)">Plan</button>
+          <button class="seg-btn" data-layout="plan" title="Plan Massing Diagram (2)">Plan</button>
           <button class="seg-btn" data-layout="3d" title="3D Site &amp; Earthwork (3)">3D</button>
           <button class="seg-btn" data-layout="section" title="Live Section View (4)">Section</button>
         </div>
@@ -28,6 +28,7 @@
           <button class="seg-btn" data-tool="terrain" title="Grade Terrain: Flatten, Lift or Dig with Retaining Walls (P)">Pad</button>
           <button class="seg-btn" data-tool="ramp" title="Draw Parametric Ramp Border (K)">Ramp</button>
           <button class="seg-btn" data-tool="stair" title="Draw Parametric Stair Border (J)">Stair</button>
+          <button class="seg-btn" data-tool="tree" title="Tree Placer Tool (T)">Tree</button>
           <button class="seg-btn" data-tool="water" title="Draw Waterways &amp; Place Water Nodes (H)">Water</button>
           <button class="seg-btn" data-tool="section" title="Draw or move Section Clipping Plane on Plan (C)">Section</button>
           <button class="seg-btn" data-tool="dimension" title="Measure distance &amp; elevation across Plan, 3D, Section (D)">Dim</button>
@@ -73,7 +74,7 @@
           <span>Click or drag a space onto the site</span>
         </div>
         <div class="bar-group">
-          <button class="btn" id="btnAddCustomBubble" title="Create a custom space bubble">+ Custom</button>
+          <button class="btn" id="btnAddCustomBubble" title="Create a custom space mass">+ Custom</button>
           <div class="sep"></div>
           <span style="font-size:10.5px;color:var(--ink-muted);">Sort:</span>
           <div class="segmented" id="dockSortSwitch">
@@ -95,7 +96,7 @@
           <canvas class="vp-canvas" id="planCanvas"></canvas>
           <div class="vp-hud">
             <div class="vp-tag">
-              <span>Plan · Bubble Diagram</span>
+              <span>Plan · Massing Diagram</span>
               <span style="color:var(--ink-muted);font-weight:400;">Stretch edges (area-locked) · Rotate · Drag near to merge keywords</span>
             </div>
             <div class="vp-controls">
@@ -113,6 +114,15 @@
             <div class="segmented" id="terrainShapeSwitch">
               <button type="button" class="seg-btn active" data-shape="rect">Rectangle</button>
               <button type="button" class="seg-btn" data-shape="poly">Polygon</button>
+            </div>
+            <div id="treeDrawControls" style="display:none;align-items:center;gap:4px;">
+              <select id="selTreeKind" class="hud-select">
+                <option value="canopy" selected>Canopy Tree</option>
+                <option value="conifer">Conifer</option>
+                <option value="palm">Palm / Fern</option>
+                <option value="shrub">Shrub Cluster</option>
+              </select>
+              <label style="font-size:10px;color:var(--ink-muted);display:inline-flex;align-items:center;gap:3px;">R <input type="number" id="inTreeDrawRadius" step="0.2" min="0.5" max="10" value="3.4" style="width:44px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;background:var(--surface);color:var(--ink);font-size:10px;" />m</label>
             </div>
             <div id="waterDrawControls" style="display:none;align-items:center;gap:4px;">
               <div class="segmented" id="waterModeSwitch">
@@ -136,6 +146,19 @@
             </div>
             <span id="planDrawHint" style="color:var(--ink-muted);font-size:10.5px;"></span>
           </div>
+          <div class="north-popover" id="northRotatePopover" style="display:none;">
+            <div class="row-between">
+              <strong style="font-size:10.5px;">Rotate Plan View</strong>
+              <span id="lblPlanRotVal" style="font-family:var(--mono);font-size:10.5px;color:var(--ink-muted);">0°</span>
+            </div>
+            <input type="range" id="rngPlanRotate" min="-180" max="180" step="1" value="0" />
+            <div class="bar-group" style="justify-content:space-between;">
+              <button type="button" class="btn subtle" data-prot="-15" style="padding:2px 6px;">-15°</button>
+              <button type="button" class="btn subtle" data-prot="15" style="padding:2px 6px;">+15°</button>
+              <button type="button" class="btn subtle" id="btnPlanRotAlignSec" style="padding:2px 6px;">Align Sec</button>
+              <button type="button" class="btn subtle" id="btnPlanRotReset" style="padding:2px 6px;">Reset</button>
+            </div>
+          </div>
           <div class="vp-bottom-hud">
             <div class="vp-readout" id="cursorReadout">X: 0.0 m · Y: 0.0 m · Ground Z: — m</div>
           </div>
@@ -150,15 +173,16 @@
           <div class="vp-hud">
             <div class="vp-tag">
               <span>3D Site &amp; Earthwork</span>
-              <span id="vp3dOrbitHint" style="color:var(--ink-muted);font-weight:400;">Click space to orbit around it &amp; edit XYZ</span>
+              <span id="vp3dOrbitHint" style="color:var(--ink-muted);font-weight:400;">RMB Orbit · MMB Pan · LMB Select / Box</span>
             </div>
             <div class="vp-controls">
               <button class="vp-btn active" id="btn3dSnapToggle" title="Toggle 3D Magnetic Snap (S · Hold Alt to bypass)">Snap</button>
-              <button class="vp-btn" id="btn3dBoxSelect" title="3D Rectangle Box Select (U · or Shift+Drag anytime · L→R Window / R→L Crossing)">Box</button>
-              <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground (T)">X-Ray</button>
+              <button class="vp-btn" id="btn3dBoxSelect" title="3D Rectangle Box Select Mode (U · LMB drag also selects anytime)">Box</button>
+              <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground">X-Ray</button>
               <button class="vp-btn active" id="btn3dClipToggle" title="Toggle 3D Clipping Plane (Shift+C)">Clip</button>
               <button class="vp-btn active" id="btn3dClipCapToggle" title="Fill / Poché Cut Objects on Clipping Plane">Fill Cut</button>
-              <button class="vp-btn" id="btn3dOpaqueToggle" title="Toggle Opaque vs Transparent Space Bubbles">Opaque</button>
+              <button class="vp-btn" id="btn3dOpaqueToggle" title="Toggle Opaque vs Transparent Masses, Ramps &amp; Stairs">Opaque</button>
+              <button class="vp-btn active" id="btn3dLabelsToggle" title="Toggle 3D Space Name Labels ON/OFF">Names</button>
               <button class="vp-btn" id="btn3dFit" title="Fit 3D Site (F)">Fit</button>
             </div>
           </div>
@@ -231,7 +255,7 @@
             </button>
             <button class="modal-action" id="actExportPlanSvg">
               <strong>Export Plan SVG</strong>
-              <span>Vector bubble diagram &amp; site</span>
+              <span>Vector massing diagram &amp; site</span>
             </button>
             <button class="modal-action" id="actExportSectionSvg" style="grid-column:span 2;">
               <strong>Export Section SVG</strong>
@@ -271,6 +295,7 @@
               <div class="shortcut-row"><span>Select / Box Select</span><span class="kbd">V (U in 3D / Shift)</span></div>
               <div class="shortcut-row"><span>Pad / Grade Terrain</span><span class="kbd">P</span></div>
               <div class="shortcut-row"><span>Parametric Ramp / Stair</span><span class="kbd">K / J</span></div>
+              <div class="shortcut-row"><span>Tree Placer Tool</span><span class="kbd">T</span></div>
               <div class="shortcut-row"><span>Waterways &amp; Water Nodes</span><span class="kbd">H</span></div>
               <div class="shortcut-row"><span>Rainwater / Sun Overlay</span><span class="kbd">W / O</span></div>
               <div class="shortcut-row"><span>Box Select Window / Cross</span><span class="kbd">L→R / R→L Drag</span></div>
@@ -284,7 +309,7 @@
               <div class="shortcut-row"><span>Toggle rectangle dims</span><span class="kbd">R</span></div>
               <div class="shortcut-row"><span>Split / Plan / 3D / Section</span><span class="kbd">1 – 4</span></div>
               <div class="shortcut-row"><span>Fit Site across views</span><span class="kbd">F</span></div>
-              <div class="shortcut-row"><span>Translucent Ground (3D)</span><span class="kbd">T</span></div>
+              <div class="shortcut-row"><span>Slider fine step / wheel</span><span class="kbd">Shift+Drag / Wheel</span></div>
               <div class="shortcut-row"><span>Net / +32% Gross area</span><span class="kbd">N</span></div>
               <div class="shortcut-row"><span>Dark / Light mode</span><span class="kbd">M</span></div>
               <div class="shortcut-row"><span>Inspector / Program bar</span><span class="kbd">I / B</span></div>
@@ -311,11 +336,11 @@
     </div>
   </div>
 
-  <!-- Centered Custom Space Bubble Modal -->
+  <!-- Centered Custom Space Mass Modal -->
   <div class="modal-backdrop" id="customBubbleModal" role="dialog" aria-modal="true" aria-labelledby="customBubbleModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <span class="modal-title" id="customBubbleModalTitle">Create Custom Space Bubble</span>
+        <span class="modal-title" id="customBubbleModalTitle">Create Custom Space Mass</span>
         <button class="btn subtle" id="btnCloseCustomModal" type="button" style="padding:2px 8px;">Close</button>
       </div>
       <form class="modal-body" id="customBubbleForm">
@@ -377,7 +402,7 @@
         </div>
         <div class="row-between" style="justify-content:flex-end;gap:8px;padding-top:4px;">
           <button class="btn subtle" type="button" id="btnCancelCustomModal">Cancel</button>
-          <button class="btn active" type="submit">Create &amp; Place Bubble</button>
+          <button class="btn active" type="submit">Create &amp; Place Mass</button>
         </div>
       </form>
     </div>
@@ -395,6 +420,7 @@
   <script src="program-data.js"></script>
   <script src="engine-earthwork.js"></script>
   <script src="engine-site-tools.js"></script>
+  <script src="iterations/index.js"></script>
   <script src="view-plan.js"></script>
   <script src="view-3d.js"></script>
   <script src="view-section.js"></script>

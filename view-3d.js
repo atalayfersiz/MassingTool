@@ -37,6 +37,7 @@
       this.orbit.dampingFactor = 0.08;
       this.orbit.target.set(cx, cz, -cy);
       this.orbit.maxPolarAngle = Math.PI * 0.495;
+      this.orbit.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
       this.orbit.update();
 
       this.transform = new THREE.TransformControls(this.camera, this.renderer.domElement);
@@ -53,7 +54,8 @@
       this.transformOrig = null;
       this.dimDraft = null;
       this.pointerDownPos = null;
-      this._pendingOrbitFocus = false;
+      this._selectionPivot = null;
+      this._rmbOrbit = null;
       this._lastOrbitSelKey = '';
       this._lastPivotPos = null;
       this._syncedTerrainVersion = -1;
@@ -64,14 +66,17 @@
       this.volumeGroups = new Map();
       this.terrainModGroups = new Map();
       this.circGroups = new Map();
+      this.placedTreeGroups = new Map();
       this.terrainModPickers = [];
       this.circPickers = [];
+      this.placedTreePickers = [];
       this.activeCircLiftEnd = null;
       this.circEndProxy = new THREE.Object3D();
       this.earthworkGroup = new THREE.Group();
       this.terrainCutPatchGroup = new THREE.Group();
       this.terrainModGroup = new THREE.Group();
       this.circulationGroup = new THREE.Group();
+      this.placedTreesGroup = new THREE.Group();
       this.snapGuideGroup = new THREE.Group();
       this.rainGroup = new THREE.Group();
       this.waterSystemGroup = new THREE.Group();
@@ -86,6 +91,7 @@
       this._ewSig = '';
       this._modSig = '';
       this._circSig = '';
+      this._treeSig = '';
       this._rainSig = '';
       this._waterSig = '';
       this._clipCapSig = '';
@@ -101,6 +107,7 @@
       this.scene.add(this.terrainCutPatchGroup);
       this.scene.add(this.terrainModGroup);
       this.scene.add(this.circulationGroup);
+      this.scene.add(this.placedTreesGroup);
       this.scene.add(this.clipCapGroup);
       this.scene.add(this.earthworkGroup);
       this.scene.add(this.snapGuideGroup);
@@ -172,18 +179,7 @@
         }
       }
 
-      const indices = [];
-      for (let iy = 0; iy < ny - 1; iy++) {
-        for (let ix = 0; ix < nx - 1; ix++) {
-          const a = iy * nx + ix;
-          const b = a + 1;
-          const c = (iy + 1) * nx + ix + 1;
-          const d = (iy + 1) * nx + ix;
-          indices.push(a, b, c, a, c, d);
-        }
-      }
-
-      this._baseTerrainIndices = new Uint32Array(indices);
+      this._baseTerrainIndices = this._buildAdaptiveTerrainIndices(hf.z, null);
       const geom = new THREE.BufferGeometry();
       geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
@@ -219,18 +215,21 @@
       }
       this.scene.add(this.contoursGroup);
 
-      // Site Boundary in 3D
+      // Site Boundary Projected onto Terrain (draped polyline + vertical visibility curtain)
       this.boundaryGroup = new THREE.Group();
       this.boundaryMat = new THREE.LineBasicMaterial({
         color: 0x22201d,
         clippingPlanes: this.activeClipPlanes
       });
-      if (this.site.siteBoundary && this.site.siteBoundary.length > 2) {
-        const pts = this.site.siteBoundary.map(p => this.toThree(p[0], p[1], p[2] + 0.16));
-        pts.push(pts[0].clone());
-        const g = new THREE.BufferGeometry().setFromPoints(pts);
-        this.boundaryGroup.add(new THREE.Line(g, this.boundaryMat));
-      }
+      this.boundaryRibbonMat = new THREE.MeshBasicMaterial({
+        color: 0x22201d,
+        transparent: true,
+        opacity: 0.36,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        clippingPlanes: this.activeClipPlanes
+      });
+      this._rebuildProjectedBoundary();
       this.scene.add(this.boundaryGroup);
 
       // Roads & Waterways in 3D
@@ -406,6 +405,82 @@
       this._appliedRenderMode = mode;
     }
 
+    _buildAdaptiveTerrainIndices(zArr, cellMarked) {
+      const hf = this.site.heightfield;
+      const nx = hf.nx;
+      const ny = hf.ny;
+      const nCellsX = nx - 1;
+      const nCellsY = ny - 1;
+      const indices = [];
+      for (let iy = 0; iy < nCellsY; iy++) {
+        const cRow = iy * nCellsX;
+        const vRow = iy * nx;
+        const nRow = (iy + 1) * nx;
+        for (let ix = 0; ix < nCellsX; ix++) {
+          if (cellMarked && cellMarked[cRow + ix]) continue;
+          const a = vRow + ix;
+          const b = a + 1;
+          const c = nRow + ix + 1;
+          const d = nRow + ix;
+          const diffAC = Math.abs(zArr[a] - zArr[c]);
+          const diffBD = Math.abs(zArr[b] - zArr[d]);
+          if (diffBD < diffAC) {
+            indices.push(a, b, d, b, c, d);
+          } else {
+            indices.push(a, b, c, a, c, d);
+          }
+        }
+      }
+      return new Uint32Array(indices);
+    }
+
+    _rebuildProjectedBoundary() {
+      if (!this.boundaryGroup) return;
+      while (this.boundaryGroup.children.length) {
+        const ch = this.boundaryGroup.children.pop();
+        if (ch.geometry) ch.geometry.dispose();
+      }
+      const bnd = this.site.siteBoundary;
+      if (!bnd || bnd.length < 3) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const dense = [];
+      const n = bnd.length;
+      for (let i = 0; i < n; i++) {
+        const a = bnd[i];
+        const b = bnd[(i + 1) % n];
+        const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        const steps = Math.max(1, Math.ceil(segLen / 1.0));
+        for (let k = 0; k < steps; k++) {
+          const t = k / steps;
+          const wx = a[0] + (b[0] - a[0]) * t;
+          const wy = a[1] + (b[1] - a[1]) * t;
+          const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wx, wy) : eng.getGroundZ(wx, wy);
+          dense.push({ x: wx, y: wy, z: gz });
+        }
+      }
+      if (dense.length < 3) return;
+      dense.push({ ...dense[0] });
+
+      const topPts = dense.map(p => this.toThree(p.x, p.y, p.z + 0.30));
+      this.boundaryGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(topPts), this.boundaryMat));
+
+      const ribPos = [];
+      for (let i = 0; i < dense.length - 1; i++) {
+        const p0 = dense[i], p1 = dense[i + 1];
+        const yB0 = p0.z - this.zDatum - 0.12;
+        const yT0 = p0.z - this.zDatum + 0.34;
+        const yB1 = p1.z - this.zDatum - 0.12;
+        const yT1 = p1.z - this.zDatum + 0.34;
+        ribPos.push(
+          p0.x, yB0, -p0.y, p1.x, yB1, -p1.y, p1.x, yT1, -p1.y,
+          p0.x, yB0, -p0.y, p1.x, yT1, -p1.y, p0.x, yT0, -p0.y
+        );
+      }
+      const rGeom = new THREE.BufferGeometry();
+      rGeom.setAttribute('position', new THREE.Float32BufferAttribute(ribPos, 3));
+      this.boundaryGroup.add(new THREE.Mesh(rGeom, this.boundaryRibbonMat));
+    }
+
     _applyLayerColors(state, isDark) {
       if (!this.api.getLayerColor) return;
       const cContour = this.api.getLayerColor('contours');
@@ -414,9 +489,12 @@
       const cWater = this.api.getLayerColor('waterways');
       const cBldg = this.api.getLayerColor('buildings');
       const cTrees = this.api.getLayerColor('trees');
+      const cTerrain = this.api.getLayerColor('terrain');
       const cSec = this.api.getLayerColor('sectionLine');
+      if (this.terrainMat && cTerrain) this.terrainMat.color.set(cTerrain);
       if (this.contourMat && cContour) this.contourMat.color.set(cContour);
       if (this.boundaryMat && cBoundary) this.boundaryMat.color.set(cBoundary);
+      if (this.boundaryRibbonMat && cBoundary) this.boundaryRibbonMat.color.set(cBoundary);
       if (this.roadMat && cRoads) this.roadMat.color.set(cRoads);
       if (this.waterMat && cWater) this.waterMat.color.set(cWater);
       if (this.bldgMat && cBldg) this.bldgMat.color.set(cBldg);
@@ -428,44 +506,85 @@
     }
 
     _getSelectionPivot3D(state) {
-      if (!state || !state.selectedIds || state.selectedIds.length === 0) return null;
+      if (!state) return null;
       const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
       let minX = Infinity, maxX = -Infinity;
       let minY = Infinity, maxY = -Infinity;
       let minZ = Infinity, maxZ = -Infinity;
       let count = 0;
-      let primaryVol = null;
+      let primaryLabel = '';
 
-      for (const id of state.selectedIds) {
-        const vol = this.api.getVolume(id);
-        if (!vol) continue;
-        if (!primaryVol) primaryVol = vol;
-        count++;
-        const dims = eng.getEffectiveDims(vol, state.useGross);
-        const roof = eng.getRoofSpec(vol);
-        const apexRise = eng.getRoofApexRise(dims, roof);
-        const totalH = dims.totalHeight + apexRise;
-        const cx = vol.x;
-        const cy = vol.zBase + totalH * 0.5 - this.zDatum;
-        const cz = -vol.y;
-        const c = Math.abs(Math.cos(vol.rot || 0));
-        const s = Math.abs(Math.sin(vol.rot || 0));
-        const hw = dims.w * 0.5 * c + dims.d * 0.5 * s;
-        const hh = totalH * 0.5;
-        const hd = dims.w * 0.5 * s + dims.d * 0.5 * c;
+      const expandBox = (cx, cy, cz, hw, hh, hd) => {
         if (cx - hw < minX) minX = cx - hw;
         if (cx + hw > maxX) maxX = cx + hw;
         if (cy - hh < minY) minY = cy - hh;
         if (cy + hh > maxY) maxY = cy + hh;
         if (cz - hd < minZ) minZ = cz - hd;
         if (cz + hd > maxZ) maxZ = cz + hd;
+        count++;
+      };
+
+      const ms = state.multiSelected || {};
+      const volIds = (ms.volumes && ms.volumes.length) ? ms.volumes : (state.selectedIds || []);
+      for (const id of volIds) {
+        const vol = this.api.getVolume(id);
+        if (!vol) continue;
+        if (!primaryLabel) primaryLabel = `${vol.ref || vol.id} ${vol.short}`;
+        const dims = eng.getEffectiveDims(vol, state.useGross);
+        const roof = eng.getRoofSpec(vol);
+        const totalH = dims.totalHeight + eng.getRoofApexRise(dims, roof);
+        const c = Math.abs(Math.cos(vol.rot || 0));
+        const s = Math.abs(Math.sin(vol.rot || 0));
+        expandBox(
+          vol.x, vol.zBase + totalH * 0.5 - this.zDatum, -vol.y,
+          dims.w * 0.5 * c + dims.d * 0.5 * s, totalH * 0.5, dims.w * 0.5 * s + dims.d * 0.5 * c
+        );
       }
+
+      const sel = state.selectedItem;
+      const padIds = (ms.terrain && ms.terrain.length) ? ms.terrain : (sel && sel.kind === 'terrain' ? [sel.id] : []);
+      for (const id of padIds) {
+        const mod = (state.terrainMods || []).find(m => m.id === id);
+        if (!mod || !mod.pts || !mod.pts.length) continue;
+        if (!primaryLabel) primaryLabel = mod.name || 'Terrain Pad';
+        const ew = siteTools.computeTerrainModEarthwork(mod);
+        const pz = mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ;
+        expandBox(ew.cx, pz - this.zDatum, -ew.cy, (ew.maxX - ew.minX) * 0.5, 1.5, (ew.maxY - ew.minY) * 0.5);
+      }
+
+      const circIds = (ms.circulation && ms.circulation.length) ? ms.circulation : (sel && sel.kind === 'circulation' ? [sel.id] : []);
+      for (const id of circIds) {
+        const circ = (state.circulations || []).find(c => c.id === id);
+        if (!circ) continue;
+        if (!primaryLabel) primaryLabel = circ.name || circ.kind;
+        const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
+        expandBox(circ.x, (prof.minZ + prof.maxZ) * 0.5 - this.zDatum, -circ.y, circ.length * 0.5, 1.5, circ.width * 0.5);
+      }
+
+      const treeIds = (ms.tree && ms.tree.length) ? ms.tree : (sel && sel.kind === 'tree' ? [sel.id] : []);
+      for (const id of treeIds) {
+        const tr = (state.placedTrees || []).find(t => t.id === id);
+        if (!tr) continue;
+        if (!primaryLabel) primaryLabel = tr.name || 'Tree';
+        expandBox(tr.x, tr.z + tr.height * 0.4 - this.zDatum, -tr.y, tr.radius, tr.height * 0.4, tr.radius);
+      }
+
+      const wnIds = (ms.waternode && ms.waternode.length) ? ms.waternode : (sel && sel.kind === 'waternode' ? [sel.id] : []);
+      for (const id of wnIds) {
+        const wn = (state.waterNodes || []).find(n => n.id === id);
+        if (!wn) continue;
+        if (!primaryLabel) primaryLabel = wn.name || wn.kind;
+        const gz = eng.getGroundZ(wn.x, wn.y);
+        expandBox(wn.x, gz - this.zDatum + 0.6, -wn.y, 2, 1, 2);
+      }
+
       if (count === 0) return null;
       return {
         pivot: new THREE.Vector3((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5),
         radius: Math.max(4, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.5),
         count,
-        primaryVol
+        primaryLabel
       };
     }
 
@@ -529,11 +648,11 @@
 
       const cutouts = eng.getActiveCircCutouts ? eng.getActiveCircCutouts() : [];
       if (cutouts.length === 0) {
-        if (this._terrainIndexFiltered && this._baseTerrainIndices) {
-          this.terrainMesh.geometry.setIndex(new THREE.Uint32BufferAttribute(this._baseTerrainIndices, 1));
-          this._terrainIndexFiltered = false;
-        }
+        const adaptive = this._buildAdaptiveTerrainIndices(zArr, null);
+        this.terrainMesh.geometry.setIndex(new THREE.Uint32BufferAttribute(adaptive, 1));
+        this._terrainIndexFiltered = true;
         this.terrainMesh.geometry.computeVertexNormals();
+        this._rebuildProjectedBoundary();
         return;
       }
 
@@ -557,22 +676,11 @@
         }
       }
 
-      const filteredIndices = [];
-      for (let iy = 0; iy < nCellsY; iy++) {
-        const cRow = iy * nCellsX;
-        const vRow = iy * nx;
-        for (let ix = 0; ix < nCellsX; ix++) {
-          if (cellMarked[cRow + ix]) continue;
-          const a = vRow + ix;
-          const b = a + 1;
-          const c = (iy + 1) * nx + ix + 1;
-          const d = (iy + 1) * nx + ix;
-          filteredIndices.push(a, b, c, a, c, d);
-        }
-      }
-      this.terrainMesh.geometry.setIndex(filteredIndices);
+      const filteredIndices = this._buildAdaptiveTerrainIndices(zArr, cellMarked);
+      this.terrainMesh.geometry.setIndex(new THREE.Uint32BufferAttribute(filteredIndices, 1));
       this._terrainIndexFiltered = true;
       this.terrainMesh.geometry.computeVertexNormals();
+      this._rebuildProjectedBoundary();
 
       const clipHalfPlane = (poly, fn, sign) => {
         const out = [];
@@ -811,6 +919,18 @@
               endPt: this.activeCircLiftEnd.end === 'start' ? prof.startPt : prof.endPt,
               autoTerrainZ: circ.autoTerrainZ
             } : null;
+          } else if (obj && obj.userData.itemKind === 'tree') {
+            const tr = (state.placedTrees || []).find(t => t.id === obj.userData.itemId);
+            this.transformOrig = tr ? {
+              itemKind: 'tree',
+              itemId: tr.id,
+              origX: tr.x,
+              origY: tr.y,
+              origZ: tr.z,
+              origPosX: obj.position.x,
+              origPosY: obj.position.y,
+              origPosZ: obj.position.z
+            } : null;
           } else if (obj && obj.userData.itemKind === 'circulation') {
             const circ = (state.circulations || []).find(c => c.id === obj.userData.itemId);
             this.transformOrig = circ ? {
@@ -843,7 +963,6 @@
           this.transformOrig = null;
           this._clearSnapGuides();
           this.syncFromState();
-          this.focusSelection();
         }
       });
 
@@ -853,6 +972,16 @@
         const state = this.api.getState();
         const eng = window.GROUNDWORK_ENGINE;
         const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+        if (this.transformOrig.itemKind === 'tree') {
+          const wp = this.fromThree(grp.position);
+          this.api.updatePlacedTree(this.transformOrig.itemId, {
+            x: Math.round(wp.x * 100) / 100,
+            y: Math.round(wp.y * 100) / 100,
+            z: Math.round(wp.z * 100) / 100
+          }, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
+          return;
+        }
 
         if (this.transformOrig.itemKind === 'circ-end-lift') {
           const dy = grp.position.y - this.transformOrig.origProxyY;
@@ -1022,13 +1151,33 @@
 
       const dom = this.renderer.domElement;
       const boxEl = document.getElementById('marquee3dBox');
+      dom.addEventListener('contextmenu', (e) => e.preventDefault());
 
-      // Capture-phase 3D Window (L->R) & Crossing (R->L) Box Selection
+      // Capture-phase: RMB Revit-style pivot orbit (non-jumping) & LMB Rhino Select/Window-Crossing Box
       dom.addEventListener('pointerdown', (e) => {
         const state = this.api.getState();
+        if (e.button === 2 && this._selectionPivot && !this.isTransforming && !this.transform.axis) {
+          e.stopPropagation();
+          const pivot = this._selectionPivot.clone();
+          const camOff = new THREE.Vector3().subVectors(this.camera.position, pivot);
+          const tgtOff = new THREE.Vector3().subVectors(this.orbit.target, pivot);
+          const viewDir = new THREE.Vector3().subVectors(this.orbit.target, this.camera.position).normalize();
+          const rightVec = new THREE.Vector3().crossVectors(viewDir, new THREE.Vector3(0, 1, 0));
+          if (rightVec.lengthSq() < 1e-6) rightVec.set(1, 0, 0);
+          else rightVec.normalize();
+          this._rmbOrbit = {
+            startX: e.clientX,
+            startY: e.clientY,
+            pivot,
+            camOff,
+            tgtOff,
+            rightVec
+          };
+          this.orbit.enabled = false;
+          return;
+        }
         if (
           e.button === 0 &&
-          (this.boxSelectMode || e.shiftKey) &&
           !this.isTransforming &&
           !this.transform.axis &&
           state.tool === 'select'
@@ -1047,6 +1196,27 @@
       }, { capture: true });
 
       dom.addEventListener('pointermove', (e) => {
+        if (this._rmbOrbit) {
+          e.stopPropagation();
+          const dx = e.clientX - this._rmbOrbit.startX;
+          const dy = e.clientY - this._rmbOrbit.startY;
+          const yaw = -dx * 0.0065;
+          const rawPitch = -dy * 0.0065;
+          const c0 = this._rmbOrbit.camOff;
+          const curElev = Math.atan2(c0.y, Math.max(0.1, Math.hypot(c0.x, c0.z)));
+          const maxUp = Math.min(Math.PI * 0.47, 1.46);
+          const minDown = 0.06;
+          const clampedNext = Math.max(minDown, Math.min(maxUp, curElev - rawPitch));
+          const pitchDelta = curElev - clampedNext;
+          const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+          const qPitch = new THREE.Quaternion().setFromAxisAngle(this._rmbOrbit.rightVec, pitchDelta);
+          const q = qYaw.multiply(qPitch);
+          this.camera.position.copy(this._rmbOrbit.pivot).add(c0.clone().applyQuaternion(q));
+          this.orbit.target.copy(this._rmbOrbit.pivot).add(this._rmbOrbit.tgtOff.clone().applyQuaternion(q));
+          this.camera.lookAt(this.orbit.target);
+          this._needsRender = true;
+          return;
+        }
         if (this._boxDrag) {
           const dist = Math.hypot(e.clientX - this._boxDrag.startX, e.clientY - this._boxDrag.startY);
           this._boxDrag.currX = e.clientX;
@@ -1074,6 +1244,13 @@
       }, { capture: true });
 
       dom.addEventListener('pointerup', (e) => {
+        if (this._rmbOrbit) {
+          this._rmbOrbit = null;
+          this.orbit.enabled = true;
+          e.stopPropagation();
+          this._needsRender = true;
+          return;
+        }
         if (!this._boxDrag) return;
         const drag = this._boxDrag;
         this._boxDrag = null;
@@ -1088,21 +1265,9 @@
 
       dom.addEventListener('pointerdown', (e) => {
         this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
-        this._pendingOrbitFocus = (
-          e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey &&
-          !this.isTransforming && !this.transform.axis && !this._boxDrag &&
-          this.api.getState().selectedIds.length > 0
-        );
       });
 
       dom.addEventListener('pointermove', (e) => {
-        if (this._pendingOrbitFocus && this.pointerDownPos && !this.isTransforming) {
-          const moveDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
-          if (moveDist > 4) {
-            this._pendingOrbitFocus = false;
-            this.focusSelection();
-          }
-        }
         const state = this.api.getState();
         const pt = this._raycastSiteOrVolume(e);
         if (pt) {
@@ -1115,13 +1280,30 @@
       });
 
       dom.addEventListener('pointerup', (e) => {
-        this._pendingOrbitFocus = false;
         if (e.button !== 0 || this.isTransforming || !this.pointerDownPos) return;
         const moveDist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
         this.pointerDownPos = null;
-        if (moveDist > 5) return; // Was orbit drag
+        if (moveDist > 5) return;
 
         const state = this.api.getState();
+        if (state.tool === 'tree') {
+          const rect = dom.getBoundingClientRect();
+          this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+          const hitsT = this.raycaster.intersectObject(this.terrainMesh, false);
+          if (hitsT.length > 0) {
+            const wp = this.fromThree(hitsT[0].point);
+            this.api.addPlacedTree({
+              kind: state.treeDrawKind || 'canopy',
+              radius: state.treeDrawRadius || 3.4,
+              x: wp.x,
+              y: wp.y,
+              z: wp.z
+            });
+          }
+          return;
+        }
         if (state.tool === 'dimension') {
           const pt = this._raycastSiteOrVolume(e);
           if (!pt) return;
@@ -1135,7 +1317,7 @@
           return;
         }
 
-        // Raycast volumes, circulations, and terrain pads
+        // Raycast volumes, circulations, terrain pads, and placed trees (NO camera focus jump!)
         const rect = dom.getBoundingClientRect();
         this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -1148,6 +1330,7 @@
         }
         if (this.circPickers.length) meshes.push(...this.circPickers);
         if (this.terrainModPickers.length) meshes.push(...this.terrainModPickers);
+        if (this.placedTreePickers.length) meshes.push(...this.placedTreePickers);
 
         const hits = this.raycaster.intersectObjects(meshes, false);
         if (hits.length > 0) {
@@ -1157,7 +1340,6 @@
             const volId = obj.userData.volId;
             if (e.shiftKey) this.api.toggleSelect(volId);
             else this.api.selectVolume(volId, e.detail < 2);
-            this.focusSelection({ fitDistance: e.detail >= 2 });
           } else if (obj.userData.itemKind === 'circ-end-lift') {
             this.activeCircLiftEnd = { circId: obj.userData.itemId, end: obj.userData.end };
             this.api.selectItem('circulation', obj.userData.itemId);
@@ -1168,6 +1350,9 @@
           } else if (obj.userData.itemKind === 'terrain') {
             this.activeCircLiftEnd = null;
             this.api.selectItem('terrain', obj.userData.itemId);
+          } else if (obj.userData.itemKind === 'tree') {
+            this.activeCircLiftEnd = null;
+            this.api.selectItem('tree', obj.userData.itemId);
           }
         } else if (!e.shiftKey) {
           this.activeCircLiftEnd = null;
@@ -1221,6 +1406,7 @@
       this.buildingsGroup.visible = state.layers.buildings;
       this.plotBuildingsGroup.visible = state.layers.buildings && !!state.layers.plotBuildings;
       this.treesGroup.visible = state.layers.trees;
+      this.placedTreesGroup.visible = state.layers.trees !== false;
       this.earthworkGroup.visible = state.layers.cutFill;
       this.rainGroup.visible = !!state.layers.rainwater;
       this.waterSystemGroup.visible = state.layers.waterSystem !== false || !!state.layers.rainwater || state.tool === 'water';
@@ -1365,9 +1551,10 @@
         }
       }
 
-      // 3b. Rebuild Terrain Pads + Retaining Walls, and Parametric Ramps/Stairs
+      // 3b. Rebuild Terrain Pads + Retaining Walls, Ramps/Stairs, and Placed Trees
       const modTargets = this._rebuildTerrainModMeshes(state, isDark, opts);
       const circTargets = this._rebuildCirculationMeshes(state, isDark, opts);
+      const treeTargets = this._rebuildPlacedTreeMeshes(state, isDark, opts);
 
       if (
         this.activeCircLiftEnd &&
@@ -1376,7 +1563,7 @@
         this.activeCircLiftEnd = null;
       }
 
-      // Attach TransformControls to primary selected volume, circulation (or endpoint lift pin), or terrain pad
+      // Attach TransformControls to primary selected volume, circulation (or endpoint lift pin), tree, or terrain pad
       if (!this.isTransforming) {
         if (state.selectedIds.length > 0 && state.tool === 'select') {
           const targetGrp = this.volumeGroups.get(state.selectedIds[0]);
@@ -1391,6 +1578,12 @@
           if (!(opts.skip3DTransformSync && this.transform.object === tGrp)) {
             this.transform.showX = true; this.transform.showY = true; this.transform.showZ = true;
             if (this.transform.object !== tGrp) this.transform.attach(tGrp);
+          }
+        } else if (state.selectedItem && state.selectedItem.kind === 'tree' && treeTargets.has(state.selectedItem.id)) {
+          const trGrp = treeTargets.get(state.selectedItem.id);
+          if (!(opts.skip3DTransformSync && this.transform.object === trGrp)) {
+            this.transform.showX = true; this.transform.showY = true; this.transform.showZ = true;
+            if (this.transform.object !== trGrp) this.transform.attach(trGrp);
           }
         } else if (state.selectedItem && state.selectedItem.kind === 'circulation' && circTargets.has(state.selectedItem.id)) {
           if (this.activeCircLiftEnd && this.activeCircLiftEnd.circId === state.selectedItem.id) {
@@ -1417,26 +1610,19 @@
         }
       }
 
-      // Revit-style orbit pivot lock around selected space(s)
-      const selKey = state.selectedIds.slice().sort().join(',');
+      // Revit-style non-jumping orbit pivot store around selected object(s)
       const selInfo = this._getSelectionPivot3D(state);
+      this._selectionPivot = selInfo ? selInfo.pivot.clone() : null;
       const hintEl = document.getElementById('vp3dOrbitHint');
       if (hintEl) {
         if (!selInfo) {
-          hintEl.textContent = 'Click space to orbit around it & edit XYZ';
-        } else if (selInfo.count === 1 && selInfo.primaryVol) {
-          hintEl.textContent = `Orbit Pivot: ${selInfo.primaryVol.ref || selInfo.primaryVol.id} ${selInfo.primaryVol.short} · Drag to orbit`;
+          hintEl.textContent = 'RMB Orbit · MMB Pan · LMB Select / Box';
+        } else if (selInfo.count === 1 && selInfo.primaryLabel) {
+          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.primaryLabel} · MMB Pan · LMB Box`;
         } else {
-          hintEl.textContent = `Orbit Pivot: ${selInfo.count} selected spaces · Drag to orbit`;
+          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.count} selected · MMB Pan`;
         }
       }
-      if (selInfo && !this.isTransforming && !opts.skip3DTransformSync) {
-        if (selKey !== this._lastOrbitSelKey || !this._lastPivotPos || this._lastPivotPos.distanceToSquared(selInfo.pivot) > 1e-4) {
-          this.focusSelection();
-        }
-      }
-      this._lastOrbitSelKey = selKey;
-      if (!selInfo) this._lastPivotPos = null;
 
       // 4. Rebuild Cut & Fill Soil Meshes + Clipping Caps + Rainwater + Water System + Sun Dome
       this._rebuildEarthworkMeshes(state);
@@ -1621,6 +1807,7 @@
 
     _syncLabelElements(state) {
       const seen = new Set();
+      const showVolNames = state.layers.labels3d !== false;
       for (const vol of state.volumes) {
         seen.add(vol.id);
         const dims = window.GROUNDWORK_ENGINE.getEffectiveDims(vol, state.useGross);
@@ -1632,6 +1819,7 @@
           this.labelEls.set(vol.id, el);
         }
         el.classList.toggle('selected', state.selectedIds.includes(vol.id));
+        if (!showVolNames) el.style.display = 'none';
         // Strictly NO keywords in 3D view — Name & Area only!
         const areaText = dims.floors > 1
           ? `${dims.totalArea.toFixed(0)} m² (${dims.floors}F)`
@@ -1645,6 +1833,7 @@
           this.labelEls.delete(id);
         }
       }
+      if (showVolNames) this._updateProjectedLabels();
     }
 
     _updateProjectedLabels() {
@@ -1658,9 +1847,14 @@
       const tmpA = new THREE.Vector3();
       const tmpB = new THREE.Vector3();
 
+      const showVolNames = state.layers.labels3d !== false;
       for (const vol of state.volumes) {
         const el = this.labelEls.get(vol.id);
         if (!el) continue;
+        if (!showVolNames) {
+          el.style.display = 'none';
+          continue;
+        }
         const dims = eng.getEffectiveDims(vol, state.useGross);
         const roof = eng.getRoofSpec(vol);
         const apexRise = eng.getRoofApexRise(dims, roof);
@@ -2061,7 +2255,31 @@
         [0, 4], [1, 5], [2, 6], [3, 7]
       ];
       const tmp = new THREE.Vector3();
-      const hits = [];
+      const hits = { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [] };
+      const testProjectedPts = (pts3, edgePairs) => {
+        if (!pts3 || !pts3.length) return false;
+        const proj = pts3.map(p3 => {
+          tmp.copy(p3).project(this.camera);
+          return {
+            sx: (tmp.x * 0.5 + 0.5) * cr.width,
+            sy: (-tmp.y * 0.5 + 0.5) * cr.height,
+            inFront: tmp.z >= -1 && tmp.z <= 1
+          };
+        });
+        if (isWindow) {
+          return proj.every(p => p.inFront && p.sx >= minX && p.sx <= maxX && p.sy >= minY && p.sy <= maxY);
+        }
+        if (proj.some(p => p.inFront && p.sx >= minX && p.sx <= maxX && p.sy >= minY && p.sy <= maxY)) return true;
+        if (edgePairs) {
+          for (const [ia, ib] of edgePairs) {
+            const pa = proj[ia], pb = proj[ib];
+            if (pa && pb && (pa.inFront || pb.inFront) && siteTools.rectIntersectsSegment(pa.sx, pa.sy, pb.sx, pb.sy, minX, maxX, minY, maxY)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
 
       for (const vol of state.volumes) {
         const dims = eng.getEffectiveDims(vol, state.useGross);
@@ -2070,47 +2288,55 @@
         const hw = dims.w * 0.5, hd = dims.d * 0.5;
         const c = Math.cos(vol.rot || 0), s = Math.sin(vol.rot || 0);
         const baseCorners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
-        const proj = [];
+        const pts3 = [];
         for (const zLevel of [vol.zBase, vol.zBase + totalH]) {
           for (const [lu, lv] of baseCorners) {
-            const wx = vol.x + lu * c - lv * s;
-            const wy = vol.y + lu * s + lv * c;
-            tmp.set(wx, zLevel - this.zDatum, -wy).project(this.camera);
-            proj.push({
-              sx: (tmp.x * 0.5 + 0.5) * cr.width,
-              sy: (-tmp.y * 0.5 + 0.5) * cr.height,
-              inFront: tmp.z >= -1 && tmp.z <= 1
-            });
+            pts3.push(new THREE.Vector3(vol.x + lu * c - lv * s, zLevel - this.zDatum, -(vol.y + lu * s + lv * c)));
           }
         }
-        if (isWindow) {
-          const allIn = proj.every(p => p.inFront && p.sx >= minX && p.sx <= maxX && p.sy >= minY && p.sy <= maxY);
-          if (allIn) hits.push(vol.id);
-        } else {
-          let cross = proj.some(p => p.inFront && p.sx >= minX && p.sx <= maxX && p.sy >= minY && p.sy <= maxY);
-          if (!cross) {
-            for (const [ia, ib] of edges) {
-              const pa = proj[ia], pb = proj[ib];
-              if ((pa.inFront || pb.inFront) && siteTools.rectIntersectsSegment(pa.sx, pa.sy, pb.sx, pb.sy, minX, maxX, minY, maxY)) {
-                cross = true;
-                break;
-              }
-            }
-          }
-          if (cross) hits.push(vol.id);
-        }
+        if (testProjectedPts(pts3, edges)) hits.volumes.push(vol.id);
       }
 
-      if (hits.length > 0) {
-        if (drag.shiftKey && !this.boxSelectMode) {
-          this.api.setSelection([...new Set([...state.selectedIds, ...hits])]);
-        } else {
-          this.api.setSelection(hits);
-        }
-        this.focusSelection();
-      } else if (!drag.shiftKey) {
-        this.api.clearSelection();
+      for (const mod of (state.terrainMods || [])) {
+        if (!mod.pts || mod.pts.length < 3) continue;
+        const ew = siteTools.computeTerrainModEarthwork(mod);
+        const pz = mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ;
+        const pts3 = mod.pts.map(p => new THREE.Vector3(p.x, pz - this.zDatum, -p.y));
+        const modEdges = mod.pts.map((_, i) => [i, (i + 1) % mod.pts.length]);
+        if (testProjectedPts(pts3, modEdges)) hits.terrain.push(mod.id);
       }
+
+      for (const circ of (state.circulations || [])) {
+        const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
+        const cc = siteTools.getCirculationCorners(circ);
+        const zm = (prof.minZ + prof.maxZ) * 0.5;
+        const pts3 = cc.map(p => new THREE.Vector3(p.x, zm - this.zDatum, -p.y));
+        const cEdges = cc.map((_, i) => [i, (i + 1) % cc.length]);
+        if (testProjectedPts(pts3, cEdges)) hits.circulation.push(circ.id);
+      }
+
+      for (const tr of (state.placedTrees || [])) {
+        const pts3 = [
+          new THREE.Vector3(tr.x, tr.z - this.zDatum, -tr.y),
+          new THREE.Vector3(tr.x, tr.z + tr.height * 0.7 - this.zDatum, -tr.y)
+        ];
+        if (testProjectedPts(pts3, [[0, 1]])) hits.tree.push(tr.id);
+      }
+
+      for (const ww of (state.waterways || [])) {
+        if (!ww.pts || ww.pts.length < 2) continue;
+        const pts3 = ww.pts.map(p => new THREE.Vector3(p.x, eng.getGroundZ(p.x, p.y) - this.zDatum + 0.2, -p.y));
+        const wEdges = [];
+        for (let i = 0; i < pts3.length - 1; i++) wEdges.push([i, i + 1]);
+        if (testProjectedPts(pts3, wEdges)) hits.waterway.push(ww.id);
+      }
+
+      for (const wn of (state.waterNodes || [])) {
+        const gz = eng.getGroundZ(wn.x, wn.y);
+        if (testProjectedPts([new THREE.Vector3(wn.x, gz - this.zDatum + 0.5, -wn.y)], null)) hits.waternode.push(wn.id);
+      }
+
+      this.api.setMultiSelection(hits, !!(drag.shiftKey && !this.boxSelectMode));
     }
 
     _rebuildTerrainModMeshes(state, isDark, opts = {}) {
@@ -2118,7 +2344,8 @@
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
       const selId = state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '';
-      const modSig = `${isDark}|${wallHex}|${selId}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight || 0}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      const msT = (state.multiSelected && state.multiSelected.terrain ? state.multiSelected.terrain : []).join(',');
+      const modSig = `${isDark}|${wallHex}|${selId}|${msT}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight}:${m.planted ? 1 : 0}:${m.plantStyle || 'terrace'}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
       if (this._modSig === modSig && !opts.skip3DTransformSync) {
         return this._lastModTargets;
       }
@@ -2135,7 +2362,8 @@
         if (!mod.pts || mod.pts.length < 3) continue;
         seenIds.add(mod.id);
         const ew = siteTools.computeTerrainModEarthwork(mod);
-        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mod.id);
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mod.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('terrain', mod.id));
         const padZ = mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ;
 
         let grp = this.terrainModGroups.get(mod.id);
@@ -2181,13 +2409,16 @@
           shape.closePath();
           const capGeom = new THREE.ShapeGeometry(shape);
           capGeom.rotateX(-Math.PI * 0.5);
+          const capCol = mod.planted
+            ? (isDark ? 0x4b6e44 : 0x769a68)
+            : (isSel ? 0xb85d43 : (isDark ? 0x575249 : 0xcbc3b4));
           const capMat = new THREE.MeshStandardMaterial({
-            color: isSel ? 0xb85d43 : (isDark ? 0x575249 : 0xcbc3b4),
+            color: capCol,
             roughness: 0.9,
-            transparent: true,
-            opacity: isSel ? 0.42 : 0.25,
+            transparent: !mod.planted,
+            opacity: mod.planted ? 0.92 : (isSel ? 0.42 : 0.25),
             side: THREE.DoubleSide,
-            depthWrite: false,
+            depthWrite: !!mod.planted,
             clippingPlanes: this.activeClipPlanes
           });
           const capMesh = new THREE.Mesh(capGeom, capMat);
@@ -2196,6 +2427,36 @@
           capMesh.userData.itemId = mod.id;
           visualSub.add(capMesh);
           this.terrainModPickers.push(capMesh);
+
+          // Abstract 3D plantation foliage when mod.planted is active
+          if (mod.planted) {
+            const foliageMat = new THREE.MeshStandardMaterial({
+              color: isDark ? 0x6ba05e : 0x56824b,
+              roughness: 0.88,
+              clippingPlanes: this.activeClipPlanes
+            });
+            const eng = window.GROUNDWORK_ENGINE;
+            const obb = siteTools.getTerrainModOBB(mod);
+            const rot = (obb && obb.rot) || 0;
+            const cO = Math.cos(rot), sO = Math.sin(rot);
+            const halfSpan = Math.max(obb.w, obb.d, 8) * 0.55;
+            const stepM = mod.plantStyle === 'orchard' ? 4.5 : (mod.plantStyle === 'meadow' ? 3.4 : 2.8);
+            const shrubGeom = new THREE.SphereGeometry(mod.plantStyle === 'orchard' ? 0.95 : 0.42, 6, 5);
+            for (let v = -halfSpan; v <= halfSpan; v += stepM) {
+              for (let u = -halfSpan; u <= halfSpan; u += stepM) {
+                const jx = Math.sin(u * 2.9 + v * 1.3) * 0.45;
+                const jy = Math.cos(u * 1.7 - v * 3.1) * 0.45;
+                const wx = ew.cx + (u + jx) * cO - (v + jy) * sO;
+                const wy = ew.cy + (u + jx) * sO + (v + jy) * cO;
+                if (!eng.pointInPolygon(wx, wy, mod.pts)) continue;
+                const m = new THREE.Mesh(shrubGeom, foliageMat);
+                const sy = mod.plantStyle === 'orchard' ? 1.1 : (mod.plantStyle === 'terrace' ? 0.55 : 0.4);
+                m.scale.set(1, sy, 1);
+                m.position.set(wx - ew.cx, 0.25 + sy * 0.25, -(wy - ew.cy));
+                visualSub.add(m);
+              }
+            }
+          }
         } catch (_) {}
 
         // Single monolithic retaining wall ribbon with sharp mitered corners
@@ -2246,10 +2507,12 @@
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const selId = state.selectedItem && state.selectedItem.kind === 'circulation' ? state.selectedItem.id : '';
+      const msC = (state.multiSelected && state.multiSelected.circulation ? state.multiSelected.circulation : []).join(',');
+      const isTransparent = state.layers.transparentBubbles !== false;
       const liftKey = this.activeCircLiftEnd ? `${this.activeCircLiftEnd.circId}:${this.activeCircLiftEnd.end}` : '';
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const volKey = state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)}`).join(';');
-      const circSig = `${isDark}|${tVer}|${state.useGross}|${selId}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
+      const circSig = `${isDark}|${tVer}|${state.useGross}|${isTransparent ? 1 : 0}|${selId}|${msC}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
       if (this._circSig === circSig && !opts.skip3DTransformSync) {
         return this._lastCircTargets;
       }
@@ -2265,7 +2528,8 @@
       for (const circ of list) {
         seenIds.add(circ.id);
         const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
-        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'circulation' && state.selectedItem.id === circ.id);
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'circulation' && state.selectedItem.id === circ.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('circulation', circ.id));
         const zMid = (prof.minZ + prof.maxZ) * 0.5;
 
         let grp = this.circGroups.get(circ.id);
@@ -2301,8 +2565,9 @@
           color: slabCol,
           roughness: 0.78,
           metalness: 0.05,
-          transparent: true,
-          opacity: isSel ? 0.95 : 0.88,
+          transparent: isTransparent,
+          opacity: isTransparent ? (isSel ? 0.92 : 0.78) : 1.0,
+          depthWrite: true,
           side: THREE.DoubleSide,
           clippingPlanes: this.activeClipPlanes
         });
@@ -2873,6 +3138,109 @@
         line.computeLineDistances();
         this.waterSystemGroup.add(line);
       }
+    }
+
+    _rebuildPlacedTreeMeshes(state, isDark, opts = {}) {
+      const list = state.placedTrees || [];
+      const selId = state.selectedItem && state.selectedItem.kind === 'tree' ? state.selectedItem.id : '';
+      const msT = (state.multiSelected && state.multiSelected.tree ? state.multiSelected.tree : []).join(',');
+      const isTransparent = state.layers.transparentBubbles !== false;
+      const sig = `${isDark}|${isTransparent ? 1 : 0}|${selId}|${msT}|${list.map(t => `${t.id}:${t.kind}:${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}:${t.radius}:${t.height}:${t.color}`).join(';')}`;
+      if (this._treeSig === sig && !opts.skip3DTransformSync && this._lastTreeTargets) {
+        return this._lastTreeTargets;
+      }
+      this._treeSig = sig;
+      this.placedTreePickers = [];
+      const targetMap = new Map();
+      const seenIds = new Set();
+
+      for (const tr of list) {
+        seenIds.add(tr.id);
+        const isSel = selId === tr.id || !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('tree', tr.id));
+        let grp = this.placedTreeGroups.get(tr.id);
+        if (!grp) {
+          grp = new THREE.Group();
+          grp.userData.itemKind = 'tree';
+          grp.userData.itemId = tr.id;
+          this.placedTreesGroup.add(grp);
+          this.placedTreeGroups.set(tr.id, grp);
+        }
+        while (grp.children.length) {
+          const ch = grp.children.pop();
+          ch.traverse(obj => {
+            if (obj.geometry) obj.geometry.dispose();
+            if (obj.material) obj.material.dispose();
+          });
+        }
+        const isHeld = !!(opts.skip3DTransformSync && this.transform.object === grp);
+        if (!isHeld) {
+          grp.position.set(tr.x, tr.z - this.zDatum, -tr.y);
+        }
+
+        const r = Math.max(0.6, tr.radius || 3.4);
+        const h = Math.max(1.0, tr.height || 8.5);
+        const crownMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(isSel ? '#a3d98c' : (tr.color || '#6c8a62')),
+          roughness: 0.86,
+          transparent: isTransparent,
+          opacity: isTransparent ? 0.85 : 1.0,
+          clippingPlanes: this.activeClipPlanes
+        });
+        const trunkMat = new THREE.MeshStandardMaterial({
+          color: isDark ? 0x705c49 : 0x5c4b3a,
+          roughness: 0.9,
+          clippingPlanes: this.activeClipPlanes
+        });
+
+        let crownMesh;
+        if (tr.kind === 'conifer') {
+          const trunkH = h * 0.25;
+          const tMesh = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.08, r * 0.13, trunkH, 8), trunkMat);
+          tMesh.position.y = trunkH * 0.5;
+          grp.add(tMesh);
+          crownMesh = new THREE.Mesh(new THREE.ConeGeometry(r, h * 0.78, 10), crownMat);
+          crownMesh.position.y = trunkH + h * 0.36;
+        } else if (tr.kind === 'shrub') {
+          crownMesh = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 7), crownMat);
+          crownMesh.scale.set(1, h / Math.max(0.5, r * 2), 1);
+          crownMesh.position.y = h * 0.45;
+        } else {
+          const trunkH = tr.kind === 'palm' ? h * 0.75 : h * 0.42;
+          const tMesh = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.08, r * 0.12, trunkH, 8), trunkMat);
+          tMesh.position.y = trunkH * 0.5;
+          grp.add(tMesh);
+          const crownR = r;
+          const crownG = tr.kind === 'palm' ? new THREE.ConeGeometry(crownR, h * 0.22, 8) : new THREE.SphereGeometry(crownR, 12, 8);
+          crownMesh = new THREE.Mesh(crownG, crownMat);
+          if (tr.kind === 'palm') {
+            crownMesh.rotation.x = Math.PI;
+            crownMesh.position.y = trunkH + h * 0.12;
+          } else {
+            crownMesh.scale.set(1, (h * 0.55) / Math.max(0.5, crownR * 2), 1);
+            crownMesh.position.y = trunkH + (h * 0.27);
+          }
+        }
+        crownMesh.castShadow = true;
+        crownMesh.receiveShadow = true;
+        crownMesh.userData = { itemKind: 'tree', itemId: tr.id };
+        grp.add(crownMesh);
+        this.placedTreePickers.push(crownMesh);
+        targetMap.set(tr.id, grp);
+      }
+
+      for (const [id, grp] of this.placedTreeGroups.entries()) {
+        if (!seenIds.has(id)) {
+          if (this.transform.object === grp) this.transform.detach();
+          grp.traverse(obj => {
+            if (obj.geometry) obj.geometry.dispose();
+            if (obj.material) obj.material.dispose();
+          });
+          this.placedTreesGroup.remove(grp);
+          this.placedTreeGroups.delete(id);
+        }
+      }
+      this._lastTreeTargets = targetMap;
+      return targetMap;
     }
 
     _esc(str) {

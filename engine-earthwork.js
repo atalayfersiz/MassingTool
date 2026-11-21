@@ -128,7 +128,8 @@
           const d = distPointToPolygonEdge(x, y, mod.pts);
           if (d < batter) {
             const t = d / batter;
-            z = targetVal * (1 - t) + z * t;
+            const u = t * t * (3 - 2 * t);
+            z = targetVal * (1 - u) + z * u;
           }
         }
       }
@@ -266,7 +267,8 @@
               const d = distPointToPolygonEdge(wx, wy, mod.pts);
               if (d < batter) {
                 const t = d / batter;
-                _padGradedZ[row + ix] = targetVal * (1 - t) + curZ * t;
+                const u = t * t * (3 - 2 * t);
+                _padGradedZ[row + ix] = targetVal * (1 - u) + curZ * u;
               }
             }
           }

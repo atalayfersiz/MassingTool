@@ -44,15 +44,20 @@
       customSpaces: [],
       selectedIds: [],
       selectedItem: null,
+      multiSelected: { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] },
       planes: [createDefaultPlane()],
       activePlaneId: 'sec-A',
+      planRotationDeg: 0,
       dimensions: [],
       annotations: [],
       terrainMods: [],
       circulations: [],
+      placedTrees: [],
       waterways: [],
       waterNodes: [],
       terrainDrawShape: 'rect',
+      treeDrawKind: 'canopy',
+      treeDrawRadius: 3.4,
       waterDrawMode: 'line',
       waterLineKind: 'swale',
       waterNodeKind: 'cistern',
@@ -74,6 +79,7 @@
         planKeywords: true,
         clipFillCap: true,
         transparentBubbles: true,
+        labels3d: true,
         snap: true,
         rainwater: false,
         waterSystem: true,
@@ -93,6 +99,7 @@
     waterways: '#7395ab',
     buildings: '#9c9587',
     trees: '#6a8262',
+    terrain: '#d6d0c2',
     cut: '#b85d43',
     fill: '#c9a252',
     padWall: '#575249',
@@ -106,6 +113,7 @@
     waterways: '#6187a0',
     buildings: '#7d776c',
     trees: '#7e9478',
+    terrain: '#4b4842',
     cut: '#d47a61',
     fill: '#d8b463',
     padWall: '#9a9284',
@@ -155,6 +163,25 @@
     };
   }
 
+  function _mergeSharedIterations(localList) {
+    const shared = Array.isArray(window.GROUNDWORK_SHARED_ITERATIONS) ? window.GROUNDWORK_SHARED_ITERATIONS : [];
+    const byId = new Map();
+    const out = [];
+    for (const sItem of shared) {
+      if (!sItem || !sItem.id) continue;
+      const copy = { ...sItem, shared: true };
+      byId.set(copy.id, copy);
+      out.push(copy);
+    }
+    for (const lItem of (Array.isArray(localList) ? localList : [])) {
+      if (!lItem || !lItem.id) continue;
+      if (!byId.has(lItem.id)) {
+        out.push(lItem);
+      }
+    }
+    return out;
+  }
+
   function loadInitialState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -165,7 +192,13 @@
         }
       }
     } catch (_) {}
-    return createDefaultState();
+    const def = createDefaultState();
+    def.iterations = _mergeSharedIterations([]);
+    return def;
+  }
+
+  function emptyMultiSelected() {
+    return { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] };
   }
 
   function normalizeState(s) {
@@ -176,6 +209,7 @@
       renderMode: s.renderMode === 'presentation' ? 'presentation' : 'performance',
       liveSync: s.liveSync !== false,
       climateSubTab: s.climateSubTab === 'sun' ? 'sun' : 'water',
+      planRotationDeg: Number.isFinite(Number(s.planRotationDeg)) ? Number(s.planRotationDeg) : 0,
       layers: { ...def.layers, ...(s.layers || {}) },
       layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
@@ -184,19 +218,23 @@
       customSpaces: Array.isArray(s.customSpaces) ? s.customSpaces.map(normalizeVolume) : [],
       selectedIds: Array.isArray(s.selectedIds) ? s.selectedIds : [],
       selectedItem: s.selectedItem && s.selectedItem.kind ? s.selectedItem : null,
+      multiSelected: { ...emptyMultiSelected(), ...(s.multiSelected || {}) },
       dimensions: Array.isArray(s.dimensions) ? s.dimensions : [],
       annotations: Array.isArray(s.annotations) ? s.annotations : [],
       terrainMods: Array.isArray(s.terrainMods) ? s.terrainMods.map(m => siteTools.normalizeTerrainMod(m)) : [],
       circulations: Array.isArray(s.circulations) ? s.circulations.map(c => siteTools.normalizeCirculation(c)) : [],
+      placedTrees: Array.isArray(s.placedTrees) ? s.placedTrees.map(t => siteTools.normalizePlacedTree(t)) : [],
       waterways: Array.isArray(s.waterways) ? s.waterways.map(w => siteTools.normalizeWaterway(w)) : [],
       waterNodes: Array.isArray(s.waterNodes) ? s.waterNodes.map(n => siteTools.normalizeWaterNode(n)) : [],
       terrainDrawShape: s.terrainDrawShape === 'poly' ? 'poly' : 'rect',
+      treeDrawKind: ['canopy', 'conifer', 'palm', 'shrub'].includes(s.treeDrawKind) ? s.treeDrawKind : 'canopy',
+      treeDrawRadius: Number.isFinite(Number(s.treeDrawRadius)) ? Math.max(0.5, Math.min(12, Number(s.treeDrawRadius))) : 3.4,
       waterDrawMode: s.waterDrawMode === 'node' ? 'node' : 'line',
       waterLineKind: ['swale', 'interceptor', 'channel', 'pipe', 'greywater'].includes(s.waterLineKind) ? s.waterLineKind : 'swale',
       waterNodeKind: ['first-flush', 'check-soak', 'cistern', 'reed-bed', 'outfall'].includes(s.waterNodeKind) ? s.waterNodeKind : 'cistern',
       rainConfig: { ...def.rainConfig, ...(s.rainConfig || {}) },
       sunConfig: { ...def.sunConfig, ...(s.sunConfig || {}) },
-      iterations: Array.isArray(s.iterations) ? s.iterations : [],
+      iterations: _mergeSharedIterations(s.iterations),
       nextCustomNum: Number.isFinite(s.nextCustomNum) ? s.nextCustomNum : 1
     };
   }
@@ -232,12 +270,14 @@
       annotations: state.annotations,
       terrainMods: state.terrainMods,
       circulations: state.circulations,
+      placedTrees: state.placedTrees,
       waterways: state.waterways,
       waterNodes: state.waterNodes,
       layerColors: state.layerColors,
       keywords: state.keywords,
       selectedIds: state.selectedIds,
       selectedItem: state.selectedItem,
+      multiSelected: state.multiSelected,
       nextGroupNum: state.nextGroupNum,
       nextZOrder: state.nextZOrder,
       nextCustomNum: state.nextCustomNum
@@ -301,6 +341,7 @@
     } else {
       state.selectedIds = [id];
     }
+    state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
     refreshAll({ forceSidebar: true });
   }
 
@@ -309,25 +350,112 @@
     const idx = state.selectedIds.indexOf(id);
     if (idx >= 0) state.selectedIds.splice(idx, 1);
     else state.selectedIds.push(id);
+    state.multiSelected = { ...emptyMultiSelected(), ...(state.multiSelected || {}), volumes: state.selectedIds.slice() };
     refreshAll({ forceSidebar: true });
   }
 
   function setSelection(ids) {
     state.selectedItem = null;
     state.selectedIds = ids.slice();
+    state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
     refreshAll({ forceSidebar: true });
   }
 
   function selectItem(kind, id) {
     state.selectedIds = [];
     state.selectedItem = kind && id ? { kind, id } : null;
+    const m = emptyMultiSelected();
+    const mapKey = kind === 'line' || kind === 'text' ? 'annotation' : kind;
+    if (mapKey && m[mapKey] && id) m[mapKey] = [id];
+    state.multiSelected = m;
     refreshAll({ forceSidebar: true });
   }
 
-  function clearSelection() {
-    if (state.selectedIds.length === 0 && !state.selectedItem) return;
+  function getMultiSelectCount(ms = state.multiSelected) {
+    if (!ms) return 0;
+    return Object.values(ms).reduce((s, arr) => s + (Array.isArray(arr) ? arr.length : 0), 0);
+  }
+
+  function isItemMultiSelected(kind, id) {
+    const ms = state.multiSelected;
+    if (!ms) return false;
+    const mapKey = (kind === 'line' || kind === 'text') ? 'annotation' : (kind === 'volume' ? 'volumes' : kind);
+    return Array.isArray(ms[mapKey]) && ms[mapKey].includes(id);
+  }
+
+  function setMultiSelection(selMap, additive = false) {
+    const prev = additive ? (state.multiSelected || emptyMultiSelected()) : emptyMultiSelected();
+    const next = emptyMultiSelected();
+    const keys = Object.keys(next);
+    for (const k of keys) {
+      const a = Array.isArray(prev[k]) ? prev[k] : [];
+      const b = Array.isArray(selMap && selMap[k]) ? selMap[k] : [];
+      next[k] = [...new Set([...a, ...b])];
+    }
+    state.multiSelected = next;
+    state.selectedIds = next.volumes.slice();
+    const nonVolSingle = [];
+    for (const k of keys) {
+      if (k === 'volumes') continue;
+      for (const id of next[k]) nonVolSingle.push({ kind: k, id });
+    }
+    if (next.volumes.length === 0 && nonVolSingle.length === 1) {
+      let k = nonVolSingle[0].kind;
+      if (k === 'annotation') {
+        const ann = (state.annotations || []).find(a => a.id === nonVolSingle[0].id);
+        k = ann ? ann.type : 'line';
+      }
+      state.selectedItem = { kind: k, id: nonVolSingle[0].id };
+    } else {
+      state.selectedItem = null;
+    }
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+  }
+
+  function filterMultiSelection(allowedKeys) {
+    const allow = new Set(allowedKeys || []);
+    const cur = state.multiSelected || emptyMultiSelected();
+    const next = emptyMultiSelected();
+    for (const k of Object.keys(next)) {
+      next[k] = allow.has(k) && Array.isArray(cur[k]) ? cur[k].slice() : [];
+    }
+    setMultiSelection(next, false);
+  }
+
+  function deleteMultiSelection() {
+    const ms = state.multiSelected || emptyMultiSelected();
+    if (getMultiSelectCount(ms) === 0) return false;
+    pushUndo();
+    const dropV = new Set(ms.volumes || []);
+    const dropT = new Set(ms.terrain || []);
+    const dropC = new Set(ms.circulation || []);
+    const dropTr = new Set(ms.tree || []);
+    const dropWw = new Set(ms.waterway || []);
+    const dropWn = new Set(ms.waternode || []);
+    const dropAnn = new Set(ms.annotation || []);
+    const dropDim = new Set(ms.dim || []);
+    state.volumes = state.volumes.filter(v => !dropV.has(v.id));
+    state.terrainMods = (state.terrainMods || []).filter(m => !dropT.has(m.id));
+    state.circulations = (state.circulations || []).filter(c => !dropC.has(c.id));
+    state.placedTrees = (state.placedTrees || []).filter(t => !dropTr.has(t.id));
+    state.waterways = (state.waterways || []).filter(w => !dropWw.has(w.id));
+    state.waterNodes = (state.waterNodes || []).filter(n => !dropWn.has(n.id));
+    state.annotations = (state.annotations || []).filter(a => !dropAnn.has(a.id));
+    state.dimensions = (state.dimensions || []).filter(d => !dropDim.has(d.id));
     state.selectedIds = [];
     state.selectedItem = null;
+    state.multiSelected = emptyMultiSelected();
+    refreshAll({ forceSidebar: true });
+    toast('Deleted filtered selection');
+    return true;
+  }
+
+  function clearSelection() {
+    if (state.selectedIds.length === 0 && !state.selectedItem && getMultiSelectCount() === 0) return;
+    state.selectedIds = [];
+    state.selectedItem = null;
+    state.multiSelected = emptyMultiSelected();
     refreshAll({ forceSidebar: true });
   }
 
@@ -494,7 +622,7 @@
     state.customSpaces = state.customSpaces.filter(s => s.id !== id);
     state.selectedIds = state.selectedIds.filter(x => x !== id);
     refreshAll({ forceSidebar: true });
-    toast('Deleted custom bubble');
+    toast('Deleted custom mass');
   }
 
   function updateVolume(id, patch, opts = {}) {
@@ -583,7 +711,7 @@
     if (!vol) return false;
     const B = findNearestOtherVolume(vol);
     if (!B) {
-      toast('No nearby bubble to snap to');
+      toast('No nearby mass to snap to');
       return false;
     }
     const rotB = B.rot || 0;
@@ -742,7 +870,7 @@
     });
 
     updateVolumesBatch(updates, { forceSidebar: true });
-    toast(`Aligned ${selVols.length} bubbles (${mode})`);
+    toast(`Aligned ${selVols.length} masses (${mode})`);
     return true;
   }
 
@@ -941,6 +1069,55 @@
     }
     refreshAll({ forceSidebar: true });
     toast('Deleted water node');
+  }
+
+  function addPlacedTree(raw) {
+    pushUndo();
+    const tr = siteTools.normalizePlacedTree(raw);
+    state.placedTrees.push(tr);
+    state.layers.trees = true;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'tree', id: tr.id };
+    state.multiSelected = { ...emptyMultiSelected(), tree: [tr.id] };
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+    toast(`Placed ${tr.name}`);
+    return tr;
+  }
+
+  function updatePlacedTree(id, patch, opts = {}) {
+    const idx = (state.placedTrees || []).findIndex(t => t.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const next = siteTools.normalizePlacedTree({ ...state.placedTrees[idx], ...patch, id });
+    state.placedTrees[idx] = next;
+    refreshAll(opts);
+  }
+
+  function deletePlacedTree(id) {
+    pushUndo();
+    state.placedTrees = (state.placedTrees || []).filter(t => t.id !== id);
+    if (state.selectedItem && state.selectedItem.kind === 'tree' && state.selectedItem.id === id) {
+      state.selectedItem = null;
+    }
+    if (state.multiSelected && state.multiSelected.tree) {
+      state.multiSelected.tree = state.multiSelected.tree.filter(x => x !== id);
+    }
+    refreshAll({ forceSidebar: true });
+    toast('Deleted tree');
+  }
+
+  function setPlanRotation(deg) {
+    let d = Number(deg) || 0;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    state.planRotationDeg = Math.round(d * 10) / 10;
+    const rng = document.getElementById('rngPlanRotate');
+    const lbl = document.getElementById('lblPlanRotVal');
+    if (rng) rng.value = state.planRotationDeg;
+    if (lbl) lbl.textContent = `${state.planRotationDeg}°`;
+    planView.render();
+    schedulePersistAuto();
   }
 
   function generateWaterChain() {
@@ -1173,8 +1350,10 @@
     state.annotations = [];
     state.terrainMods = [];
     state.circulations = [];
+    state.placedTrees = [];
     state.waterways = [];
     state.waterNodes = [];
+    state.multiSelected = emptyMultiSelected();
     refreshAll({ forceSidebar: true });
     toast('Board cleared');
   }
@@ -1195,7 +1374,12 @@
     toggleSelect,
     setSelection,
     selectItem,
+    setMultiSelection,
+    isItemMultiSelected,
+    filterMultiSelection,
+    deleteMultiSelection,
     clearSelection,
+    setPlanRotation,
     updateVolume,
     updateVolumesBatch,
     updateActivePlane,
@@ -1212,6 +1396,9 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addPlacedTree,
+    updatePlacedTree,
+    deletePlacedTree,
     addWaterway,
     updateWaterway,
     deleteWaterway,
@@ -1392,6 +1579,8 @@
     if (clipCapBtn) clipCapBtn.classList.toggle('active', state.layers.clipFillCap !== false);
     const opaqueBtn = document.getElementById('btn3dOpaqueToggle');
     if (opaqueBtn) opaqueBtn.classList.toggle('active', state.layers.transparentBubbles === false);
+    const labels3dBtn = document.getElementById('btn3dLabelsToggle');
+    if (labels3dBtn) labels3dBtn.classList.toggle('active', state.layers.labels3d !== false);
     document.getElementById('btn3dTranslucent').classList.toggle('active', !!state.layers.translucentTerrain);
 
     const snapEnabled = state.layers.snap !== false;
@@ -1413,7 +1602,7 @@
 
     const drawBar = document.getElementById('planDrawBar');
     if (drawBar) {
-      const isDraw = state.tool === 'terrain' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water';
+      const isDraw = state.tool === 'terrain' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
       drawBar.style.display = isDraw ? 'inline-flex' : 'none';
       const shapeSw = document.getElementById('terrainShapeSwitch');
       if (shapeSw) {
@@ -1421,6 +1610,14 @@
         shapeSw.querySelectorAll('.seg-btn').forEach(b => {
           b.classList.toggle('active', b.dataset.shape === state.terrainDrawShape);
         });
+      }
+      const treeCtrl = document.getElementById('treeDrawControls');
+      if (treeCtrl) {
+        treeCtrl.style.display = state.tool === 'tree' ? 'inline-flex' : 'none';
+        const selTk = document.getElementById('selTreeKind');
+        if (selTk) selTk.value = state.treeDrawKind || 'canopy';
+        const inTr = document.getElementById('inTreeDrawRadius');
+        if (inTr) inTr.value = (state.treeDrawRadius || 3.4).toFixed(1);
       }
       const waterCtrl = document.getElementById('waterDrawControls');
       if (waterCtrl) {
@@ -1452,6 +1649,8 @@
           hint.textContent = 'Drag start to end on Plan to place ramp';
         } else if (state.tool === 'stair') {
           hint.textContent = 'Drag start to end on Plan to place stair';
+        } else if (state.tool === 'tree') {
+          hint.textContent = 'Click Plan or 3D terrain to place tree';
         } else if (state.tool === 'water') {
           hint.textContent = state.waterDrawMode === 'node'
             ? 'Click Plan to place water infrastructure node'
@@ -1839,16 +2038,30 @@
         <div class="field-grid">
           <div class="field">
             <label>Wall Thick (m)</label>
-            <input type="number" id="inPadWallT" step="0.05" min="0.15" max="1.5" value="${(mod.wallThickness || 0.35).toFixed(2)}" />
+            <input type="number" id="inPadWallT" step="0.05" min="0.15" max="1.5" value="${(Number.isFinite(mod.wallThickness) ? mod.wallThickness : 0.35).toFixed(2)}" />
           </div>
           <div class="field">
             <label>Parapet Lip (m)</label>
-            <input type="number" id="inPadParapet" step="0.05" min="0" max="2.5" value="${(mod.parapetHeight || 0.25).toFixed(2)}" />
+            <input type="number" id="inPadParapet" step="0.05" min="0" max="2.5" value="${(Number.isFinite(mod.parapetHeight) ? mod.parapetHeight : 0.25).toFixed(2)}" />
           </div>
           <div class="field" style="grid-column:span 2;">
             <label>Slope Transition Batter (0 = vertical wall, m)</label>
-            <input type="number" id="inPadBatter" step="0.5" min="0" max="12" value="${(mod.batterSlope || 0).toFixed(1)}" />
+            <input type="number" id="inPadBatter" step="0.5" min="0" max="12" value="${(Number.isFinite(mod.batterSlope) ? mod.batterSlope : 0).toFixed(1)}" />
           </div>
+        </div>
+        <div style="border-top:1px solid var(--border);padding-top:6px;margin-top:4px;">
+          <label class="kw-check-row">
+            <span class="kw-check-left"><input type="checkbox" id="chkPadPlanted" ${mod.planted ? 'checked' : ''} /><span>Planted / Plantation Area</span></span>
+          </label>
+          ${mod.planted ? `
+            <div class="field" style="margin-top:4px;">
+              <label>Landscape Pattern</label>
+              <div class="segmented" style="display:flex;">
+                <button type="button" class="seg-btn ${(mod.plantStyle || 'terrace') === 'terrace' ? 'active' : ''}" data-pstyle="terrace" style="flex:1;">Terrace</button>
+                <button type="button" class="seg-btn ${mod.plantStyle === 'meadow' ? 'active' : ''}" data-pstyle="meadow" style="flex:1;">Meadow</button>
+                <button type="button" class="seg-btn ${mod.plantStyle === 'orchard' ? 'active' : ''}" data-pstyle="orchard" style="flex:1;">Orchard</button>
+              </div>
+            </div>` : ''}
         </div>
       </div>
       <div class="panel-section">
@@ -1933,13 +2146,24 @@
       });
     });
     document.getElementById('inPadWallT').addEventListener('change', (e) => {
-      updateTerrainMod(mod.id, { wallThickness: parseFloat(e.target.value) || 0.35 }, { forceSidebar: true });
+      const v = parseFloat(e.target.value);
+      updateTerrainMod(mod.id, { wallThickness: Number.isFinite(v) ? v : 0.35 }, { forceSidebar: true });
     });
     document.getElementById('inPadParapet').addEventListener('change', (e) => {
-      updateTerrainMod(mod.id, { parapetHeight: parseFloat(e.target.value) || 0 }, { forceSidebar: true });
+      const v = parseFloat(e.target.value);
+      updateTerrainMod(mod.id, { parapetHeight: Number.isFinite(v) ? Math.max(0, Math.min(2.5, v)) : 0 }, { forceSidebar: true });
     });
     document.getElementById('inPadBatter').addEventListener('change', (e) => {
-      updateTerrainMod(mod.id, { batterSlope: parseFloat(e.target.value) || 0 }, { forceSidebar: true });
+      const v = parseFloat(e.target.value);
+      updateTerrainMod(mod.id, { batterSlope: Number.isFinite(v) ? Math.max(0, v) : 0 }, { forceSidebar: true });
+    });
+    document.getElementById('chkPadPlanted').addEventListener('change', (e) => {
+      updateTerrainMod(mod.id, { planted: e.target.checked }, { forceSidebar: true });
+    });
+    body.querySelectorAll('[data-pstyle]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        updateTerrainMod(mod.id, { plantStyle: btn.dataset.pstyle, planted: true }, { forceSidebar: true });
+      });
     });
     document.getElementById('btnPadDone').addEventListener('click', clearSelection);
     document.getElementById('btnPadDel').addEventListener('click', () => deleteTerrainMod(mod.id));
@@ -2584,6 +2808,116 @@
     document.getElementById('btnDoneSectionEdit').addEventListener('click', clearSelection);
   }
 
+  function renderSelectedTree(body, tree) {
+    const treeSwatches = ['#6c8a62', '#587854', '#7a965c', '#859c6a', '#9c8a48', '#a8654c'];
+    body.innerHTML = `
+      <div class="panel-section">
+        <div class="panel-title">
+          <span>Placed Tree / Planting</span>
+          <span>Z ${tree.z.toFixed(1)} m</span>
+        </div>
+        <div class="field">
+          <label>Name</label>
+          <input type="text" id="inTreeName" value="${escapeHtml(tree.name)}" />
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Species / Form</label>
+            <select id="selEditTreeKind">
+              <option value="canopy" ${tree.kind === 'canopy' ? 'selected' : ''}>Canopy Tree</option>
+              <option value="conifer" ${tree.kind === 'conifer' ? 'selected' : ''}>Conifer</option>
+              <option value="palm" ${tree.kind === 'palm' ? 'selected' : ''}>Palm / Fern</option>
+              <option value="shrub" ${tree.kind === 'shrub' ? 'selected' : ''}>Shrub Cluster</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Canopy Radius (m)</label>
+            <input type="number" id="inTreeR" step="0.2" min="0.5" max="12" value="${tree.radius.toFixed(1)}" />
+          </div>
+          <div class="field">
+            <label>Height (m)</label>
+            <input type="number" id="inTreeH" step="0.5" min="0.8" max="28" value="${tree.height.toFixed(1)}" />
+          </div>
+          <div class="field">
+            <label>Foliage Color</label>
+            <input type="color" id="inTreeCol" value="${tree.color || '#6c8a62'}" style="width:100%;height:26px;" />
+          </div>
+        </div>
+        <div class="swatch-row">${treeSwatches.map(c => `<button type="button" class="swatch-btn ${tree.color === c ? 'active' : ''}" data-tcol="${c}" style="background:${c};"></button>`).join('')}</div>
+        <div class="row-between" style="margin-top:6px;">
+          <button type="button" class="btn" id="btnTreeDone" style="flex:1">Done</button>
+          <button type="button" class="btn danger" id="btnTreeDel">Delete Tree</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('inTreeName').addEventListener('change', (e) => updatePlacedTree(tree.id, { name: e.target.value }, { forceSidebar: true }));
+    document.getElementById('selEditTreeKind').addEventListener('change', (e) => updatePlacedTree(tree.id, { kind: e.target.value }, { forceSidebar: true }));
+    document.getElementById('inTreeR').addEventListener('change', (e) => updatePlacedTree(tree.id, { radius: parseFloat(e.target.value) || 3.4 }, { forceSidebar: true }));
+    document.getElementById('inTreeH').addEventListener('change', (e) => updatePlacedTree(tree.id, { height: parseFloat(e.target.value) || 8.5 }, { forceSidebar: true }));
+    document.getElementById('inTreeCol').addEventListener('change', (e) => updatePlacedTree(tree.id, { color: e.target.value }, { forceSidebar: true }));
+    body.querySelectorAll('[data-tcol]').forEach(b => b.addEventListener('click', () => updatePlacedTree(tree.id, { color: b.dataset.tcol }, { forceSidebar: true })));
+    document.getElementById('btnTreeDone').addEventListener('click', clearSelection);
+    document.getElementById('btnTreeDel').addEventListener('click', () => deletePlacedTree(tree.id));
+  }
+
+  function renderSelectionFilterPanel(body) {
+    const ms = state.multiSelected || emptyMultiSelected();
+    const defs = [
+      ['volumes', 'Masses / Spaces'],
+      ['terrain', 'Grading Pads'],
+      ['circulation', 'Ramps & Stairs'],
+      ['tree', 'Placed Trees'],
+      ['waterway', 'Waterways / Swales'],
+      ['waternode', 'Water Nodes'],
+      ['annotation', 'Annotations'],
+      ['dim', 'Dimensions']
+    ];
+    const nonEmpty = defs.filter(([k]) => Array.isArray(ms[k]) && ms[k].length > 0);
+    const total = nonEmpty.reduce((s, [k]) => s + ms[k].length, 0);
+    if (total === 0) return false;
+    // Show Selection Filter whenever multiple items or mixed categories are selected
+    if (total <= 1 && nonEmpty.length <= 1 && ms.volumes.length <= 1) return false;
+
+    const p = document.createElement('div');
+    p.className = 'panel-section sel-filter-panel';
+    p.innerHTML = `
+      <div class="panel-title">
+        <span>Selection Filter (Revit-style)</span>
+        <span>${total} selected</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:2px;">
+        ${nonEmpty.map(([k, lbl]) => `
+          <label class="sel-filter-row">
+            <span class="kw-check-left">
+              <input type="checkbox" class="chk-sel-filter" data-fkind="${k}" checked />
+              <span>${lbl}</span>
+            </span>
+            <span class="kw-count">${ms[k].length}</span>
+          </label>
+        `).join('')}
+      </div>
+      <div class="bar-group" style="justify-content:space-between;margin-top:4px;">
+        <button type="button" class="btn subtle" id="btnFilterCheckAll">All</button>
+        <button type="button" class="btn subtle" id="btnFilterCheckNone">None</button>
+        <button type="button" class="btn" id="btnApplySelFilter">Apply Filter</button>
+        <button type="button" class="btn danger" id="btnDelMultiSel">Delete (${total})</button>
+      </div>
+    `;
+    body.appendChild(p);
+    p.querySelector('#btnFilterCheckAll').addEventListener('click', () => {
+      p.querySelectorAll('.chk-sel-filter').forEach(cb => { cb.checked = true; });
+    });
+    p.querySelector('#btnFilterCheckNone').addEventListener('click', () => {
+      p.querySelectorAll('.chk-sel-filter').forEach(cb => { cb.checked = false; });
+    });
+    p.querySelector('#btnApplySelFilter').addEventListener('click', () => {
+      const keep = [...p.querySelectorAll('.chk-sel-filter:checked')].map(cb => cb.dataset.fkind);
+      filterMultiSelection(keep);
+    });
+    p.querySelector('#btnDelMultiSel').addEventListener('click', deleteMultiSelection);
+    return true;
+  }
+
   function renderTabSelected(body) {
     if (state.selectedItem) {
       if (state.selectedItem.kind === 'dim') {
@@ -2610,6 +2944,10 @@
         const circ = (state.circulations || []).find(c => c.id === state.selectedItem.id);
         if (circ) { renderSelectedCirculation(body, circ); return; }
         state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'tree') {
+        const tr = (state.placedTrees || []).find(t => t.id === state.selectedItem.id);
+        if (tr) { renderSelectedTree(body, tr); return; }
+        state.selectedItem = null;
       } else if (state.selectedItem.kind === 'waterway') {
         const ww = (state.waterways || []).find(w => w.id === state.selectedItem.id);
         if (ww) { renderSelectedWaterway(body, ww); return; }
@@ -2621,7 +2959,10 @@
       }
     }
 
+    const showedFilter = renderSelectionFilterPanel(body);
+
     if (state.selectedIds.length === 0) {
+      if (showedFilter) return;
       body.innerHTML = `
         <div class="panel-section">
           <div class="panel-title">Site &amp; Program Summary</div>
@@ -2632,7 +2973,7 @@
             <div class="earth-stat"><div class="k">Default Height</div><div class="v">${prog.DEFAULT_FLOOR_HEIGHT.toFixed(1)} m</div></div>
           </div>
           <div class="note-box">
-            Click any space chip in the Program Bar above (or create a + Custom bubble) to place a space volume. Zoom in on Plan to view rectangle dimensions, or click section / dim labels to edit.
+            Click any space chip in the Program Bar above (or create a + Custom mass) to place a space volume. Zoom in on Plan to view rectangle dimensions, or click section / dim labels to edit.
           </div>
           <div class="row-between">
             <button class="btn" id="sbStarterBtn" style="flex:1">Place Starter Program</button>
@@ -2661,7 +3002,8 @@
         fillSum += ew.fillVol;
       }
       const avgH = selVols.reduce((s, v) => s + (v.floorHeight || 3.0), 0) / selVols.length;
-      body.innerHTML = `
+      const multiWrap = document.createElement('div');
+      multiWrap.innerHTML = `
         <div class="panel-section">
           <div class="panel-title">Multi-Selection (${selVols.length} spaces)</div>
           <div class="earth-box">
@@ -2673,7 +3015,7 @@
             <button class="btn" id="sbUngrpBtn" style="flex:1">Ungroup</button>
           </div>
           <div class="field">
-            <label>Align &amp; Snap Bubbles (to First Selected)</label>
+            <label>Align &amp; Snap Masses (to First Selected)</label>
             <div class="align-grid">
               <button type="button" class="btn align-btn" data-align="left" title="Align Left edges">Left</button>
               <button type="button" class="btn align-btn" data-align="center-u" title="Align Horizontal centers">Center H</button>
@@ -2687,8 +3029,8 @@
               <button type="button" class="btn align-btn" data-align="abut-col" title="Pack edge-to-edge along Y column">Abut Col (V)</button>
               <button type="button" class="btn align-btn" data-align="dist-u" title="Distribute evenly horizontally">Distribute H</button>
               <button type="button" class="btn align-btn" data-align="dist-v" title="Distribute evenly vertically">Distribute V</button>
-              <button type="button" class="btn align-btn" data-align="match-angle" title="Match angle of anchor bubble">Match Angle</button>
-              <button type="button" class="btn align-btn" data-align="match-z" title="Match base elevation of anchor bubble">Match Base Z</button>
+              <button type="button" class="btn align-btn" data-align="match-angle" title="Match angle of anchor mass">Match Angle</button>
+              <button type="button" class="btn align-btn" data-align="match-z" title="Match base elevation of anchor mass">Match Base Z</button>
             </div>
           </div>
           <div class="field">
@@ -2717,6 +3059,7 @@
           </div>
         </div>
       `;
+      body.appendChild(multiWrap);
       document.getElementById('sbGrpBtn').addEventListener('click', groupSelected);
       document.getElementById('sbUngrpBtn').addEventListener('click', ungroupSelected);
       body.querySelectorAll('[data-align]').forEach(btn => {
@@ -3311,7 +3654,8 @@
       ['plotBuildings', 'Existing Buildings Inside Plot', null],
       ['trees', 'Site Vegetation (Trees)', 'trees'],
       ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
-      ['transparentBubbles', 'Transparent Bubbles', null],
+      ['transparentBubbles', 'Transparent Masses & Circulation', null],
+      ['labels3d', '3D Space Names', null],
       ['planKeywords', 'Plan Keywords & Bridges', null],
       ['snap', 'Magnetic Snap & Smart Guides (S)', null],
       ['rainwater', 'Rainwater Flow Overlay (W)', 'rainwater'],
@@ -3321,6 +3665,7 @@
       ['translucentTerrain', 'Translucent Terrain (3D)', null]
     ];
     const extraColorDefs = [
+      ['terrain', '3D Terrain Color'],
       ['fill', 'Fill Soil Color'],
       ['padWall', 'Pad Retaining Wall Color'],
       ['sectionLine', 'Section Cut Line Color']
@@ -3440,18 +3785,63 @@
     });
   }
 
+  let _iterDirHandle = null;
+  async function syncIterationsToFolder() {
+    if (!_iterDirHandle) return false;
+    try {
+      const idxHandle = await _iterDirHandle.getFileHandle('index.js', { create: true });
+      const idxWr = await idxHandle.createWritable();
+      await idxWr.write(`window.GROUNDWORK_SHARED_ITERATIONS = ${JSON.stringify(state.iterations, null, 2)};\n`);
+      await idxWr.close();
+      for (const it of state.iterations) {
+        if (!it.filename) continue;
+        const fh = await _iterDirHandle.getFileHandle(it.filename, { create: true });
+        const wr = await fh.createWritable();
+        await wr.write(JSON.stringify(it, null, 2));
+        await wr.close();
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function renderTabIterations(body) {
+    const iterColors = ['#b85d43', '#4f7d99', '#5a8c4e', '#c9a252', '#8b7285', '#575249'];
     const p = document.createElement('div');
     p.className = 'panel-section';
     p.innerHTML = `
-      <div class="panel-title">Save Iteration Snapshot</div>
-      <div class="row-between">
-        <input type="text" id="inIterName" placeholder="e.g. Option B - Stepped Ridge" style="flex:1;padding:4px 6px;border:1px solid var(--border);border-radius:4px;background:var(--surface);" />
-        <button class="btn" id="btnSaveIter">Save</button>
+      <div class="panel-title">
+        <span>Save Iteration Snapshot</span>
+        <span style="font-size:10px;color:var(--ink-muted);">${_iterDirHandle ? 'Folder Connected' : 'Local + Export'}</span>
+      </div>
+      <div class="field">
+        <label>Iteration Name</label>
+        <input type="text" id="inIterName" placeholder="e.g. Option B - Stepped Ridge" />
+      </div>
+      <div class="field">
+        <label>Color Tag</label>
+        <div class="row-between">
+          <div class="swatch-row" id="iterSwatches">
+            ${iterColors.map((c, idx) => `<button type="button" class="swatch-btn ${idx === 0 ? 'active' : ''}" data-icol="${c}" style="background:${c};"></button>`).join('')}
+          </div>
+          <input type="color" id="inIterColor" value="#b85d43" class="layer-color-swatch" title="Custom tag color" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Description / Notes</label>
+        <textarea id="inIterDesc" rows="2" placeholder="Notes on courtyard orientation, cut/fill strategy, or solar access…"></textarea>
       </div>
       <div class="row-between">
-        <button class="btn" id="btnIterExportJson" style="flex:1">Export .json</button>
-        <button class="btn" id="btnIterImportJson" style="flex:1">Import .json</button>
+        <button class="btn active" id="btnSaveIter" style="flex:1">Save Dated Iteration</button>
+      </div>
+      <div class="row-between" style="gap:4px;">
+        <button class="btn" id="btnIterConnectFolder" style="flex:1" title="Connect Groundwork_Studio/iterations folder for direct disk write">Connect Folder</button>
+        <button class="btn" id="btnIterExportShared" style="flex:1" title="Download iterations/index.js for GitHub/device sharing">Export index.js</button>
+      </div>
+      <div class="row-between" style="gap:4px;">
+        <button class="btn subtle" id="btnIterExportJson" style="flex:1">Export Full .json</button>
+        <button class="btn subtle" id="btnIterImportJson" style="flex:1">Import .json</button>
       </div>
     `;
     body.appendChild(p);
@@ -3460,19 +3850,28 @@
     listP.className = 'panel-section';
     listP.innerHTML = `<div class="panel-title">Saved Iterations (${state.iterations.length})</div>`;
     if (state.iterations.length === 0) {
-      listP.innerHTML += `<div class="note-box">No snapshots yet. Save iterations here to compare massing &amp; earthwork options.</div>`;
+      listP.innerHTML += `<div class="note-box">No snapshots yet. Save iterations with date, color tag, and notes; sync to the project iterations/ folder to reach them across devices.</div>`;
     } else {
       for (const it of state.iterations) {
+        const tagCol = it.color || '#6d685f';
+        const dStr = it.dateStr || (it.timestamp ? it.timestamp.slice(0, 16).replace('T', ' ') : '');
         const row = document.createElement('div');
         row.className = 'iter-item';
+        row.style.borderLeftColor = tagCol;
         row.innerHTML = `
-          <div style="min-width:0;">
-            <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.name)}</div>
-            <div style="font-size:10px;color:var(--ink-muted);font-family:var(--mono);">${it.volumes.length} spaces · Cut ${it.cut.toFixed(0)} / Fill ${it.fill.toFixed(0)} m³</div>
+          <div class="iter-meta">
+            <div class="iter-title-row">
+              <span class="iter-color-dot" style="background:${tagCol};"></span>
+              <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.name)}</strong>
+              ${it.shared ? '<span class="iter-shared-badge">Shared</span>' : ''}
+            </div>
+            <div class="iter-date">${escapeHtml(dStr)} · ${(it.volumes || []).length} masses · Cut ${(it.cut || 0).toFixed(0)} / Fill ${(it.fill || 0).toFixed(0)} m³</div>
+            ${it.description ? `<div class="iter-desc">${escapeHtml(it.description)}</div>` : ''}
           </div>
-          <div class="bar-group">
+          <div class="bar-group" style="flex-shrink:0;">
             <button class="btn" data-load="${it.id}">Load</button>
-            <button class="btn danger" data-del="${it.id}">×</button>
+            <button class="btn subtle" data-dl="${it.id}" title="Download dated JSON">JSON</button>
+            <button class="btn danger" data-del="${it.id}" title="Delete iteration">×</button>
           </div>
         `;
         row.querySelector('[data-load]').addEventListener('click', () => {
@@ -3482,6 +3881,7 @@
           state.annotations = JSON.parse(JSON.stringify(it.annotations || []));
           state.terrainMods = JSON.parse(JSON.stringify(it.terrainMods || [])).map(m => siteTools.normalizeTerrainMod(m));
           state.circulations = JSON.parse(JSON.stringify(it.circulations || [])).map(c => siteTools.normalizeCirculation(c));
+          state.placedTrees = JSON.parse(JSON.stringify(it.placedTrees || [])).map(t => siteTools.normalizePlacedTree(t));
           state.waterways = JSON.parse(JSON.stringify(it.waterways || [])).map(w => siteTools.normalizeWaterway(w));
           state.waterNodes = JSON.parse(JSON.stringify(it.waterNodes || [])).map(n => siteTools.normalizeWaterNode(n));
           if (it.layerColors) state.layerColors = JSON.parse(JSON.stringify(it.layerColors));
@@ -3491,37 +3891,85 @@
           state.activePlaneId = it.activePlaneId || state.planes[0].id;
           state.selectedIds = [];
           state.selectedItem = null;
+          state.multiSelected = emptyMultiSelected();
           refreshAll({ forceSidebar: true });
           toast(`Loaded "${it.name}"`);
         });
+        row.querySelector('[data-dl]').addEventListener('click', () => {
+          downloadBlob(new Blob([JSON.stringify(it, null, 2)], { type: 'application/json' }), it.filename || `${it.id}.json`);
+        });
         row.querySelector('[data-del]').addEventListener('click', () => {
+          const ok = window.confirm(`Delete saved iteration "${it.name}" (${dStr || it.id})? This cannot be undone.`);
+          if (!ok) return;
           state.iterations = state.iterations.filter(x => x.id !== it.id);
-          refreshAll();
+          syncIterationsToFolder();
+          refreshAll({ forceSidebar: true });
+          toast(`Deleted "${it.name}"`);
         });
         listP.appendChild(row);
       }
     }
     body.appendChild(listP);
 
+    const colorInp = document.getElementById('inIterColor');
+    p.querySelectorAll('[data-icol]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (colorInp) colorInp.value = btn.dataset.icol;
+        p.querySelectorAll('[data-icol]').forEach(b => b.classList.toggle('active', b === btn));
+      });
+    });
+
     document.getElementById('btnSaveIter').addEventListener('click', () => {
-      saveIterationSnapshot(document.getElementById('inIterName').value);
+      saveIterationSnapshot(
+        document.getElementById('inIterName').value,
+        colorInp ? colorInp.value : '#b85d43',
+        document.getElementById('inIterDesc').value
+      );
+    });
+    document.getElementById('btnIterConnectFolder').addEventListener('click', async () => {
+      if (typeof window.showDirectoryPicker !== 'function') {
+        toast('Folder picker unavailable here — use "Export index.js" into iterations/');
+        return;
+      }
+      try {
+        _iterDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        await syncIterationsToFolder();
+        renderSidebar();
+        toast('Connected iterations/ folder');
+      } catch (_) {}
+    });
+    document.getElementById('btnIterExportShared').addEventListener('click', () => {
+      const content = `/* Shared Project-Folder Iterations Index */\nwindow.GROUNDWORK_SHARED_ITERATIONS = ${JSON.stringify(state.iterations, null, 2)};\n`;
+      downloadBlob(new Blob([content], { type: 'application/javascript' }), 'index.js');
+      toast('Exported iterations/index.js — save inside Groundwork_Studio/iterations/');
     });
     document.getElementById('btnIterExportJson').addEventListener('click', saveProjectJSON);
     document.getElementById('btnIterImportJson').addEventListener('click', () => document.getElementById('fileLoadJson').click());
   }
 
-  function saveIterationSnapshot(nameRaw) {
+  function saveIterationSnapshot(nameRaw, colorRaw, descRaw) {
     const name = (nameRaw || '').trim() || `Iteration ${state.iterations.length + 1}`;
+    const now = new Date();
+    const pad2 = n => String(n).padStart(2, '0');
+    const dateStr = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    const fileDate = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_${pad2(now.getHours())}-${pad2(now.getMinutes())}`;
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'snapshot';
+    const filename = `${fileDate}_${slug}.json`;
+
     let cut = 0, fill = 0;
     for (const v of state.volumes) {
       const ew = eng.computeEarthwork(v, state.useGross, 12);
       cut += ew.cutVol;
       fill += ew.fillVol;
     }
-    state.iterations.unshift({
+    const snapshot = {
       id: 'iter-' + Date.now(),
       name,
-      timestamp: new Date().toISOString(),
+      dateStr,
+      timestamp: now.toISOString(),
+      filename,
+      color: (colorRaw && /^#[0-9a-f]{6}$/i.test(colorRaw)) ? colorRaw : '#b85d43',
+      description: (descRaw || '').trim(),
       cut,
       fill,
       volumes: JSON.parse(JSON.stringify(state.volumes)),
@@ -3529,14 +3977,18 @@
       annotations: JSON.parse(JSON.stringify(state.annotations)),
       terrainMods: JSON.parse(JSON.stringify(state.terrainMods || [])),
       circulations: JSON.parse(JSON.stringify(state.circulations || [])),
+      placedTrees: JSON.parse(JSON.stringify(state.placedTrees || [])),
       waterways: JSON.parse(JSON.stringify(state.waterways || [])),
       waterNodes: JSON.parse(JSON.stringify(state.waterNodes || [])),
       layerColors: JSON.parse(JSON.stringify(state.layerColors || {})),
       customSpaces: JSON.parse(JSON.stringify(state.customSpaces)),
       activePlaneId: state.activePlaneId
-    });
-    refreshAll();
-    toast(`Saved snapshot "${name}"`);
+    };
+    state.iterations.unshift(snapshot);
+    syncIterationsToFolder();
+    refreshAll({ forceSidebar: true });
+    toast(`Saved dated iteration "${name}" (${dateStr})`);
+    return snapshot;
   }
 
   function downloadBlob(blob, filename) {
@@ -3716,9 +4168,103 @@
     opaqueBtnEl.addEventListener('click', () => {
       state.layers.transparentBubbles = state.layers.transparentBubbles === false;
       refreshAll({ forceSidebar: true });
-      toast(state.layers.transparentBubbles ? 'Bubbles Transparent' : 'Bubbles Solid Opaque');
+      toast(state.layers.transparentBubbles ? 'Masses & Circulation Transparent' : 'Masses & Circulation Solid Opaque');
     });
   }
+  const labels3dBtnEl = document.getElementById('btn3dLabelsToggle');
+  if (labels3dBtnEl) {
+    labels3dBtnEl.addEventListener('click', () => {
+      state.layers.labels3d = state.layers.labels3d === false;
+      refreshAll({ forceSidebar: true });
+      toast(state.layers.labels3d ? '3D Space Names Shown' : '3D Space Names Hidden');
+    });
+  }
+  const selTreeK = document.getElementById('selTreeKind');
+  if (selTreeK) {
+    selTreeK.addEventListener('change', (e) => {
+      state.treeDrawKind = e.target.value;
+      const defR = state.treeDrawKind === 'shrub' ? 1.4 : (state.treeDrawKind === 'conifer' ? 2.4 : (state.treeDrawKind === 'palm' ? 2.0 : 3.4));
+      state.treeDrawRadius = defR;
+      refreshAll();
+    });
+  }
+  const inTreeRad = document.getElementById('inTreeDrawRadius');
+  if (inTreeRad) {
+    inTreeRad.addEventListener('change', (e) => {
+      state.treeDrawRadius = Math.max(0.5, Math.min(12, parseFloat(e.target.value) || 3.4));
+      refreshAll();
+    });
+  }
+  const rngPlanRotEl = document.getElementById('rngPlanRotate');
+  if (rngPlanRotEl) {
+    rngPlanRotEl.addEventListener('input', (e) => setPlanRotation(parseFloat(e.target.value)));
+  }
+  document.querySelectorAll('#northRotatePopover [data-prot]').forEach(btn => {
+    btn.addEventListener('click', () => setPlanRotation((state.planRotationDeg || 0) + (parseFloat(btn.dataset.prot) || 0)));
+  });
+  const btnRotSec = document.getElementById('btnPlanRotAlignSec');
+  if (btnRotSec) {
+    btnRotSec.addEventListener('click', () => {
+      const pl = getActivePlane();
+      if (pl) setPlanRotation(-(pl.angleDeg || 0));
+    });
+  }
+  const btnRotRst = document.getElementById('btnPlanRotReset');
+  if (btnRotRst) btnRotRst.addEventListener('click', () => setPlanRotation(0));
+
+  // Global slider Shift-precision & mouse wheel control (when slider is clicked/focused)
+  let _activeSliderEl = null;
+  document.addEventListener('pointerdown', (e) => {
+    const el = e.target;
+    if (el && el.tagName === 'INPUT' && el.type === 'range') {
+      _activeSliderEl = el;
+      el.focus();
+      if (!el.dataset.baseStep) el.dataset.baseStep = el.step || '1';
+      if (e.shiftKey || e.altKey) {
+        const b = parseFloat(el.dataset.baseStep) || 1;
+        el.step = String(Math.max(0.01, b * 0.1));
+      } else {
+        el.step = el.dataset.baseStep;
+      }
+    } else {
+      _activeSliderEl = null;
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if ((e.key === 'Shift' || e.key === 'Alt') && _activeSliderEl && _activeSliderEl.dataset.baseStep) {
+      const b = parseFloat(_activeSliderEl.dataset.baseStep) || 1;
+      _activeSliderEl.step = String(Math.max(0.01, b * 0.1));
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if ((e.key === 'Shift' || e.key === 'Alt') && _activeSliderEl && _activeSliderEl.dataset.baseStep) {
+      _activeSliderEl.step = _activeSliderEl.dataset.baseStep;
+    }
+  });
+  window.addEventListener('pointerup', () => {
+    if (_activeSliderEl && _activeSliderEl.dataset.baseStep) {
+      _activeSliderEl.step = _activeSliderEl.dataset.baseStep;
+    }
+    _activeSliderEl = null;
+  });
+  document.addEventListener('wheel', (e) => {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT' || el.type !== 'range') return;
+    if (document.activeElement !== el && _activeSliderEl !== el) return;
+    e.preventDefault();
+    if (!el.dataset.baseStep) el.dataset.baseStep = el.step || '1';
+    const baseStep = parseFloat(el.dataset.baseStep) || 1;
+    const mult = (e.shiftKey || e.altKey) ? 0.1 : (e.ctrlKey ? 5 : 1);
+    const delta = (e.deltaY < 0 ? 1 : -1) * baseStep * mult;
+    const min = el.min !== '' ? parseFloat(el.min) : -Infinity;
+    const max = el.max !== '' ? parseFloat(el.max) : Infinity;
+    const cur = parseFloat(el.value) || 0;
+    const next = Math.max(min, Math.min(max, Math.round((cur + delta) * 1000) / 1000));
+    el.step = String(Math.min(baseStep, baseStep * mult));
+    el.value = String(next);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }, { passive: false });
   const rmBtnEl = document.getElementById('btnRenderMode');
   if (rmBtnEl) {
     rmBtnEl.addEventListener('click', () => {
@@ -3997,6 +4543,7 @@
     else if (k === 'p') { setTool('terrain'); }
     else if (k === 'k') { setTool('ramp'); }
     else if (k === 'j') { setTool('stair'); }
+    else if (k === 't') { setTool('tree'); }
     else if (k === 'h') { setTool('water'); }
     else if (k === 'd') { setTool('dimension'); }
     else if (k === 'l') { setTool('line'); }
@@ -4076,7 +4623,10 @@
         floorHeight: Math.max(1.5, Math.min(14, Math.round(((v.floorHeight || 3.0) + dh) * 10) / 10))
       })));
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (state.selectedIds.length) {
+      if (getMultiSelectCount() > 1 || (getMultiSelectCount() === 1 && !state.selectedIds.length && !state.selectedItem)) {
+        e.preventDefault();
+        deleteMultiSelection();
+      } else if (state.selectedIds.length) {
         e.preventDefault();
         removeVolumes(state.selectedIds);
       } else if (state.selectedItem) {
@@ -4085,12 +4635,13 @@
         else if (state.selectedItem.kind === 'line' || state.selectedItem.kind === 'text') deleteAnnotation(state.selectedItem.id);
         else if (state.selectedItem.kind === 'terrain') deleteTerrainMod(state.selectedItem.id);
         else if (state.selectedItem.kind === 'circulation') deleteCirculation(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'tree') deletePlacedTree(state.selectedItem.id);
         else if (state.selectedItem.kind === 'waterway') deleteWaterway(state.selectedItem.id);
         else if (state.selectedItem.kind === 'waternode') deleteWaterNode(state.selectedItem.id);
         else if (state.selectedItem.kind === 'section') clearSelection();
       }
     } else if (e.key === 'Escape') {
-      if (state.selectedItem) clearSelection();
+      if (state.selectedItem || getMultiSelectCount() > 0) clearSelection();
       setTool('select');
     }
   });
@@ -4120,6 +4671,13 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addPlacedTree,
+    updatePlacedTree,
+    deletePlacedTree,
+    setMultiSelection,
+    filterMultiSelection,
+    deleteMultiSelection,
+    setPlanRotation,
     addWaterway,
     updateWaterway,
     deleteWaterway,
@@ -4127,6 +4685,7 @@
     updateWaterNode,
     deleteWaterNode,
     generateWaterChain,
+    saveIterationSnapshot,
     setActivePlane,
     getLayerColor,
     getRainwaterAnalysis,

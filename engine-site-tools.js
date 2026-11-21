@@ -191,8 +191,10 @@
       retainingWalls: raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : true,
       wallAlign: _cleanWallAlign(raw && raw.wallAlign),
       wallThickness: raw && Number.isFinite(Number(raw.wallThickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.wallThickness))) : 0.35,
-      parapetHeight: raw && Number.isFinite(Number(raw.parapetHeight)) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
-      batterSlope: raw && Number.isFinite(Number(raw.batterSlope)) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : 0
+      parapetHeight: (raw && raw.parapetHeight !== undefined && raw.parapetHeight !== '' && Number.isFinite(Number(raw.parapetHeight))) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
+      batterSlope: raw && Number.isFinite(Number(raw.batterSlope)) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : 0,
+      planted: !!(raw && raw.planted),
+      plantStyle: (raw && ['terrace', 'meadow', 'orchard'].includes(raw.plantStyle)) ? raw.plantStyle : 'terrace'
     };
   }
 
@@ -305,7 +307,7 @@
     const align = _cleanWallAlign(mod.wallAlign);
     const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
     const inOff = align === 'outward' ? 0 : (align === 'inward' ? -thick : -thick * 0.5);
-    const parapet = Math.max(0, mod.parapetHeight || 0);
+    const parapet = Number.isFinite(Number(mod.parapetHeight)) ? Math.max(0, Number(mod.parapetHeight)) : 0.25;
 
     // Outward unit normals N_i for CCW polygon: right-hand of T_i = (ty, -tx)
     const tangents = [];
@@ -2067,6 +2069,29 @@
     };
   }
 
+  function normalizePlacedTree(raw) {
+    const validKinds = ['canopy', 'conifer', 'palm', 'shrub'];
+    const kind = (raw && validKinds.includes(raw.kind)) ? raw.kind : 'canopy';
+    const defR = kind === 'shrub' ? 1.4 : (kind === 'conifer' ? 2.4 : (kind === 'palm' ? 2.0 : 3.4));
+    const defH = kind === 'shrub' ? 1.8 : (kind === 'palm' ? 9.0 : (kind === 'conifer' ? 11.0 : 8.5));
+    const defCol = kind === 'conifer' ? '#587854' : (kind === 'palm' ? '#7a965c' : (kind === 'shrub' ? '#859c6a' : '#6c8a62'));
+    const x = Number(raw && raw.x) || 0;
+    const y = Number(raw && raw.y) || 0;
+    const e = eng();
+    const gz = (e && e.getPadGroundZ) ? e.getPadGroundZ(x, y) : (e ? e.getGroundZ(x, y) : 1975);
+    return {
+      id: (raw && raw.id) || ('tree-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      name: (raw && raw.name) || (kind === 'shrub' ? 'Shrub Cluster' : 'Tree'),
+      kind,
+      x: Math.round(x * 100) / 100,
+      y: Math.round(y * 100) / 100,
+      z: raw && Number.isFinite(Number(raw.z)) ? Number(raw.z) : Math.round(gz * 100) / 100,
+      radius: raw && Number.isFinite(Number(raw.radius)) ? Math.max(0.5, Math.min(12, Number(raw.radius))) : defR,
+      height: raw && Number.isFinite(Number(raw.height)) ? Math.max(0.8, Math.min(28, Number(raw.height))) : defH,
+      color: (raw && raw.color) || defCol
+    };
+  }
+
   window.GROUNDWORK_SITE_TOOLS = {
     rectContainsAllPoints,
     rectIntersectsSegment,
@@ -2096,6 +2121,7 @@
     formatDayOfYear,
     formatHourIST,
     computeSolarPosition,
-    computeSunAnalysis
+    computeSunAnalysis,
+    normalizePlacedTree
   };
 })();
