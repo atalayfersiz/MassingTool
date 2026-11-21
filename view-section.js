@@ -488,7 +488,7 @@
           const totalH = Math.max(1.5, Math.min(24, sec.z - this.dragState.zBase - (this.dragState.roofOffsetAtGrip || 0)));
           const snappedTotal = Math.round(totalH * 10) / 10;
           const newFloorH = Math.max(1.2, Math.round((snappedTotal / this.dragState.floors) * 10) / 10);
-          this.api.updateVolume(this.dragState.id, { floorHeight: newFloorH }, { silentUndo: true });
+          this.api.updateVolume(this.dragState.id, { floorHeight: newFloorH }, { silentUndo: true, sourceView: 'section' });
           return;
         }
 
@@ -516,7 +516,7 @@
               zBase: Math.round((orig.zBase + dz) * 100) / 100
             });
           }
-          this.api.updateVolumesBatch(updates, { silentUndo: true });
+          this.api.updateVolumesBatch(updates, { silentUndo: true, sourceView: 'section' });
           return;
         }
 
@@ -555,7 +555,7 @@
           const patch = d.end === 'start'
             ? (d.autoTerrainZ ? { startLift: lift } : { startLift: lift, zStart: Math.round(newZ * 100) / 100 })
             : (d.autoTerrainZ ? { endLift: lift } : { endLift: lift, zEnd: Math.round(newZ * 100) / 100 });
-          this.api.updateCirculation(d.circId, patch, { silentUndo: true });
+          this.api.updateCirculation(d.circId, patch, { silentUndo: true, sourceView: 'section' });
           return;
         }
 
@@ -572,7 +572,7 @@
           const patch = this.dragState.mode === 'offset'
             ? { deltaZ: Math.round((this.dragState.origDeltaZ + effDz) * 100) / 100 }
             : { targetZ: Math.round((this.dragState.origTargetZ + effDz) * 100) / 100 };
-          this.api.updateTerrainMod(this.dragState.modId, patch, { silentUndo: true });
+          this.api.updateTerrainMod(this.dragState.modId, patch, { silentUndo: true, sourceView: 'section' });
           return;
         }
 
@@ -753,20 +753,28 @@
 
     _palette() {
       const dark = this.api.getState().theme === 'dark';
+      const colOf = (k, fb) => (this.api.getLayerColor ? this.api.getLayerColor(k) : fb) || fb;
+      const cutC = colOf('cut', dark ? '#d47a61' : '#b85d43');
+      const fillC = colOf('fill', dark ? '#d8b463' : '#b58a2d');
+      const bldgC = colOf('buildings', dark ? '#7d776c' : '#8c867a');
+      const wallC = colOf('padWall', dark ? '#787166' : '#6e685d');
+      const rainC = colOf('rainwater', dark ? '#69b3e7' : '#2c76a8');
       return dark ? {
         bg: '#181715',
-        bldgCutFill: 'rgba(72, 68, 60, 0.55)',
-        bldgProjFill: 'rgba(66, 62, 55, 0.25)',
-        bldgCutStroke: '#7d776c',
-        bldgProjStroke: 'rgba(130, 124, 112, 0.45)',
+        bldgCutFill: this._rgba(bldgC, 0.48),
+        bldgProjFill: this._rgba(bldgC, 0.22),
+        bldgCutStroke: bldgC,
+        bldgProjStroke: this._rgba(bldgC, 0.45),
+        padWall: wallC,
+        rainStream: rainC,
         projText: '#a49d91',
         earthFill: 'rgba(64, 59, 51, 0.48)',
         earthHatch: 'rgba(168, 158, 140, 0.14)',
         groundLine: '#b8b0a1',
-        cutFill: 'rgba(212, 122, 97, 0.36)',
-        cutStroke: '#d47a61',
-        fillFill: 'rgba(216, 180, 99, 0.38)',
-        fillStroke: '#d8b463',
+        cutFill: this._rgba(cutC, 0.36),
+        cutStroke: cutC,
+        fillFill: this._rgba(fillC, 0.38),
+        fillStroke: fillC,
         floorLine: 'rgba(236, 232, 223, 0.45)',
         ink: '#ece8df',
         inkSub: '#cbc4b7',
@@ -774,8 +782,8 @@
         gripFill: '#21201d',
         badgeBg: 'rgba(33, 32, 29, 0.94)',
         badgeBorder: '#504b42',
-        cutText: '#e08975',
-        fillText: '#e0be6f',
+        cutText: cutC,
+        fillText: fillC,
         gridMajor: 'rgba(236, 232, 223, 0.11)',
         gridMinor: 'rgba(236, 232, 223, 0.045)',
         plotTick: 'rgba(236, 232, 223, 0.45)',
@@ -785,18 +793,20 @@
         summaryBorder: '#36332e'
       } : {
         bg: '#f6f4ef',
-        bldgCutFill: 'rgba(185, 179, 166, 0.45)',
-        bldgProjFill: 'rgba(196, 190, 178, 0.22)',
-        bldgCutStroke: '#8c867a',
-        bldgProjStroke: 'rgba(140, 134, 122, 0.45)',
+        bldgCutFill: this._rgba(bldgC, 0.42),
+        bldgProjFill: this._rgba(bldgC, 0.20),
+        bldgCutStroke: bldgC,
+        bldgProjStroke: this._rgba(bldgC, 0.45),
+        padWall: wallC,
+        rainStream: rainC,
         projText: '#6d685f',
         earthFill: 'rgba(206, 198, 182, 0.42)',
         earthHatch: 'rgba(130, 120, 102, 0.16)',
         groundLine: '#4e483e',
-        cutFill: 'rgba(184, 93, 67, 0.34)',
-        cutStroke: '#b85d43',
-        fillFill: 'rgba(201, 162, 82, 0.38)',
-        fillStroke: '#b58a2d',
+        cutFill: this._rgba(cutC, 0.34),
+        cutStroke: cutC,
+        fillFill: this._rgba(fillC, 0.38),
+        fillStroke: fillC,
         floorLine: 'rgba(34, 32, 29, 0.45)',
         ink: '#22201d',
         inkSub: '#4a453c',
@@ -804,8 +814,8 @@
         gripFill: '#fcfbf8',
         badgeBg: 'rgba(252, 251, 248, 0.92)',
         badgeBorder: '#bdb5a5',
-        cutText: '#9c4030',
-        fillText: '#8d6a1f',
+        cutText: cutC,
+        fillText: fillC,
         gridMajor: 'rgba(34, 32, 29, 0.10)',
         gridMinor: 'rgba(34, 32, 29, 0.045)',
         plotTick: 'rgba(34, 32, 29, 0.45)',
@@ -972,10 +982,11 @@
         ctx.restore();
       }
 
-      // 3. Draw site boundary intersections + original dashed grade + Terrain Pad Cut/Fill & Retaining Walls
+      // 3. Draw site boundary intersections + original dashed grade + Terrain Pad Cut/Fill & Retaining Walls + Water System
       this._drawSiteBoundaryTicks(ctx, basis, h, pal);
       this._drawTerrainModSlices(ctx, state, plane, basis, pal);
       this._drawCirculationSlices(ctx, state, plane, pal);
+      this._drawWaterSystemSlices(ctx, state, plane, basis, pal);
 
       // 4. Draw Cut & Fill soil polygons for cut spaces
       let cutSectionTotal = 0;
@@ -1021,7 +1032,8 @@
           ctx.lineTo(sp.x, sp.y);
         }
         ctx.closePath();
-        ctx.fillStyle = this._rgba(cat.color, isSel ? 0.36 : 0.24);
+        const isOpaque = state.layers.transparentBubbles === false;
+        ctx.fillStyle = this._rgba(cat.color, isOpaque ? (isSel ? 0.92 : 0.82) : (isSel ? 0.36 : 0.24));
         ctx.fill();
 
         // Floor dividers when multi-floor
@@ -1094,7 +1106,17 @@
         const cy = p1.y + bh * 0.5;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillStyle = pal.ink;
+        let labelInk = pal.ink;
+        let labelSub = pal.inkSub;
+        if (state.layers.transparentBubbles === false && bw >= 54 && bh >= 28) {
+          const hm = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(cat.color || '');
+          if (hm) {
+            const yiq = (parseInt(hm[1], 16) * 299 + parseInt(hm[2], 16) * 587 + parseInt(hm[3], 16) * 114) / 1000;
+            labelInk = yiq >= 145 ? '#1a1815' : '#faf8f5';
+            labelSub = yiq >= 145 ? '#3b3730' : '#ded9ce';
+          }
+        }
+        ctx.fillStyle = labelInk;
         const nameTxt = `${sl.vol.ref} ${sl.vol.short}`;
         const metaTxt = `${sl.dims.totalArea.toFixed(0)} m² · H ${sl.dims.totalHeight.toFixed(1)}m`;
 
@@ -1102,9 +1124,10 @@
           ctx.font = '600 11px sans-serif';
           ctx.fillText(nameTxt, cx, cy - 6);
           ctx.font = '10px ui-monospace, monospace';
-          ctx.fillStyle = pal.inkSub;
+          ctx.fillStyle = labelSub;
           ctx.fillText(metaTxt, cx, cy + 7);
         } else {
+          ctx.fillStyle = pal.ink;
           ctx.font = '600 10px sans-serif';
           ctx.fillText(`${nameTxt} · ${sl.dims.totalArea.toFixed(0)}m²`, cx, gripY - 11);
         }
@@ -1930,13 +1953,15 @@
         ctx.setLineDash([]);
         ctx.globalAlpha = 1;
 
-        // Draw solid retaining wall bars at cut boundary stations
+        // Draw solid retaining wall bars at cut boundary stations (respecting inward/center/outward sLeft..sRight)
         for (const ws of sl.wallStations) {
-          const pTop = this.secToScreen(ws.s - ws.thickness * 0.5, ws.zHigh);
-          const pBot = this.secToScreen(ws.s + ws.thickness * 0.5, ws.zLow);
+          const s0 = ws.sLeft !== undefined ? ws.sLeft : (ws.s - ws.thickness * 0.5);
+          const s1 = ws.sRight !== undefined ? ws.sRight : (ws.s + ws.thickness * 0.5);
+          const pTop = this.secToScreen(s0, ws.zHigh);
+          const pBot = this.secToScreen(s1, ws.zLow);
           const ww = Math.max(4, pBot.x - pTop.x);
           const wh = Math.max(4, pBot.y - pTop.y);
-          ctx.fillStyle = isDark ? '#787166' : '#6e685d';
+          ctx.fillStyle = pal.padWall || (isDark ? '#787166' : '#6e685d');
           ctx.strokeStyle = isSel ? pal.ink : pal.groundLine;
           ctx.lineWidth = isSel ? 1.8 : 1.1;
           ctx.fillRect(pTop.x, pTop.y, ww, wh);
@@ -2040,6 +2065,104 @@
         }
         ctx.restore();
       }
+    }
+
+    _drawWaterSystemSlices(ctx, state, plane, basis, pal) {
+      if (!(state.layers.waterSystem !== false || state.layers.rainwater || state.tool === 'water')) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const isDark = state.theme === 'dark';
+      const rainCol = pal.rainStream || (isDark ? '#69b3e7' : '#2c76a8');
+
+      ctx.save();
+      // 1. Waterways crossing the section plane
+      for (const ww of (state.waterways || [])) {
+        if (!ww.pts || ww.pts.length < 2) continue;
+        const col = ww.kind === 'greywater' ? '#5c8c4e' : (ww.kind === 'pipe' ? '#6c5fa8' : rainCol);
+        const lp = ww.pts.map(p => eng.worldToPlane(p.x, p.y, basis));
+        for (let i = 0; i < lp.length - 1; i++) {
+          const a = lp[i], b = lp[i + 1];
+          if ((a.depth >= 0 && b.depth < 0) || (b.depth >= 0 && a.depth < 0)) {
+            const t = a.depth / (a.depth - b.depth);
+            const sX = a.s + t * (b.s - a.s);
+            const wp = eng.planeToWorld(sX, 0, basis);
+            const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y);
+            if (ww.kind === 'pipe' || ww.kind === 'greywater') {
+              const zInv = gz - (ww.invertDepthM || 0.55);
+              const sp = this.secToScreen(sX, zInv);
+              ctx.fillStyle = this._rgba(col, 0.35);
+              ctx.strokeStyle = col;
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            } else {
+              const hw = Math.max(0.35, (ww.width || 1.0) * 0.5);
+              const zBot = gz - (ww.invertDepthM || 0.4);
+              const pL = this.secToScreen(sX - hw, gz);
+              const pM = this.secToScreen(sX, zBot);
+              const pR = this.secToScreen(sX + hw, gz);
+              ctx.strokeStyle = col;
+              ctx.fillStyle = this._rgba(col, 0.25);
+              ctx.lineWidth = 1.6;
+              ctx.beginPath();
+              ctx.moveTo(pL.x, pL.y);
+              ctx.lineTo(pM.x, pM.y);
+              ctx.lineTo(pR.x, pR.y);
+              ctx.closePath();
+              ctx.fill();
+              ctx.stroke();
+            }
+            const spLbl = this.secToScreen(sX, gz + 0.6);
+            ctx.font = '600 8.5px ui-monospace, monospace';
+            ctx.fillStyle = col;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(ww.name || ww.kind, spLbl.x, spLbl.y);
+          }
+        }
+      }
+
+      // 2. Water nodes projected within ±12m of the section plane
+      for (const wn of (state.waterNodes || [])) {
+        const lp = eng.worldToPlane(wn.x, wn.y, basis);
+        if (Math.abs(lp.depth) > 12) continue;
+        const gz = wn.z || (eng.getPadGroundZ ? eng.getPadGroundZ(wn.x, wn.y) : eng.getGroundZ(wn.x, wn.y));
+        const col = wn.kind === 'reed-bed' ? '#5c8c4e' : (wn.kind === 'first-flush' ? '#c78c32' : rainCol);
+        ctx.globalAlpha = Math.abs(lp.depth) <= 1.5 ? 0.92 : 0.48;
+        if (wn.kind === 'cistern') {
+          const r = Math.max(1.2, Math.min(3.0, Math.sqrt((wn.capacityM3 || 30) / 8)));
+          const p1 = this.secToScreen(lp.s - r, gz + 0.4);
+          const p2 = this.secToScreen(lp.s + r, gz - 1.6);
+          ctx.fillStyle = this._rgba(col, 0.30);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.4;
+          ctx.fillRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+          ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+        } else if (wn.kind === 'reed-bed') {
+          const hw = Math.max(1.2, Math.min(3.5, Math.sqrt(wn.areaM2 || 15) * 0.5));
+          const p1 = this.secToScreen(lp.s - hw, gz + 0.35);
+          const p2 = this.secToScreen(lp.s + hw, gz - 0.35);
+          ctx.fillStyle = this._rgba('#5c8c4e', 0.35);
+          ctx.strokeStyle = '#5c8c4e';
+          ctx.lineWidth = 1.4;
+          ctx.fillRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+          ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+        } else {
+          const sp = this.secToScreen(lp.s, gz + 0.3);
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const lbl = this.secToScreen(lp.s, gz + 0.8);
+        ctx.font = '600 8.5px ui-monospace, monospace';
+        ctx.fillStyle = col;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`${wn.name}${wn.kind === 'cistern' ? ` ${wn.capacityM3}m³` : ''}`, lbl.x, lbl.y);
+      }
+      ctx.restore();
     }
 
     _esc(str) {

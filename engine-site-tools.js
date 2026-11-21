@@ -161,6 +161,12 @@
     return Math.round(d * 100) / 100;
   }
 
+  const _modEwCache = new Map();
+
+  function _cleanWallAlign(val) {
+    return (val === 'inward' || val === 'outward') ? val : 'center';
+  }
+
   function normalizeTerrainMod(raw) {
     const pts = Array.isArray(raw && raw.pts) ? raw.pts.map(p => ({ x: Number(_ptXY(p).x) || 0, y: Number(_ptXY(p).y) || 0 })) : [];
     const stats = getPolygonStats(pts);
@@ -183,6 +189,7 @@
       targetZ,
       deltaZ,
       retainingWalls: raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : true,
+      wallAlign: _cleanWallAlign(raw && raw.wallAlign),
       wallThickness: raw && Number.isFinite(Number(raw.wallThickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.wallThickness))) : 0.35,
       parapetHeight: raw && Number.isFinite(Number(raw.parapetHeight)) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
       batterSlope: raw && Number.isFinite(Number(raw.batterSlope)) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : 0
@@ -295,7 +302,9 @@
     const padZ = mod.mode === 'offset' ? (stats.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ;
     const n = pts.length;
     const thick = Math.max(0.15, mod.wallThickness || 0.35);
-    const halfT = thick * 0.5;
+    const align = _cleanWallAlign(mod.wallAlign);
+    const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
+    const inOff = align === 'outward' ? 0 : (align === 'inward' ? -thick : -thick * 0.5);
     const parapet = Math.max(0, mod.parapetHeight || 0);
 
     // Outward unit normals N_i for CCW polygon: right-hand of T_i = (ty, -tx)
@@ -332,9 +341,10 @@
         my /= mLen;
       }
       const denom = Math.max(0.35, mx * nCurr.x + my * nCurr.y);
-      const offset = halfT / denom;
-      outerPts.push({ x: pts[i].x + mx * offset, y: pts[i].y + my * offset });
-      innerPts.push({ x: pts[i].x - mx * offset, y: pts[i].y - my * offset });
+      const scaleOut = outOff / denom;
+      const scaleIn = inOff / denom;
+      outerPts.push({ x: pts[i].x + mx * scaleOut, y: pts[i].y + my * scaleOut });
+      innerPts.push({ x: pts[i].x + mx * scaleIn, y: pts[i].y + my * scaleIn });
     }
 
     const positions = [];
@@ -397,15 +407,20 @@
       }
     }
 
-    return { positions, innerPts, outerPts, cx, cy, padZ };
+    return { positions, innerPts, outerPts, pts, cx, cy, padZ, wallAlign: align };
   }
 
   function computeTerrainModEarthwork(mod) {
-    const stats = getPolygonStats(mod.pts);
-    if (!mod.pts || mod.pts.length < 3) {
-      return { ...stats, cutVol: 0, fillVol: 0, netVol: 0, maxCutDepth: 0, maxFillHeight: 0, maxWallHeight: 0, wallArea: 0 };
+    if (!mod || !mod.pts || mod.pts.length < 3) {
+      return { ...getPolygonStats(mod && mod.pts), cutVol: 0, fillVol: 0, netVol: 0, maxCutDepth: 0, maxFillHeight: 0, maxWallHeight: 0, wallArea: 0 };
     }
     const e = eng();
+    const ver = e.getTerrainVersion ? e.getTerrainVersion() : 0;
+    const ewKey = `${ver}|${mod.mode}|${(Number(mod.targetZ) || 0).toFixed(3)}|${(Number(mod.deltaZ) || 0).toFixed(3)}|${mod.retainingWalls !== false}|${(Number(mod.parapetHeight) || 0).toFixed(3)}|${mod.pts.map(p => (Number(p.x) || 0).toFixed(2) + ',' + (Number(p.y) || 0).toFixed(2)).join(';')}`;
+    const cached = _modEwCache.get(ewKey);
+    if (cached) return cached;
+
+    const stats = getPolygonStats(mod.pts);
     const span = Math.max(stats.maxX - stats.minX, stats.maxY - stats.minY, 1);
     const step = Math.max(0.45, Math.min(1.2, span / 22));
     const dA = step * step;
@@ -458,7 +473,7 @@
       }
     }
 
-    return {
+    const ewRes = {
       ...stats,
       cutVol,
       fillVol,
@@ -468,6 +483,9 @@
       maxWallHeight,
       wallArea
     };
+    if (_modEwCache.size > 120) _modEwCache.clear();
+    _modEwCache.set(ewKey, ewRes);
+    return ewRes;
   }
 
   function _extractDiffPolysFromSamples(samples, sign) {
@@ -569,14 +587,21 @@
       fillPolys.push(..._extractDiffPolysFromSamples(samples, -1));
 
       if (mod.retainingWalls !== false) {
-        for (const ws of [sA, sB]) {
+        const align = _cleanWallAlign(mod.wallAlign);
+        const thick = mod.wallThickness || 0.35;
+        const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
+        const inOff = align === 'outward' ? 0 : (align === 'inward' ? -thick : -thick * 0.5);
+        for (const wsInfo of [{ ws: sA, side: -1 }, { ws: sB, side: 1 }]) {
+          const ws = wsInfo.ws;
           const wp = e.planeToWorld(ws, 0, basis);
           const origZ = e.getOriginalGroundZ(wp.x, wp.y);
           const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
           const zLow = Math.min(origZ, modZ) - 0.35;
           const zHigh = Math.max(origZ, modZ) + (mod.parapetHeight || 0);
           if (zHigh - zLow > 0.2) {
-            wallStations.push({ s: ws, zLow, zHigh, thickness: mod.wallThickness || 0.35 });
+            const sLeft = wsInfo.side < 0 ? (ws - outOff) : (ws + inOff);
+            const sRight = wsInfo.side < 0 ? (ws - inOff) : (ws + outOff);
+            wallStations.push({ s: ws, sLeft, sRight, zLow, zHigh, thickness: thick, wallAlign: align });
           }
         }
       }
@@ -958,10 +983,157 @@
   }
 
   /* ============================================================
-     4. Rainwater Flow & Collection Analysis (D8 + Streamlines + Harvesting)
+     4. Kotagiri Water Collection, Routing & D8 Runoff System
      ============================================================ */
+  function normalizeWaterway(raw) {
+    const valid = ['swale', 'interceptor', 'channel', 'pipe', 'greywater'];
+    const kind = (raw && valid.includes(raw.kind)) ? raw.kind : 'swale';
+    const defW = kind === 'swale' ? 1.0 : (kind === 'pipe' || kind === 'greywater' ? 0.25 : 0.6);
+    const defNames = {
+      swale: 'Contour Swale',
+      interceptor: 'Interceptor Drain',
+      channel: 'Stone Channel',
+      pipe: 'Roof Drain Pipe',
+      greywater: 'Greywater Pipe'
+    };
+    const pts = Array.isArray(raw && raw.pts)
+      ? raw.pts.map(p => ({ x: Number(_ptXY(p).x) || 0, y: Number(_ptXY(p).y) || 0 }))
+      : [];
+    return {
+      id: (raw && raw.id) || ('ww-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      kind,
+      name: (raw && raw.name) || defNames[kind],
+      width: raw && Number.isFinite(Number(raw.width)) ? Math.max(0.15, Math.min(4.0, Number(raw.width))) : defW,
+      depth: raw && Number.isFinite(Number(raw.depth)) ? Math.max(0.1, Math.min(1.5, Number(raw.depth))) : 0.35,
+      pts,
+      targetNodeId: (raw && raw.targetNodeId) || null
+    };
+  }
+
+  function normalizeWaterNode(raw) {
+    const valid = ['first-flush', 'check-soak', 'cistern', 'reed-bed', 'outfall'];
+    const kind = (raw && valid.includes(raw.kind)) ? raw.kind : 'cistern';
+    const defNames = {
+      'first-flush': 'First-Flush Diverter',
+      'check-soak': 'Check / Soak Basin',
+      cistern: 'Rainwater Cistern',
+      'reed-bed': 'Greywater Reed-Bed',
+      outfall: 'Stream Outfall'
+    };
+    const defCap = kind === 'cistern' ? 25 : (kind === 'check-soak' ? 4 : (kind === 'first-flush' ? 1 : 0));
+    const defArea = kind === 'reed-bed' ? 16 : 0;
+    return {
+      id: (raw && raw.id) || ('wn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      kind,
+      name: (raw && raw.name) || defNames[kind],
+      x: raw && Number.isFinite(Number(raw.x)) ? Number(raw.x) : 0,
+      y: raw && Number.isFinite(Number(raw.y)) ? Number(raw.y) : 0,
+      capacityM3: raw && Number.isFinite(Number(raw.capacityM3)) ? Math.max(0, Math.min(500, Number(raw.capacityM3))) : defCap,
+      areaM2: raw && Number.isFinite(Number(raw.areaM2)) ? Math.max(0, Math.min(500, Number(raw.areaM2))) : defArea,
+      linkedVolId: (raw && raw.linkedVolId) || null
+    };
+  }
+
+  function closestPointOnPolyline(x, y, rawPts) {
+    const pts = (rawPts || []).map(_ptXY);
+    if (pts.length === 0) return { x, y, dist: Infinity, segIdx: 0, t: 0, totalT: 0, tx: 1, ty: 0 };
+    if (pts.length === 1) {
+      return { x: pts[0].x, y: pts[0].y, dist: Math.hypot(x - pts[0].x, y - pts[0].y), segIdx: 0, t: 0, totalT: 0, tx: 1, ty: 0 };
+    }
+    let bestD = Infinity;
+    let best = null;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      const len = Math.sqrt(len2);
+      const t = len2 > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / len2)) : 0;
+      const px = a.x + dx * t, py = a.y + dy * t;
+      const d = Math.hypot(x - px, y - py);
+      if (d < bestD) {
+        bestD = d;
+        best = {
+          x: px,
+          y: py,
+          dist: d,
+          segIdx: i,
+          t,
+          totalT: (i + t) / Math.max(1, pts.length - 1),
+          tx: len > 1e-6 ? dx / len : 1,
+          ty: len > 1e-6 ? dy / len : 0
+        };
+      }
+    }
+    return best;
+  }
+
+  function computeWaterwayProfile(ww) {
+    const pts = (ww && ww.pts) || [];
+    if (pts.length < 2) {
+      return { length: 0, startZ: 1975, endZ: 1975, drop: 0, avgSlopePct: 0, maxSegSlopePct: 0, uphillSegs: 0, erosionWarn: false, flatWarn: false, midPt: pts[0] || { x: 0, y: 0 }, vertZ: [] };
+    }
+    const e = eng();
+    const vertZ = pts.map(p => e.getGroundZ(p.x, p.y));
+    let totalLen = 0;
+    let maxSegSlopePct = 0;
+    let uphillSegs = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      totalLen += len;
+      if (len > 0.2) {
+        const dz = vertZ[i] - vertZ[i + 1]; // positive = downhill
+        const slPct = (Math.abs(dz) / len) * 100;
+        if (slPct > maxSegSlopePct) maxSegSlopePct = slPct;
+        if (dz < -0.12) uphillSegs++;
+      }
+    }
+    const startZ = vertZ[0];
+    const endZ = vertZ[vertZ.length - 1];
+    const drop = startZ - endZ;
+    const avgSlopePct = totalLen > 0.2 ? (drop / totalLen) * 100 : 0;
+    const erosionWarn = (ww.kind === 'swale' || ww.kind === 'channel') && maxSegSlopePct > 8.5;
+    const flatWarn = totalLen > 5 && avgSlopePct >= 0 && avgSlopePct < 0.5;
+    // Midpoint along polyline
+    let half = totalLen * 0.5, acc = 0, midPt = { x: pts[0].x, y: pts[0].y };
+    for (let i = 0; i < pts.length - 1; i++) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (acc + len >= half && len > 1e-6) {
+        const f = (half - acc) / len;
+        midPt = { x: pts[i].x + (pts[i + 1].x - pts[i].x) * f, y: pts[i].y + (pts[i + 1].y - pts[i].y) * f };
+        break;
+      }
+      acc += len;
+    }
+    return {
+      length: Math.round(totalLen * 10) / 10,
+      startZ: Math.round(startZ * 100) / 100,
+      endZ: Math.round(endZ * 100) / 100,
+      drop: Math.round(drop * 100) / 100,
+      avgSlopePct: Math.round(avgSlopePct * 10) / 10,
+      maxSegSlopePct: Math.round(maxSegSlopePct * 10) / 10,
+      uphillSegs,
+      erosionWarn,
+      flatWarn,
+      midPt,
+      vertZ
+    };
+  }
+
+  function isWetSpace(vol) {
+    if (!vol) return false;
+    if (['A1', 'A2', 'A3', 'B3', 'B5', 'B6'].includes(vol.ref)) return true;
+    const kws = vol.keywords || [];
+    return kws.includes('wet-plumbing') || kws.includes('kitchen') || kws.includes('sanitary');
+  }
+
+  function getWetSpaceDailyL(vol) {
+    const map = { A1: 120, A2: 120, A3: 150, B3: 350, B5: 250, B6: 140 };
+    return (vol && map[vol.ref]) || 120;
+  }
+
   function computeRainwaterAnalysis(state, opts = {}) {
     const e = eng();
+    const site = window.GROUNDWORK_SITE;
     const cfg = Object.assign({ intensityMmHr: 50, durationHr: 1.0, annualMm: 1600 }, state && state.rainConfig, opts);
     const intensity = Math.max(5, Math.min(250, Number(cfg.intensityMmHr) || 50));
     const duration = Math.max(0.2, Math.min(24, Number(cfg.durationHr) || 1.0));
@@ -983,6 +1155,9 @@
     const volumes = (state && state.volumes) || [];
     const mods = (state && state.terrainMods) || [];
     const circs = (state && state.circulations) || [];
+    const userWaterways = ((state && state.waterways) || []).filter(w => w && w.pts && w.pts.length >= 2);
+    const openChannels = userWaterways.filter(w => w.kind === 'swale' || w.kind === 'interceptor' || w.kind === 'channel');
+    const userNodes = (state && state.waterNodes) || [];
     const useGross = !!(state && state.useGross);
 
     for (let iy = 0; iy < ny; iy++) {
@@ -994,6 +1169,7 @@
         const gz = e.getGroundZ(wx, wy);
         zArr[idx] = gz;
         let wallBump = 0;
+        let swaleCut = 0;
         let coeff = 0.30; // natural vegetated slope
         for (const m of mods) {
           if (e.pointInPolygon(wx, wy, m.pts)) {
@@ -1007,17 +1183,24 @@
         }
         for (const v of volumes) {
           if (e.pointInFootprint(wx, wy, v, useGross)) {
-            coeff = 0.85; // impervious building roof
+            coeff = v.ref === 'D1' ? 0.38 : (v.ref === 'D10' ? 0.78 : 0.85);
             break;
           }
         }
-        hFlow[idx] = gz + wallBump;
+        for (const ww of openChannels) {
+          const cp = closestPointOnPolyline(wx, wy, ww.pts);
+          if (cp.dist <= Math.max(1.3, (ww.width || 0.8) * 1.1)) {
+            swaleCut = Math.max(swaleCut, 0.42);
+            wallBump = 0;
+          }
+        }
+        hFlow[idx] = gz + wallBump - swaleCut;
         cArr[idx] = coeff;
         inSite[idx] = e.pointInSiteBoundary(wx, wy) ? 1 : 0;
       }
     }
 
-    // D8 flow receiver
+    // D8 flow receiver + explicit downhill channel guidance
     const down = new Int32Array(total).fill(-1);
     const offsets = [
       [-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1],
@@ -1041,6 +1224,38 @@
       }
     }
 
+    // Guide cells sitting right on downhill user-drawn swales/interceptors
+    const wwProfiles = new Map();
+    for (const ww of userWaterways) {
+      wwProfiles.set(ww.id, computeWaterwayProfile(ww));
+    }
+    for (const ww of openChannels) {
+      const prof = wwProfiles.get(ww.id);
+      if (!prof || prof.drop < -0.2) continue;
+      for (let i = 0; i < ww.pts.length - 1; i++) {
+        const a = ww.pts[i], b = ww.pts[i + 1];
+        const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+        const nSt = Math.max(2, Math.ceil(segLen / 1.5));
+        const ux = (b.x - a.x) / Math.max(1e-6, segLen);
+        const uy = (b.y - a.y) / Math.max(1e-6, segLen);
+        for (let k = 0; k < nSt; k++) {
+          const wx = a.x + (b.x - a.x) * (k / nSt);
+          const wy = a.y + (b.y - a.y) * (k / nSt);
+          const ix = Math.round((wx - minX) / step);
+          const iy = Math.round((wy - minY) / step);
+          const nxCell = Math.round(((wx + ux * step * 1.1) - minX) / step);
+          const nyCell = Math.round(((wy + uy * step * 1.1) - minY) / step);
+          if (ix > 0 && ix < nx - 1 && iy > 0 && iy < ny - 1 && nxCell > 0 && nxCell < nx - 1 && nyCell > 0 && nyCell < ny - 1) {
+            const idx0 = iy * nx + ix;
+            const idx1 = nyCell * nx + nxCell;
+            if (idx1 !== idx0 && zArr[idx1] <= zArr[idx0] + 0.35) {
+              down[idx0] = idx1;
+            }
+          }
+        }
+      }
+    }
+
     // Sort descending by hFlow to accumulate upstream area & weighted runoff
     const order = new Int32Array(total);
     for (let i = 0; i < total; i++) order[i] = i;
@@ -1057,11 +1272,12 @@
     for (let k = 0; k < total; k++) {
       const idx = order[k];
       const nb = down[idx];
-      if (nb >= 0) {
+      if (nb >= 0 && accArea[nb] < siteAreaUpperCap()) {
         accArea[nb] += accArea[idx];
         accRunoff[nb] += accRunoff[idx];
       }
     }
+    function siteAreaUpperCap() { return 12000; }
 
     const sampleGridAcc = (wx, wy) => {
       const ix = Math.max(0, Math.min(nx - 1, Math.round((wx - minX) / step)));
@@ -1076,7 +1292,7 @@
       return { dx: -gx, dy: -gy, mag: Math.hypot(gx, gy) };
     };
 
-    // Trace downhill continuous streamlines seeded on a 9m grid across site
+    // Trace downhill continuous streamlines (routed into drawn open channels when intercepted!)
     const streamlines = [];
     for (let y0 = minY + 6; y0 <= maxY - 6; y0 += 9) {
       for (let x0 = minX + 6; x0 <= maxX - 6; x0 += 9) {
@@ -1089,20 +1305,39 @@
           const accHere = sampleGridAcc(cx, cy);
           if (accHere > maxAccSeen) maxAccSeen = accHere;
           pts.push({ x: cx, y: cy, z: cz, acc: accHere });
-          const g = sampleFlowGrad(cx, cy);
-          if (g.mag < 0.008) break;
+
+          let dirX = 0, dirY = 0, inChannel = false;
+          for (const ww of openChannels) {
+            const prof = wwProfiles.get(ww.id);
+            if (!prof || prof.drop < 0) continue;
+            const cp = closestPointOnPolyline(cx, cy, ww.pts);
+            if (cp.dist <= 1.75 && cp.totalT < 0.96) {
+              dirX = cp.tx + (cp.x - cx) * 0.35;
+              dirY = cp.ty + (cp.y - cy) * 0.35;
+              const dLen = Math.hypot(dirX, dirY);
+              if (dLen > 1e-4) { dirX /= dLen; dirY /= dLen; inChannel = true; }
+              break;
+            }
+          }
+          if (!inChannel) {
+            const g = sampleFlowGrad(cx, cy);
+            if (g.mag < 0.008) break;
+            dirX = g.dx / g.mag;
+            dirY = g.dy / g.mag;
+          }
           const stepLen = 1.6;
-          const nxPt = cx + (g.dx / g.mag) * stepLen;
-          const nyPt = cy + (g.dy / g.mag) * stepLen;
+          const nxPt = cx + dirX * stepLen;
+          const nyPt = cy + dirY * stepLen;
           if (nxPt < minX + 2 || nxPt > maxX - 2 || nyPt < minY + 2 || nyPt > maxY - 2) break;
           const nzPt = e.getGroundZ(nxPt, nyPt);
-          if (nzPt > cz + 0.06) break;
-          // Check retaining wall barrier
+          if (!inChannel && nzPt > cz + 0.06) break;
           let blocked = false;
-          for (const m of mods) {
-            if (m.retainingWalls !== false && m.mode === 'flatten' && e.distPointToPolygonEdge(nxPt, nyPt, m.pts) < 0.7 && nzPt > cz) {
-              blocked = true;
-              break;
+          if (!inChannel) {
+            for (const m of mods) {
+              if (m.retainingWalls !== false && m.mode === 'flatten' && e.distPointToPolygonEdge(nxPt, nyPt, m.pts) < 0.7 && nzPt > cz) {
+                blocked = true;
+                break;
+              }
             }
           }
           if (blocked) break;
@@ -1128,15 +1363,9 @@
         if (isSink || isEdgeOutlet) {
           const score = accRunoff[idx] * (isSink ? 2.2 : 1.0);
           candidates.push({
-            ix,
-            iy,
-            x: wx,
-            y: wy,
-            z: zArr[idx],
-            catchmentM2: accArea[idx],
-            effAreaM2: accRunoff[idx],
-            isSink,
-            score
+            ix, iy, x: wx, y: wy, z: zArr[idx],
+            catchmentM2: accArea[idx], effAreaM2: accRunoff[idx],
+            isSink, score
           });
         }
       }
@@ -1147,9 +1376,7 @@
       if (collections.some(col => Math.hypot(col.x - cnd.x, col.y - cnd.y) < 12)) continue;
       collections.push({
         id: 'R' + (collections.length + 1),
-        x: cnd.x,
-        y: cnd.y,
-        z: cnd.z,
+        x: cnd.x, y: cnd.y, z: cnd.z,
         catchmentM2: Math.round(cnd.catchmentM2),
         peakLs: Math.round(((cnd.effAreaM2 * intensity) / 3600) * 10) / 10,
         stormM3: Math.round((cnd.effAreaM2 * (intensity * duration / 1000)) * 10) / 10,
@@ -1163,7 +1390,9 @@
     const riskVolumes = [];
     for (const v of volumes) {
       const dims = e.getEffectiveDims(v, useGross);
-      roofAreaM2 += dims.footprintArea;
+      if (v.ref !== 'D1' && v.ref !== 'D10') {
+        roofAreaM2 += dims.footprintArea;
+      }
       const vAcc = sampleGridAcc(v.x, v.y);
       const ix = Math.max(0, Math.min(nx - 1, Math.round((v.x - minX) / step)));
       const iy = Math.max(0, Math.min(ny - 1, Math.round((v.y - minY) / step)));
@@ -1193,6 +1422,310 @@
     const peakRunoffLs = (siteWeightedC * intensity) / 3600;
     const totalStormM3 = siteWeightedC * ((intensity * duration) / 1000);
 
+    // Full Kotagiri Water Collection & Greywater Routing System
+    const d7Vol = volumes.find(v => v.ref === 'D7');
+    const d1Vol = volumes.find(v => v.ref === 'D1');
+    const d6Vol = volumes.find(v => v.ref === 'D6');
+
+    const effectiveNodes = userNodes.map(n => ({ ...n, z: e.getGroundZ(n.x, n.y), virtual: false }));
+    if (d7Vol) {
+      if (!effectiveNodes.some(n => n.kind === 'cistern')) {
+        effectiveNodes.push({
+          id: 'virtual-d7-cistern',
+          kind: 'cistern',
+          name: 'D7 Cistern (Auto)',
+          x: d7Vol.x - 1.2,
+          y: d7Vol.y,
+          z: d7Vol.zBase,
+          capacityM3: Math.max(15, suggestedCisternM3 || 20),
+          areaM2: 0,
+          linkedVolId: d7Vol.id,
+          virtual: true
+        });
+      }
+      if (!effectiveNodes.some(n => n.kind === 'reed-bed')) {
+        effectiveNodes.push({
+          id: 'virtual-d7-reedbed',
+          kind: 'reed-bed',
+          name: 'D7 Reed-Bed (Auto)',
+          x: d7Vol.x + 1.5,
+          y: d7Vol.y,
+          z: d7Vol.zBase,
+          capacityM3: 0,
+          areaM2: Math.max(12, Math.round((d7Vol.area || 30) * 0.45)),
+          linkedVolId: d7Vol.id,
+          virtual: true
+        });
+      }
+    }
+
+    const nearestStreamPt = (px, py) => {
+      let best = { x: 48, y: -10, dist: Infinity };
+      for (const sw of (site && site.waterways ? site.waterways : [])) {
+        if (!sw.pts || sw.pts.length < 2) continue;
+        const cp = closestPointOnPolyline(px, py, sw.pts);
+        if (cp.dist < best.dist) best = { x: cp.x, y: cp.y, dist: cp.dist };
+      }
+      return best.dist < Infinity ? best : null;
+    };
+
+    const routes = [];
+    const roofAssignments = [];
+    let capturedRoofStormM3 = 0;
+
+    // 1. Route roofed buildings -> waterways or waterNodes
+    const roofCaptureTargetsWW = userWaterways.filter(w => w.kind === 'pipe' || w.kind === 'swale' || w.kind === 'channel' || w.kind === 'interceptor');
+    const roofCaptureNodes = effectiveNodes.filter(n => n.kind === 'first-flush' || n.kind === 'check-soak' || n.kind === 'cistern');
+
+    for (const v of volumes) {
+      if (v.ref === 'D1' || v.ref === 'D10') continue;
+      const dims = e.getEffectiveDims(v, useGross);
+      const vStorm = dims.footprintArea * 0.85 * ((intensity * duration) / 1000);
+      const wr = v.waterRoute || { mode: 'auto', targetId: null };
+
+      let targetPt = null;
+      let targetLabel = 'Unrouted';
+      let targetId = null;
+      let uphillWarn = false;
+
+      if (wr.mode !== 'none') {
+        if (wr.mode === 'manual' && wr.targetId) {
+          const tgtW = userWaterways.find(w => w.id === wr.targetId);
+          const tgtN = effectiveNodes.find(n => n.id === wr.targetId);
+          if (tgtW && tgtW.pts.length >= 2) {
+            const cp = closestPointOnPolyline(v.x, v.y, tgtW.pts);
+            targetPt = { x: cp.x, y: cp.y };
+            targetId = tgtW.id;
+            targetLabel = tgtW.name;
+            uphillWarn = e.getGroundZ(cp.x, cp.y) > v.zBase + dims.totalHeight;
+          } else if (tgtN) {
+            targetPt = { x: tgtN.x, y: tgtN.y };
+            targetId = tgtN.id;
+            targetLabel = tgtN.name;
+            uphillWarn = tgtN.z > v.zBase + dims.totalHeight;
+          }
+        }
+        if (!targetPt && wr.mode !== 'none') {
+          let bestScore = Infinity;
+          for (const ww of roofCaptureTargetsWW) {
+            const cp = closestPointOnPolyline(v.x, v.y, ww.pts);
+            if (cp.dist > 55) continue;
+            const zT = e.getGroundZ(cp.x, cp.y);
+            if (zT > v.zBase + dims.totalHeight + 1.0) continue;
+            const bonus = ww.kind === 'pipe' ? 0.72 : (ww.kind === 'swale' ? 0.85 : 1.0);
+            const sc = cp.dist * bonus;
+            if (sc < bestScore) {
+              bestScore = sc;
+              targetPt = { x: cp.x, y: cp.y };
+              targetId = ww.id;
+              targetLabel = ww.name;
+              uphillWarn = zT > v.zBase + 1.2;
+            }
+          }
+          for (const nd of roofCaptureNodes) {
+            const d = Math.hypot(nd.x - v.x, nd.y - v.y);
+            if (d > 55 || nd.z > v.zBase + dims.totalHeight + 1.0) continue;
+            const bonus = nd.kind === 'first-flush' ? 0.68 : (nd.kind === 'cistern' ? 0.88 : 1.0);
+            const sc = d * bonus;
+            if (sc < bestScore) {
+              bestScore = sc;
+              targetPt = { x: nd.x, y: nd.y };
+              targetId = nd.id;
+              targetLabel = nd.name;
+              uphillWarn = nd.z > v.zBase + 1.2;
+            }
+          }
+        }
+      }
+
+      if (targetPt) {
+        capturedRoofStormM3 += vStorm;
+        routes.push({
+          fromPt: { x: v.x, y: v.y },
+          toPt: targetPt,
+          kind: 'roof',
+          flowM3: Math.round(vStorm * 10) / 10,
+          label: `${v.ref || v.id} → ${targetLabel}`,
+          uphillWarn
+        });
+      }
+      roofAssignments.push({
+        volId: v.id,
+        ref: v.ref || v.id,
+        short: v.short || v.name,
+        routed: !!targetPt,
+        targetId,
+        targetLabel,
+        stormM3: Math.round(vStorm * 10) / 10,
+        uphillWarn
+      });
+    }
+
+    // 2. Connect waterways downstream -> nearest downstream node or stream outfall
+    for (const ww of userWaterways) {
+      if (ww.pts.length < 2) continue;
+      const last = ww.pts[ww.pts.length - 1];
+      const lastZ = e.getGroundZ(last.x, last.y);
+      let linked = null;
+      if (ww.targetNodeId) {
+        linked = effectiveNodes.find(n => n.id === ww.targetNodeId) || null;
+      }
+      if (!linked) {
+        const prefKinds = ww.kind === 'greywater'
+          ? ['reed-bed']
+          : ['cistern', 'check-soak', 'first-flush', 'outfall'];
+        let bestD = 38;
+        for (const nd of effectiveNodes) {
+          if (!prefKinds.includes(nd.kind)) continue;
+          const d = Math.hypot(nd.x - last.x, nd.y - last.y);
+          if (d < bestD && nd.z <= lastZ + 1.0) {
+            bestD = d;
+            linked = nd;
+          }
+        }
+      }
+      if (linked) {
+        routes.push({
+          fromPt: last,
+          toPt: { x: linked.x, y: linked.y },
+          kind: ww.kind === 'greywater' ? 'greywater' : 'waterway-link',
+          label: `${ww.name} → ${linked.name}`,
+          uphillWarn: linked.z > lastZ + 0.5
+        });
+      }
+    }
+
+    // 3. Cistern capacity, overflow & scour-safe outfall link
+    const cisterns = effectiveNodes.filter(n => n.kind === 'cistern');
+    const totalCisternCapM3 = cisterns.reduce((s, n) => s + (n.capacityM3 || 0), 0);
+    const cisternFillPct = totalCisternCapM3 > 0 ? Math.min(100, Math.round((capturedRoofStormM3 / totalCisternCapM3) * 100)) : 0;
+    const overflowM3 = Math.max(0, capturedRoofStormM3 - totalCisternCapM3);
+    const outfalls = effectiveNodes.filter(n => n.kind === 'outfall');
+    for (const cNode of cisterns) {
+      let bestTarget = null;
+      let bestD = 50;
+      for (const ofNode of outfalls) {
+        const d = Math.hypot(ofNode.x - cNode.x, ofNode.y - cNode.y);
+        if (d < bestD) { bestD = d; bestTarget = { x: ofNode.x, y: ofNode.y, lbl: ofNode.name }; }
+      }
+      if (!bestTarget) {
+        const sp = nearestStreamPt(cNode.x, cNode.y);
+        if (sp && sp.dist < 85) bestTarget = { x: sp.x, y: sp.y, lbl: 'Natural Stream' };
+      }
+      if (bestTarget) {
+        routes.push({
+          fromPt: { x: cNode.x, y: cNode.y },
+          toPt: { x: bestTarget.x, y: bestTarget.y },
+          kind: 'overflow',
+          label: `Overflow → ${bestTarget.lbl}`,
+          uphillWarn: false
+        });
+      }
+    }
+
+    // 4. Greywater branch: Wet spaces -> Reed-bed (D7) -> Vegetable terraces (D1)
+    const wetVolumes = volumes.filter(isWetSpace);
+    const greywaterDailyL = wetVolumes.reduce((s, v) => s + getWetSpaceDailyL(v), 0);
+    const reedBeds = effectiveNodes.filter(n => n.kind === 'reed-bed');
+    const reedBedAreaM2 = reedBeds.reduce((s, n) => s + (n.areaM2 || 0), 0);
+    const recommendedReedBedM2 = greywaterDailyL > 0 ? Math.max(4, Math.ceil(greywaterDailyL / 100)) : 0;
+    const greyPipes = userWaterways.filter(w => w.kind === 'greywater');
+
+    for (const wv of wetVolumes) {
+      let bestTarget = null;
+      let bestD = 60;
+      for (const gp of greyPipes) {
+        const cp = closestPointOnPolyline(wv.x, wv.y, gp.pts);
+        if (cp.dist < bestD) { bestD = cp.dist; bestTarget = { x: cp.x, y: cp.y, lbl: gp.name }; }
+      }
+      if (!bestTarget) {
+        for (const rb of reedBeds) {
+          const d = Math.hypot(rb.x - wv.x, rb.y - wv.y);
+          if (d < bestD) { bestD = d; bestTarget = { x: rb.x, y: rb.y, lbl: rb.name }; }
+        }
+      }
+      if (bestTarget) {
+        routes.push({
+          fromPt: { x: wv.x, y: wv.y },
+          toPt: { x: bestTarget.x, y: bestTarget.y },
+          kind: 'greywater',
+          label: `${wv.ref} greywater → ${bestTarget.lbl}`,
+          uphillWarn: false
+        });
+      }
+    }
+
+    if (d1Vol && reedBeds.length > 0) {
+      const rb0 = reedBeds[0];
+      routes.push({
+        fromPt: { x: rb0.x, y: rb0.y },
+        toPt: { x: d1Vol.x, y: d1Vol.y },
+        kind: 'irrigation',
+        label: `${rb0.name} → D1 Terraces`,
+        uphillWarn: d1Vol.zBase > rb0.z + 1.0
+      });
+    }
+    const d1AreaM2 = d1Vol ? e.getEffectiveDims(d1Vol, useGross).footprintArea : 200;
+    const terraceDemandDailyL = Math.round(d1AreaM2 * 4);
+    const irrigationCoveragePct = terraceDemandDailyL > 0 ? Math.min(100, Math.round((greywaterDailyL / terraceDemandDailyL) * 100)) : 0;
+
+    // 5. Retaining wall interceptor drainage compliance check
+    const padDrainWarnings = [];
+    for (const m of mods) {
+      if (m.retainingWalls === false || !m.pts || m.pts.length < 3) continue;
+      const ew = computeTerrainModEarthwork(m);
+      if (ew.maxWallHeight > 2.0) {
+        const hasInterceptor = userWaterways.some(w =>
+          (w.kind === 'interceptor' || w.kind === 'swale' || w.kind === 'channel') &&
+          closestPointOnPolyline(ew.cx, ew.cy, w.pts).dist <= Math.max(12, Math.hypot(ew.maxX - ew.minX, ew.maxY - ew.minY) * 0.75)
+        );
+        if (!hasInterceptor) {
+          padDrainWarnings.push({
+            padId: m.id,
+            padName: m.name,
+            maxWallH: Math.round(ew.maxWallHeight * 100) / 100
+          });
+        }
+      }
+    }
+
+    const hasFirstFlush = effectiveNodes.some(n => n.kind === 'first-flush');
+    const hasSwale = userWaterways.some(w => w.kind === 'swale' || w.kind === 'interceptor' || w.kind === 'channel');
+    const hasCheckSoak = effectiveNodes.some(n => n.kind === 'check-soak');
+    const hasCistern = totalCisternCapM3 > 0;
+    const hasOutfall = outfalls.length > 0 || (hasCistern && routes.some(r => r.kind === 'overflow'));
+    const hasGreywater = reedBeds.length > 0 && wetVolumes.length > 0;
+
+    const chainSteps = [
+      { id: 'roof', label: '1. Roof Catchment', ok: roofAreaM2 > 0, detail: `${Math.round(roofAreaM2)} m² (${roofAssignments.filter(a => a.routed).length}/${roofAssignments.length} routed)` },
+      { id: 'first-flush', label: '2. First-Flush Diverter', ok: hasFirstFlush, detail: hasFirstFlush ? 'Contaminants diverted before storage' : 'Place First-Flush node or generate chain' },
+      { id: 'swale', label: '3. Swales & Interceptor Drains', ok: hasSwale, detail: hasSwale ? `${userWaterways.length} channel(s) drawn` : 'Draw contour swale / interceptor drain' },
+      { id: 'check-soak', label: '4. Check / Soak Basin', ok: hasCheckSoak, detail: hasCheckSoak ? 'Surge slowed safely on slope' : 'Optional check-dam slows peak storm flow' },
+      { id: 'cistern', label: '5. Reservoir / Cistern (D7)', ok: hasCistern && totalCisternCapM3 >= Math.min(10, capturedRoofStormM3), detail: hasCistern ? `${totalCisternCapM3} m³ storage (${cisternFillPct}% full)` : 'Place D7 or Cistern node' },
+      { id: 'outfall', label: '6. Scour-Safe Stream Outfall', ok: hasOutfall, detail: hasOutfall ? `Clean overflow (${overflowM3.toFixed(1)} m³) to stream` : 'Add outfall before natural stream' },
+      { id: 'greywater', label: '7. Greywater Reed-Bed → D1', ok: hasGreywater && (!recommendedReedBedM2 || reedBedAreaM2 >= recommendedReedBedM2 * 0.8), detail: `${greywaterDailyL} L/d → ${reedBedAreaM2} m² bed (req ~${recommendedReedBedM2} m²)` }
+    ];
+
+    const waterSystem = {
+      waterwayStats: userWaterways.map(ww => ({ ww, prof: wwProfiles.get(ww.id) })),
+      effectiveNodes,
+      routes,
+      roofAssignments,
+      capturedRoofStormM3: Math.round(capturedRoofStormM3 * 10) / 10,
+      capturedRoofPct: roofStormM3 > 0.05 ? Math.round((capturedRoofStormM3 / roofStormM3) * 100) : 0,
+      totalCisternCapM3: Math.round(totalCisternCapM3 * 10) / 10,
+      cisternFillPct,
+      overflowM3: Math.round(overflowM3 * 10) / 10,
+      greywaterDailyL,
+      reedBedAreaM2: Math.round(reedBedAreaM2 * 10) / 10,
+      recommendedReedBedM2,
+      terraceDemandDailyL,
+      irrigationCoveragePct,
+      padDrainWarnings,
+      d6LeachateNote: d6Vol ? 'D6 Compost Yard: Keep covered & lined with leachate capture!' : null,
+      chainSteps
+    };
+
     return {
       intensityMmHr: intensity,
       durationHr: duration,
@@ -1206,7 +1739,331 @@
       totalStormM3: Math.round(totalStormM3 * 10) / 10,
       streamlines,
       collections,
-      riskVolumes
+      riskVolumes,
+      waterSystem
+    };
+  }
+
+  function generateSuggestedWaterChain(state) {
+    const e = eng();
+    const volumes = (state && state.volumes) || [];
+    const mods = (state && state.terrainMods) || [];
+    const site = window.GROUNDWORK_SITE;
+
+    // Identify key anchors: D7 Water/Services, D1 Terraces, upper volumes, natural stream outlet
+    const d7 = volumes.find(v => v.ref === 'D7');
+    const d1 = volumes.find(v => v.ref === 'D1');
+    const sortedByZ = volumes.slice().sort((a, b) => (b.zBase || 0) - (a.zBase || 0));
+    const upperRef = sortedByZ[0] || { x: -24, y: -12, zBase: 1984 };
+    const midRef = d7 || sortedByZ[Math.floor(sortedByZ.length * 0.65)] || { x: 10, y: -4, zBase: 1973 };
+
+    const ffPt = { x: midRef.x - 5.5, y: midRef.y + 1.5 };
+    const cisternPt = d7 ? { x: d7.x - 1.5, y: d7.y - 1.5 } : { x: midRef.x, y: midRef.y };
+    const reedPt = d7 ? { x: d7.x + 2.5, y: d7.y + 1.5 } : { x: midRef.x + 4, y: midRef.y + 3 };
+
+    // Find closest stream point east/downslope of cistern for scour-safe outfall
+    let outfallPt = { x: Math.min(46, cisternPt.x + 18), y: cisternPt.y + 2 };
+    let minD = Infinity;
+    for (const sw of (site && site.waterways ? site.waterways : [])) {
+      const cp = closestPointOnPolyline(cisternPt.x + 6, cisternPt.y, sw.pts);
+      if (cp.dist < minD) {
+        minD = cp.dist;
+        outfallPt = { x: cp.x - cp.tx * 1.0 - 2.0, y: cp.y };
+      }
+    }
+
+    // Check basin uphill from outfall / downstream of contour swale
+    const checkPt = { x: (ffPt.x + upperRef.x) * 0.5, y: (ffPt.y + upperRef.y) * 0.5 };
+    const swaleMid = { x: (checkPt.x + ffPt.x) * 0.5 + 1.5, y: (checkPt.y + ffPt.y) * 0.5 - 3.0 };
+
+    const waterways = [];
+    // 1. Upslope interceptor drain behind highest pad or upper studios
+    const highPad = mods.length > 0 ? mods[0] : null;
+    if (highPad && highPad.pts && highPad.pts.length >= 3) {
+      const st = getPolygonStats(highPad.pts);
+      waterways.push(normalizeWaterway({
+        kind: 'interceptor',
+        name: 'Pad Interceptor Drain',
+        pts: [
+          { x: st.minX - 2.5, y: st.maxY + 2.0 },
+          { x: st.minX - 2.5, y: st.minY - 2.0 },
+          { x: (st.minX + st.maxX) * 0.5, y: st.minY - 3.5 }
+        ]
+      }));
+    } else {
+      waterways.push(normalizeWaterway({
+        kind: 'interceptor',
+        name: 'Upper Slope Interceptor',
+        pts: [
+          { x: upperRef.x - 4, y: upperRef.y + 14 },
+          { x: upperRef.x - 3, y: upperRef.y - 2 },
+          { x: checkPt.x, y: checkPt.y }
+        ]
+      }));
+    }
+
+    // 2. Main contour swale: check/soak -> first-flush -> cistern
+    waterways.push(normalizeWaterway({
+      kind: 'swale',
+      name: 'Main Collection Swale',
+      width: 1.1,
+      pts: [
+        checkPt,
+        swaleMid,
+        ffPt,
+        cisternPt
+      ]
+    }));
+
+    // 3. Greywater pipe: mid wet cluster -> Reed-bed (D7)
+    const wetList = volumes.filter(isWetSpace);
+    const wetAnchor = wetList.find(v => v.ref === 'B3' || v.ref === 'B5') || wetList[0] || { x: cisternPt.x - 14, y: cisternPt.y - 16 };
+    waterways.push(normalizeWaterway({
+      kind: 'greywater',
+      name: 'Greywater Trunk Line',
+      pts: [
+        { x: wetAnchor.x, y: wetAnchor.y },
+        { x: (wetAnchor.x + reedPt.x) * 0.5, y: (wetAnchor.y + reedPt.y) * 0.5 },
+        reedPt
+      ]
+    }));
+
+    // 4. Clean cistern overflow stone channel -> Outfall
+    waterways.push(normalizeWaterway({
+      kind: 'channel',
+      name: 'Clean Overflow Channel',
+      pts: [
+        cisternPt,
+        { x: (cisternPt.x + outfallPt.x) * 0.5, y: (cisternPt.y + outfallPt.y) * 0.5 },
+        outfallPt
+      ]
+    }));
+
+    // Estimate suggested cistern capacity & reed-bed sizing
+    let roofArea = 0;
+    for (const v of volumes) {
+      if (v.ref !== 'D1' && v.ref !== 'D10') roofArea += e.getEffectiveDims(v, state.useGross).footprintArea;
+    }
+    const cfg = (state && state.rainConfig) || { intensityMmHr: 50, durationHr: 1.0 };
+    const stormVol = roofArea * 0.85 * ((cfg.intensityMmHr || 50) * (cfg.durationHr || 1.0) / 1000);
+    const cisternCap = Math.max(15, Math.round(stormVol * 1.15));
+    const greyDaily = wetList.reduce((s, v) => s + getWetSpaceDailyL(v), 0);
+    const reedArea = Math.max(12, Math.ceil(greyDaily / 100));
+
+    const waterNodes = [
+      normalizeWaterNode({ kind: 'check-soak', name: 'Upper Check / Soak', x: checkPt.x, y: checkPt.y, capacityM3: 6 }),
+      normalizeWaterNode({ kind: 'first-flush', name: 'D7 First-Flush Diverter', x: ffPt.x, y: ffPt.y, capacityM3: 1.5 }),
+      normalizeWaterNode({ kind: 'cistern', name: 'D7 Rainwater Cistern', x: cisternPt.x, y: cisternPt.y, capacityM3: cisternCap }),
+      normalizeWaterNode({ kind: 'reed-bed', name: 'D7 Greywater Reed-Bed', x: reedPt.x, y: reedPt.y, areaM2: reedArea }),
+      normalizeWaterNode({ kind: 'outfall', name: 'Scour-Safe Stream Outfall', x: outfallPt.x, y: outfallPt.y })
+    ];
+
+    // If D1 is placed and downslope of reed-bed, add gentle irrigation distribution channel
+    if (d1) {
+      waterways.push(normalizeWaterway({
+        kind: 'channel',
+        name: 'Terrace Irrigation Feed',
+        pts: [reedPt, { x: d1.x, y: d1.y }]
+      }));
+    }
+
+    return { waterways, waterNodes };
+  }
+
+  /* ============================================================
+     5. Kotagiri Astronomical Sun Position & Exposure Analysis
+     ============================================================ */
+  const KOTAGIRI_LOC = {
+    name: 'Kotagiri, Nilgiris, TN',
+    lat: 11.4218,
+    lon: 76.8617,
+    tzOffset: 5.5,
+    elevM: 1950
+  };
+
+  function formatDayOfYear(doy) {
+    const d = Math.max(1, Math.min(365, Math.round(Number(doy) || 1)));
+    const dt = new Date(Date.UTC(2025, 0, d));
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${months[dt.getUTCMonth()]} ${dt.getUTCDate()}`;
+  }
+
+  function formatHourIST(hr) {
+    const clamped = Math.max(0, Math.min(23.99, Number(hr) || 0));
+    const hh = Math.floor(clamped);
+    const mm = Math.round((clamped - hh) * 60) % 60;
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} IST`;
+  }
+
+  function computeSolarPosition(dayOfYear, hourIST, loc = KOTAGIRI_LOC) {
+    const doy = Math.max(1, Math.min(365, Number(dayOfYear) || 355));
+    const hr = Math.max(0, Math.min(24, Number(hourIST) || 10.5));
+    const latRad = (loc.lat * Math.PI) / 180;
+
+    const evalAt = (hVal) => {
+      const gamma = ((2 * Math.PI) / 365) * (doy - 1 + (hVal - 12) / 24);
+      const eot = 229.18 * (
+        0.000075 +
+        0.001868 * Math.cos(gamma) -
+        0.032077 * Math.sin(gamma) -
+        0.014615 * Math.cos(2 * gamma) -
+        0.040849 * Math.sin(2 * gamma)
+      );
+      const decl = (
+        0.006918 -
+        0.399912 * Math.cos(gamma) +
+        0.070257 * Math.sin(gamma) -
+        0.006758 * Math.cos(2 * gamma) +
+        0.000907 * Math.sin(2 * gamma) -
+        0.002697 * Math.cos(3 * gamma) +
+        0.00148 * Math.sin(3 * gamma)
+      );
+      const tst = (((hVal * 60 + eot + 4 * loc.lon - 60 * loc.tzOffset) % 1440) + 1440) % 1440;
+      const haDeg = tst / 4 - 180;
+      const haRad = (haDeg * Math.PI) / 180;
+      const sinAlt = Math.max(-1, Math.min(1, Math.sin(latRad) * Math.sin(decl) + Math.cos(latRad) * Math.cos(decl) * Math.cos(haRad)));
+      const altRad = Math.asin(sinAlt);
+      const cosAlt = Math.cos(altRad);
+      let azRad = 0;
+      if (cosAlt > 1e-5) {
+        const cosAz = Math.max(-1, Math.min(1, (Math.sin(decl) - Math.sin(latRad) * sinAlt) / (Math.cos(latRad) * cosAlt)));
+        const baseAz = Math.acos(cosAz);
+        azRad = haDeg >= 0 ? (2 * Math.PI - baseAz) : baseAz;
+      }
+      const dir = {
+        x: Math.cos(altRad) * Math.sin(azRad),
+        y: Math.cos(altRad) * Math.cos(azRad),
+        z: Math.sin(altRad)
+      };
+      return {
+        altRad,
+        azRad,
+        altDeg: (altRad * 180) / Math.PI,
+        azDeg: (azRad * 180) / Math.PI,
+        decl,
+        eot,
+        dir
+      };
+    };
+
+    const cur = evalAt(hr);
+    const noon = evalAt(12);
+    const cosH0 = Math.max(-1, Math.min(1, -Math.tan(latRad) * Math.tan(noon.decl)));
+    const h0Deg = (Math.acos(cosH0) * 180) / Math.PI;
+    const solarNoonMin = 720 - 4 * loc.lon - noon.eot + 60 * loc.tzOffset;
+    const sunriseHr = (solarNoonMin - h0Deg * 4) / 60;
+    const sunsetHr = (solarNoonMin + h0Deg * 4) / 60;
+
+    const dayArc = [];
+    for (let i = 0; i <= 24; i++) {
+      const hStep = sunriseHr + (sunsetHr - sunriseHr) * (i / 24);
+      const pos = evalAt(hStep);
+      dayArc.push({ hour: hStep, altDeg: pos.altDeg, azDeg: pos.azDeg, dir: pos.dir });
+    }
+
+    return {
+      ...cur,
+      isDaylight: cur.altDeg > 0.5,
+      sunriseHr,
+      sunsetHr,
+      dayArc
+    };
+  }
+
+  function computeSunAnalysis(state) {
+    const e = eng();
+    const sc = Object.assign({ dayOfYear: 355, hour: 10.5, preset: 'winter' }, state && state.sunConfig);
+    const solar = computeSolarPosition(sc.dayOfYear, sc.hour, KOTAGIRI_LOC);
+    const volumes = (state && state.volumes) || [];
+    const useGross = !!(state && state.useGross);
+
+    const volMeta = volumes.map(v => {
+      const dims = e.getEffectiveDims(v, useGross);
+      const roof = e.getRoofSpec(v);
+      return { vol: v, dims, topZ: v.zBase + dims.totalHeight + e.getRoofApexRise(dims, roof), testZ: v.zBase + dims.totalHeight * 0.65 };
+    });
+
+    const isLitAtSolar = (m, solPos) => {
+      if (!solPos || solPos.altDeg <= 2.5) return false;
+      const dx = solPos.dir.x, dy = solPos.dir.y, dz = Math.max(0.02, solPos.dir.z);
+      const steps = [6, 13, 22, 34, 48];
+      for (const dist of steps) {
+        const rx = m.vol.x + dx * dist;
+        const ry = m.vol.y + dy * dist;
+        const rz = m.testZ + dz * dist;
+        if (e.getGroundZ(rx, ry) > rz + 0.35) return false;
+        for (const other of volMeta) {
+          if (other.vol.id === m.vol.id) continue;
+          if (other.topZ > rz + 0.25 && e.pointInFootprint(rx, ry, other.vol, useGross)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    const sampleHours = [];
+    for (let h = 6.5; h <= 17.5 + 1e-6; h += 1.0) {
+      sampleHours.push(computeSolarPosition(sc.dayOfYear, h, KOTAGIRI_LOC));
+    }
+
+    const volResults = [];
+    let sumSun = 0;
+    let shadedCount = 0;
+    let warnCount = 0;
+
+    for (const m of volMeta) {
+      let sunHours = 0;
+      let morningHrs = 0;
+      let afternoonHrs = 0;
+      for (let i = 0; i < sampleHours.length; i++) {
+        const sp = sampleHours[i];
+        if (sp.altDeg > 3.0 && isLitAtSolar(m, sp)) {
+          sunHours += 1;
+          if (i < 6) morningHrs += 1;
+          else afternoonHrs += 1;
+        }
+      }
+      const instantLit = isLitAtSolar(m, solar);
+      if (!instantLit) shadedCount++;
+      sumSun += sunHours;
+
+      const kws = m.vol.keywords || [];
+      let briefFit = 'good';
+      let fitNote = 'Balanced daylight';
+      if (m.vol.ref === 'C2' || kws.includes('dark-stable')) {
+        if (sunHours > 6.5) { briefFit = 'warn'; fitNote = 'High sun — add earth-shelter/shade for Seedbank'; warnCount++; }
+        else fitNote = 'Low-gain sheltered exposure (good for Seedbank)';
+      } else if (m.vol.ref === 'D1' || kws.includes('daylit')) {
+        if (sunHours < 4.5) { briefFit = 'warn'; fitNote = 'Shaded (< 4.5h) — needs more direct daylight/sun'; warnCount++; }
+        else fitNote = m.vol.ref === 'D1' ? 'Strong terrace crop sun exposure' : 'Well daylit';
+      } else if (m.vol.ref === 'C1' || kws.includes('indirect-daylight')) {
+        if (afternoonHrs >= 4) { briefFit = 'info'; fitNote = 'Strong afternoon sun — consider N/E glazing'; }
+        else fitNote = 'Controlled indirect morning light';
+      }
+
+      volResults.push({
+        id: m.vol.id,
+        ref: m.vol.ref || m.vol.id,
+        short: m.vol.short || m.vol.name,
+        sunHours,
+        morningHrs,
+        afternoonHrs,
+        instantLit,
+        briefFit,
+        fitNote
+      });
+    }
+
+    return {
+      location: KOTAGIRI_LOC,
+      dayOfYear: sc.dayOfYear,
+      hour: sc.hour,
+      solar,
+      volumes: volResults,
+      avgSunHours: volResults.length ? Math.round((sumSun / volResults.length) * 10) / 10 : 0,
+      shadedCount,
+      warnCount
     };
   }
 
@@ -1227,6 +2084,18 @@
     computeCirculationProfile,
     computeCirculationEarthwork,
     sliceCirculationWithPlane,
-    computeRainwaterAnalysis
+    normalizeWaterway,
+    normalizeWaterNode,
+    closestPointOnPolyline,
+    computeWaterwayProfile,
+    isWetSpace,
+    getWetSpaceDailyL,
+    computeRainwaterAnalysis,
+    generateSuggestedWaterChain,
+    KOTAGIRI_LOC,
+    formatDayOfYear,
+    formatHourIST,
+    computeSolarPosition,
+    computeSunAnalysis
   };
 })();

@@ -28,6 +28,7 @@
           <button class="seg-btn" data-tool="terrain" title="Grade Terrain: Flatten, Lift or Dig with Retaining Walls (P)">Pad</button>
           <button class="seg-btn" data-tool="ramp" title="Draw Parametric Ramp Border (K)">Ramp</button>
           <button class="seg-btn" data-tool="stair" title="Draw Parametric Stair Border (J)">Stair</button>
+          <button class="seg-btn" data-tool="water" title="Draw Waterways &amp; Place Water Nodes (H)">Water</button>
           <button class="seg-btn" data-tool="section" title="Draw or move Section Clipping Plane on Plan (C)">Section</button>
           <button class="seg-btn" data-tool="dimension" title="Measure distance &amp; elevation across Plan, 3D, Section (D)">Dim</button>
           <button class="seg-btn" data-tool="line" title="Draw Line / Arrow annotation (L)">Line</button>
@@ -53,9 +54,11 @@
           <span class="m-bal" id="mNet">Net 0 m³</span>
         </div>
 
+        <button class="btn subtle" id="btnManualSync" style="display:none;" title="Manually sync &amp; update all views">Sync</button>
+        <button class="btn subtle" id="btnRenderMode" title="Toggle Performance vs Presentation (Visual) mode">Perf</button>
         <button class="btn subtle" id="btnTheme" title="Toggle Light / Dark theme (M)">Dark</button>
         <button class="btn subtle" id="btnShortcuts" title="Keyboard shortcuts (?)" style="padding:3px 7px;">?</button>
-        <button class="btn" id="btnExportMenu" title="Project &amp; Export menu (Ctrl+S)">Project / Export</button>
+        <button class="btn" id="btnExportMenu" title="Project &amp; Export menu (Ctrl+S)">Project</button>
         <input type="file" id="fileLoadJson" accept=".json" style="display:none;" />
 
         <button class="btn active" id="btnToggleSidebar" title="Toggle Inspector sidebar (I)">Inspector</button>
@@ -98,10 +101,12 @@
             <div class="vp-controls">
               <button class="vp-btn active" id="btnToggleSnap" title="Toggle Magnetic Snap &amp; Alignment Guides (S · Hold Alt to bypass)">Snap</button>
               <button class="vp-btn" id="btnPlanRainToggle" title="Toggle Rainwater Flow &amp; Collection Analysis (W)">Rain</button>
-              <button class="vp-btn active" id="btnToggleRectDims" title="Show rectangle dimensions when zoomed in (R)">Rect Dims</button>
-              <button class="vp-btn active" id="btnPlanAnnToggle" title="Toggle Text &amp; Line annotations">Annotations</button>
-              <button class="vp-btn" id="btnShowDock" style="display:none;" title="Show Program Bar (B)">Program Bar</button>
-              <button class="vp-btn" id="btnPlanFit" title="Fit Site (F)">Fit Site</button>
+              <button class="vp-btn" id="btnPlanSunToggle" title="Toggle Kotagiri Sun Shadows &amp; Compass (O)">Sun</button>
+              <button class="vp-btn active" id="btnPlanKwToggle" title="Show/Hide Keywords &amp; Bridges in Plan View">Kws</button>
+              <button class="vp-btn active" id="btnToggleRectDims" title="Show rectangle dimensions when zoomed in (R)">Dims</button>
+              <button class="vp-btn active" id="btnPlanAnnToggle" title="Toggle Text &amp; Line annotations">Ann.</button>
+              <button class="vp-btn" id="btnShowDock" style="display:none;" title="Show Program Bar (B)">Dock</button>
+              <button class="vp-btn" id="btnPlanFit" title="Fit Site (F)">Fit</button>
             </div>
           </div>
           <div class="plan-draw-bar" id="planDrawBar" style="display:none;">
@@ -109,7 +114,27 @@
               <button type="button" class="seg-btn active" data-shape="rect">Rectangle</button>
               <button type="button" class="seg-btn" data-shape="poly">Polygon</button>
             </div>
-            <span id="planDrawHint" style="color:var(--ink-muted);font-size:11px;"></span>
+            <div id="waterDrawControls" style="display:none;align-items:center;gap:4px;">
+              <div class="segmented" id="waterModeSwitch">
+                <button type="button" class="seg-btn active" data-wmode="line">Line</button>
+                <button type="button" class="seg-btn" data-wmode="node">Node</button>
+              </div>
+              <select id="selWaterLineKind" class="hud-select">
+                <option value="swale">Swale</option>
+                <option value="interceptor">Interceptor</option>
+                <option value="channel">Channel</option>
+                <option value="pipe">Roof Pipe</option>
+                <option value="greywater">Greywater</option>
+              </select>
+              <select id="selWaterNodeKind" class="hud-select" style="display:none;">
+                <option value="first-flush">First-Flush</option>
+                <option value="check-soak">Check / Soak</option>
+                <option value="cistern" selected>Cistern</option>
+                <option value="reed-bed">Reed-Bed</option>
+                <option value="outfall">Outfall</option>
+              </select>
+            </div>
+            <span id="planDrawHint" style="color:var(--ink-muted);font-size:10.5px;"></span>
           </div>
           <div class="vp-bottom-hud">
             <div class="vp-readout" id="cursorReadout">X: 0.0 m · Y: 0.0 m · Ground Z: — m</div>
@@ -132,7 +157,9 @@
               <button class="vp-btn" id="btn3dBoxSelect" title="3D Rectangle Box Select (U · or Shift+Drag anytime · L→R Window / R→L Crossing)">Box</button>
               <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground (T)">X-Ray</button>
               <button class="vp-btn active" id="btn3dClipToggle" title="Toggle 3D Clipping Plane (Shift+C)">Clip</button>
-              <button class="vp-btn" id="btn3dFit" title="Fit 3D Site (F)">Fit 3D</button>
+              <button class="vp-btn active" id="btn3dClipCapToggle" title="Fill / Poché Cut Objects on Clipping Plane">Fill Cut</button>
+              <button class="vp-btn" id="btn3dOpaqueToggle" title="Toggle Opaque vs Transparent Space Bubbles">Opaque</button>
+              <button class="vp-btn" id="btn3dFit" title="Fit 3D Site (F)">Fit</button>
             </div>
           </div>
         </div>
@@ -162,7 +189,7 @@
           <button class="tab-btn active" data-tab="selected">Selected</button>
           <button class="tab-btn" data-tab="keywords">Keywords</button>
           <button class="tab-btn" data-tab="sections">Layers</button>
-          <button class="tab-btn" data-tab="rain">Rain</button>
+          <button class="tab-btn" data-tab="rain" title="Sun Control &amp; Rainwater / Greywater Routing">Climate</button>
           <button class="tab-btn" data-tab="iterations">Iter.</button>
         </div>
         <div class="sidebar-body" id="sidebarBody"></div>
@@ -244,7 +271,8 @@
               <div class="shortcut-row"><span>Select / Box Select</span><span class="kbd">V (U in 3D / Shift)</span></div>
               <div class="shortcut-row"><span>Pad / Grade Terrain</span><span class="kbd">P</span></div>
               <div class="shortcut-row"><span>Parametric Ramp / Stair</span><span class="kbd">K / J</span></div>
-              <div class="shortcut-row"><span>Rainwater Flow Analysis</span><span class="kbd">W</span></div>
+              <div class="shortcut-row"><span>Waterways &amp; Water Nodes</span><span class="kbd">H</span></div>
+              <div class="shortcut-row"><span>Rainwater / Sun Overlay</span><span class="kbd">W / O</span></div>
               <div class="shortcut-row"><span>Box Select Window / Cross</span><span class="kbd">L→R / R→L Drag</span></div>
               <div class="shortcut-row"><span>Dimension tool</span><span class="kbd">D</span></div>
               <div class="shortcut-row"><span>Line / Arrow tool</span><span class="kbd">L</span></div>

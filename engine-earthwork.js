@@ -5,6 +5,44 @@
   let _padGradedZ = null;
   let _gradedZ = null;
   let _terrainVersion = 0;
+  let _lastTerrainModSig = null;
+  let _lastCircCutoutSig = null;
+  const _contourCache = {};
+  const _earthworkCache = new Map();
+
+  function _clearTerrainCaches() {
+    for (const k of Object.keys(_contourCache)) {
+      delete _contourCache[k];
+    }
+    _earthworkCache.clear();
+  }
+
+  function _computeTerrainModSig(mods) {
+    if (!Array.isArray(mods) || mods.length === 0) return '';
+    return mods.map((m) => {
+      if (!m) return '';
+      const pts = (m.pts || []).map(p => {
+        const px = Array.isArray(p) ? p[0] : p.x;
+        const py = Array.isArray(p) ? p[1] : p.y;
+        return `${(Number(px) || 0).toFixed(3)},${(Number(py) || 0).toFixed(3)}`;
+      }).join(';');
+      return `${m.id || ''}|${m.mode || 'flatten'}|${(Number(m.targetZ) || 0).toFixed(3)}|${(Number(m.deltaZ) || 0).toFixed(3)}|${(Number(m.batterSlope) || 0).toFixed(3)}|${pts}`;
+    }).join('||');
+  }
+
+  function _computeCircCutoutSig(cutouts) {
+    if (!Array.isArray(cutouts) || cutouts.length === 0) return '';
+    return cutouts.map((c) => {
+      if (!c) return '';
+      const hl = Number(c.halfL) || 0;
+      const sz0 = c.soffitZAtU ? c.soffitZAtU(-hl) : 0;
+      const szM = c.soffitZAtU ? c.soffitZAtU(0) : 0;
+      const sz1 = c.soffitZAtU ? c.soffitZAtU(hl) : 0;
+      const szQ1 = c.soffitZAtU ? c.soffitZAtU(-hl * 0.5) : 0;
+      const szQ2 = c.soffitZAtU ? c.soffitZAtU(hl * 0.5) : 0;
+      return `${c.id || ''}|${(Number(c.x) || 0).toFixed(3)}|${(Number(c.y) || 0).toFixed(3)}|${(Number(c.length) || 0).toFixed(3)}|${(Number(c.width) || 0).toFixed(3)}|${(Number(c.rot) || 0).toFixed(4)}|${(Number(c.slabThickness) || 0).toFixed(3)}|${sz0.toFixed(3)}|${szQ1.toFixed(3)}|${szM.toFixed(3)}|${szQ2.toFixed(3)}|${sz1.toFixed(3)}`;
+    }).join('||');
+  }
 
   function getSite() {
     return window.GROUNDWORK_SITE;
@@ -175,26 +213,30 @@
   }
 
   function setTerrainMods(mods) {
-    _activeTerrainMods = Array.isArray(mods) ? mods : [];
+    const nextMods = Array.isArray(mods) ? mods : [];
+    const sig = _computeTerrainModSig(nextMods);
+    if (_lastTerrainModSig !== null && sig === _lastTerrainModSig) {
+      return false;
+    }
+    _lastTerrainModSig = sig;
+    _activeTerrainMods = nextMods;
     for (const m of _activeTerrainMods) {
       if (m) delete m._bbox;
     }
     _terrainVersion++;
-    for (const k of Object.keys(_contourCache)) {
-      delete _contourCache[k];
-    }
+    _clearTerrainCaches();
 
     const site = getSite();
     if (!site || !site.heightfield) {
       _padGradedZ = null;
       _gradedZ = null;
-      return;
+      return true;
     }
     const hf = site.heightfield;
     if (_activeTerrainMods.length === 0) {
       _padGradedZ = null;
       _applyCutoutsToGradedZ();
-      return;
+      return true;
     }
     if (!_padGradedZ || _padGradedZ.length !== hf.z.length) {
       _padGradedZ = new Float32Array(hf.z.length);
@@ -232,15 +274,21 @@
       }
     }
     _applyCutoutsToGradedZ();
+    return true;
   }
 
   function setCircCutouts(cutouts) {
-    _activeCircCutouts = Array.isArray(cutouts) ? cutouts : [];
-    _terrainVersion++;
-    for (const k of Object.keys(_contourCache)) {
-      delete _contourCache[k];
+    const nextCutouts = Array.isArray(cutouts) ? cutouts : [];
+    const sig = _computeCircCutoutSig(nextCutouts);
+    if (_lastCircCutoutSig !== null && sig === _lastCircCutoutSig) {
+      return false;
     }
+    _lastCircCutoutSig = sig;
+    _activeCircCutouts = nextCutouts;
+    _terrainVersion++;
+    _clearTerrainCaches();
     _applyCutoutsToGradedZ();
+    return true;
   }
 
   function getTerrainVersion() {
@@ -362,6 +410,10 @@
   }
 
   function computeEarthwork(vol, useGross, maxSamples = 20) {
+    const cacheKey = `${_terrainVersion}|${useGross ? 1 : 0}|${maxSamples}|${vol.ref || ''}|${(Number(vol.x) || 0).toFixed(3)}|${(Number(vol.y) || 0).toFixed(3)}|${(Number(vol.w) || 0).toFixed(3)}|${(Number(vol.d) || 0).toFixed(3)}|${(Number(vol.rot) || 0).toFixed(4)}|${(Number(vol.zBase) || 0).toFixed(3)}|${vol.floors || 1}`;
+    const cached = _earthworkCache.get(cacheKey);
+    if (cached) return cached;
+
     const dims = getEffectiveDims(vol, useGross);
     const w = dims.w;
     const d = dims.d;
@@ -426,7 +478,7 @@
       }
     }
 
-    return {
+    const res = {
       cutVol,
       fillVol,
       netVol: cutVol - fillVol,
@@ -444,6 +496,9 @@
       cornerY,
       cornerGZ
     };
+    if (_earthworkCache.size > 450) _earthworkCache.clear();
+    _earthworkCache.set(cacheKey, res);
+    return res;
   }
 
   /* Section plane frame:
@@ -868,7 +923,6 @@
     };
   }
 
-  const _contourCache = {};
   function getGeneratedContours(interval = 2) {
     if (_contourCache[interval]) return _contourCache[interval];
     const site = getSite();

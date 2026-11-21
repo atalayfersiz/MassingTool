@@ -26,6 +26,7 @@
       this.cursorWorld = null;
       this.snapGuides = [];
       this.polyDraft = [];
+      this.waterDraft = [];
 
       this._bindEvents();
     }
@@ -75,6 +76,9 @@
         if (e.key === 'Enter' && st.tool === 'terrain' && st.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
           this._commitPolyTerrainMod();
         }
+        if (e.key === 'Enter' && st.tool === 'water' && st.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
+          this._commitWaterwayDraft();
+        }
       });
       window.addEventListener('keyup', (e) => {
         if (e.code === 'Space') this.spaceHeld = false;
@@ -99,6 +103,10 @@
         const state = this.api.getState();
         if (state.tool === 'terrain' && state.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
           this._commitPolyTerrainMod();
+          return;
+        }
+        if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
+          this._commitWaterwayDraft();
           return;
         }
         if (state.selectedItem && state.selectedItem.kind === 'terrain') {
@@ -261,6 +269,34 @@
             p2: { ...p1 }
           };
           this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
+        // Waterways & Water Nodes drawing tool
+        if (state.tool === 'water') {
+          const snapRes = (state.layers.snap !== false && !e.altKey)
+            ? this._snapPointToSiteEdges(world, state, { orthoRefs: this.waterDraft.slice(-1), includeWater: true })
+            : { x: world.x, y: world.y, guides: [] };
+          this.snapGuides = snapRes.guides || [];
+          if (state.waterDrawMode === 'node') {
+            this.api.addWaterNode({
+              kind: state.waterNodeKind || 'cistern',
+              x: snapRes.x,
+              y: snapRes.y
+            });
+            this.snapGuides = [];
+            return;
+          }
+          if (this.waterDraft.length >= 2) {
+            const lastPt = this.waterDraft[this.waterDraft.length - 1];
+            const lastScr = this.worldToScreen(lastPt.x, lastPt.y);
+            if (Math.hypot(pos.x - lastScr.x, pos.y - lastScr.y) <= 8) {
+              this._commitWaterwayDraft();
+              return;
+            }
+          }
+          this.waterDraft.push({ x: snapRes.x, y: snapRes.y });
           this.render();
           return;
         }
@@ -445,9 +481,12 @@
           }
         }
 
-        // 7. Unselected section plane clickable ONLY from its text box
+        // 7. Unselected / any section plane clickable ONLY from its text box
         const secBoxHit = this._hitTestSectionTextBoxes(pos.x, pos.y);
         if (secBoxHit) {
+          if (this.api.setActivePlane && secBoxHit.planeId !== state.activePlaneId) {
+            this.api.setActivePlane(secBoxHit.planeId, true);
+          }
           const plane = this.api.getActivePlane();
           this.api.selectItem('section', plane ? plane.id : secBoxHit.planeId);
           this.dragState = {
@@ -456,6 +495,33 @@
             startPos: pos,
             startWorld: world,
             origPlane: { ...this.api.getActivePlane() }
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
+        // 7b. Water Nodes & Selected Waterway Vertex Handles
+        if (state.selectedItem && state.selectedItem.kind === 'waterway') {
+          const wvHit = this._hitTestWaterwayVertex(pos.x, pos.y);
+          if (wvHit) {
+            this.api.pushUndo();
+            this.dragState = {
+              type: 'ww-vertex',
+              wwId: wvHit.ww.id,
+              idx: wvHit.idx
+            };
+            this.canvas.setPointerCapture(e.pointerId);
+            return;
+          }
+        }
+        const wnHit = this._hitTestWaterNode(pos.x, pos.y);
+        if (wnHit) {
+          this.api.selectItem('waternode', wnHit.id);
+          this.api.pushUndo();
+          this.dragState = {
+            type: 'wn-move',
+            wnId: wnHit.id
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
@@ -535,6 +601,14 @@
           return;
         }
 
+        // 8d. Drawn Waterway body hit -> select
+        const hitWw = this._hitTestWaterwayBody(world.x, world.y);
+        if (hitWw) {
+          this.api.selectItem('waterway', hitWw.id);
+          this.render();
+          return;
+        }
+
         // 9. Empty canvas -> clear selection + marquee select (L->R Window / R->L Crossing)
         if (!e.shiftKey) {
           this.api.clearSelection();
@@ -563,6 +637,10 @@
 
         if (!this.dragState) {
           if (state.tool === 'terrain' && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
+            this.render();
+            return;
+          }
+          if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length > 0) {
             this.render();
             return;
           }
@@ -683,7 +761,28 @@
             }
             updates.push(patch);
           }
-          this.api.updateVolumesBatch(updates, { silentUndo: true });
+          this.api.updateVolumesBatch(updates, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'ww-vertex') {
+          const ww = (state.waterways || []).find(w => w.id === this.dragState.wwId);
+          if (!ww) return;
+          const snapRes = (state.layers.snap !== false && !e.altKey)
+            ? this._snapPointToSiteEdges(world, state, { includeWater: true })
+            : { x: world.x, y: world.y, guides: [] };
+          this.snapGuides = snapRes.guides || [];
+          const pts = ww.pts.map((p, i) => i === this.dragState.idx ? { x: snapRes.x, y: snapRes.y } : { x: p.x, y: p.y });
+          this.api.updateWaterway(ww.id, { pts }, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'wn-move') {
+          const snapRes = (state.layers.snap !== false && !e.altKey)
+            ? this._snapPointToSiteEdges(world, state, { includeWater: true })
+            : { x: world.x, y: world.y, guides: [] };
+          this.snapGuides = snapRes.guides || [];
+          this.api.updateWaterNode(this.dragState.wnId, { x: snapRes.x, y: snapRes.y }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -793,7 +892,7 @@
           if (!locked) {
             patch.area = Math.round(newW * newD * floors * 10) / 10;
           }
-          this.api.updateVolume(orig.id, patch, { silentUndo: true });
+          this.api.updateVolume(orig.id, patch, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -831,7 +930,7 @@
             : { x: world.x, y: world.y, guides: [] };
           this.snapGuides = snapRes.guides || [];
           const pts = mod.pts.map((p, i) => i === this.dragState.idx ? { x: snapRes.x, y: snapRes.y } : { x: p.x, y: p.y });
-          this.api.updateTerrainMod(mod.id, { shape: 'poly', pts }, { silentUndo: true });
+          this.api.updateTerrainMod(mod.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -860,7 +959,7 @@
           let deg = (targetRot * 180) / Math.PI;
           while (deg > 180) deg -= 360;
           while (deg < -180) deg += 360;
-          this.api.updateTerrainMod(d.modId, { pts, rotDeg: Math.round(deg * 100) / 100 }, { silentUndo: true });
+          this.api.updateTerrainMod(d.modId, { pts, rotDeg: Math.round(deg * 100) / 100 }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -887,7 +986,7 @@
             return { x: p.x, y: p.y };
           });
           if (window.GROUNDWORK_SITE_TOOLS.getPolygonStats(nextPts).padArea >= 0.5) {
-            this.api.updateTerrainMod(d.modId, { pts: nextPts }, { silentUndo: true });
+            this.api.updateTerrainMod(d.modId, { pts: nextPts }, { silentUndo: true, sourceView: 'plan' });
           }
           return;
         }
@@ -904,7 +1003,7 @@
             this.snapGuides = [];
           }
           const pts = this.dragState.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
-          this.api.updateTerrainMod(this.dragState.modId, { pts }, { silentUndo: true });
+          this.api.updateTerrainMod(this.dragState.modId, { pts }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -923,7 +1022,7 @@
           } else {
             this.snapGuides = [];
           }
-          this.api.updateCirculation(this.dragState.circId, { x: o.x + dx, y: o.y + dy }, { silentUndo: true });
+          this.api.updateCirculation(this.dragState.circId, { x: o.x + dx, y: o.y + dy }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -942,7 +1041,7 @@
           } else {
             this.snapGuides = [];
           }
-          this.api.updateCirculation(circ.id, { rot: ang }, { silentUndo: true });
+          this.api.updateCirculation(circ.id, { rot: ang }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -981,7 +1080,7 @@
             y: orig.y + cu * s + cv * c,
             length: newL,
             width: newW
-          }, { silentUndo: true });
+          }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -993,7 +1092,7 @@
           this.api.updateActivePlane({
             cx: this.dragState.origPlane.cx + dx,
             cy: this.dragState.origPlane.cy + dy
-          });
+          }, { sourceView: 'plan' });
           return;
         }
 
@@ -1004,7 +1103,7 @@
           let deg = Math.atan2(world.y - orig.cy, world.x - orig.cx) * 180 / Math.PI;
           if (this.dragState.handle === 'a') deg += 180;
           if (e.shiftKey) deg = Math.round(deg / 15) * 15;
-          this.api.updateActivePlane({ angleDeg: deg });
+          this.api.updateActivePlane({ angleDeg: deg }, { sourceView: 'plan' });
           return;
         }
 
@@ -1161,7 +1260,7 @@
       const state = this.api.getState();
       if (this.spaceHeld) { this.canvas.style.cursor = 'grab'; return; }
       if (state.tool === 'text') { this.canvas.style.cursor = 'text'; return; }
-      if (state.tool === 'dimension' || state.tool === 'section' || state.tool === 'line') {
+      if (state.tool === 'dimension' || state.tool === 'section' || state.tool === 'line' || state.tool === 'water') {
         this.canvas.style.cursor = 'crosshair';
         return;
       }
@@ -1182,7 +1281,8 @@
         return;
       }
       if (this._hitTestHandles(sx, sy)) { this.canvas.style.cursor = 'pointer'; return; }
-      if (this._hitTestDimTextBox(sx, sy) || this._hitTestSectionTextBoxes(sx, sy)) {
+      if (this._hitTestDimTextBox(sx, sy) || this._hitTestSectionTextBoxes(sx, sy) ||
+          this._hitTestWaterNode(sx, sy) || this._hitTestWaterwayVertex(sx, sy)) {
         this.canvas.style.cursor = 'pointer';
         return;
       }
@@ -1191,7 +1291,8 @@
         return;
       }
       const wPos = this.screenToWorld(sx, sy);
-      if (hitVol || this._hitTestCirculationBody(wPos.x, wPos.y) || this._hitTestTerrainModBody(wPos.x, wPos.y)) {
+      if (hitVol || this._hitTestCirculationBody(wPos.x, wPos.y) || this._hitTestTerrainModBody(wPos.x, wPos.y) ||
+          (state.tool === 'select' && this._hitTestWaterwayBody(wPos.x, wPos.y))) {
         this.canvas.style.cursor = 'move';
         return;
       }
@@ -1343,10 +1444,17 @@
       return null;
     }
 
+    _targetDpr() {
+      const st = this.api.getState();
+      const cap = st.renderMode === 'presentation' ? 2 : 1.25;
+      return Math.min(window.devicePixelRatio || 1, cap);
+    }
+
     resize() {
       const parent = this.canvas.parentElement;
       if (!parent) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = this._targetDpr();
+      this._curDpr = dpr;
       const w = parent.clientWidth;
       const h = parent.clientHeight;
       if (w < 2 || h < 2) return;
@@ -1357,25 +1465,47 @@
       this.render();
     }
 
+    _rgba(hex, alpha) {
+      const { r, g, b } = this._hexToRgb(hex || '#6d685f');
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
     _palette() {
       const dark = this.api.getState().theme === 'dark';
+      const lc = (k) => (this.api.getLayerColor ? this.api.getLayerColor(k) : '#6d685f');
+      const boundaryC = lc('siteBoundary');
+      const contourC = lc('contours');
+      const roadC = lc('roads');
+      const waterC = lc('waterways');
+      const bldgC = lc('buildings');
+      const treeC = lc('trees');
+      const cutC = lc('cut');
+      const fillC = lc('fill');
+      const wallC = lc('padWall');
+      const secC = lc('sectionLine');
+      const rainC = lc('rainwater');
+
       return dark ? {
         bg: '#181715',
         gridMajor: 'rgba(236, 232, 223, 0.10)',
         gridMinor: 'rgba(236, 232, 223, 0.04)',
-        roadFill: 'rgba(66, 62, 55, 0.65)',
-        roadStroke: '#524d44',
-        roadAxis: '#6b655a',
-        water: '#6a94b0',
-        contourMinor: 'rgba(175, 166, 150, 0.22)',
-        contourMajor: 'rgba(190, 180, 162, 0.52)',
-        contourText: '#a49d91',
-        bldgFill: 'rgba(72, 68, 60, 0.55)',
-        bldgStroke: 'rgba(130, 124, 112, 0.65)',
-        boundaryStroke: '#e6e1d6',
-        boundaryFill: 'rgba(236, 232, 223, 0.05)',
-        treeFill: 'rgba(116, 145, 108, 0.16)',
-        treeStroke: 'rgba(135, 164, 126, 0.36)',
+        roadFill: this._rgba(roadC, 0.35),
+        roadStroke: roadC,
+        roadAxis: this._rgba(roadC, 0.72),
+        water: waterC,
+        contourMinor: this._rgba(contourC, 0.24),
+        contourMajor: this._rgba(contourC, 0.54),
+        contourText: contourC,
+        bldgFill: this._rgba(bldgC, 0.38),
+        bldgStroke: this._rgba(bldgC, 0.68),
+        boundaryStroke: boundaryC,
+        boundaryFill: this._rgba(boundaryC, 0.05),
+        treeFill: this._rgba(treeC, 0.16),
+        treeStroke: this._rgba(treeC, 0.38),
+        padWall: wallC,
+        cutColor: cutC,
+        fillColor: fillC,
+        rainStream: rainC,
         linkFocus: 'rgba(236, 232, 223, 0.78)',
         linkDim: 'rgba(180, 173, 160, 0.20)',
         linkDirect: 'rgba(220, 214, 202, 0.45)',
@@ -1392,8 +1522,8 @@
         neutralMix: '#524d44',
         floorLine: 'rgba(236, 232, 223, 0.32)',
         handleFill: '#21201d',
-        sectionStroke: '#ece8df',
-        sectionMuted: 'rgba(236, 232, 223, 0.45)',
+        sectionStroke: secC,
+        sectionMuted: this._rgba(secC, 0.45),
         sectionCenterOff: '#21201d',
         dimDraft: '#a49d91',
         dimStroke: '#ece8df',
@@ -1409,19 +1539,23 @@
         bg: '#f6f4ef',
         gridMajor: 'rgba(34, 32, 29, 0.09)',
         gridMinor: 'rgba(34, 32, 29, 0.035)',
-        roadFill: 'rgba(218, 211, 196, 0.55)',
-        roadStroke: '#c8c0af',
-        roadAxis: '#b9b09d',
-        water: '#7395ab',
-        contourMinor: 'rgba(155, 146, 130, 0.28)',
-        contourMajor: 'rgba(128, 118, 102, 0.55)',
-        contourText: '#857d6e',
-        bldgFill: 'rgba(196, 189, 174, 0.45)',
-        bldgStroke: 'rgba(140, 134, 122, 0.65)',
-        boundaryStroke: '#24221f',
-        boundaryFill: 'rgba(255, 255, 255, 0.14)',
-        treeFill: 'rgba(116, 140, 108, 0.16)',
-        treeStroke: 'rgba(95, 118, 88, 0.35)',
+        roadFill: this._rgba(roadC, 0.32),
+        roadStroke: roadC,
+        roadAxis: this._rgba(roadC, 0.78),
+        water: waterC,
+        contourMinor: this._rgba(contourC, 0.28),
+        contourMajor: this._rgba(contourC, 0.55),
+        contourText: contourC,
+        bldgFill: this._rgba(bldgC, 0.36),
+        bldgStroke: this._rgba(bldgC, 0.65),
+        boundaryStroke: boundaryC,
+        boundaryFill: this._rgba(boundaryC, 0.05),
+        treeFill: this._rgba(treeC, 0.16),
+        treeStroke: this._rgba(treeC, 0.36),
+        padWall: wallC,
+        cutColor: cutC,
+        fillColor: fillC,
+        rainStream: rainC,
         linkFocus: 'rgba(34, 32, 29, 0.72)',
         linkDim: 'rgba(130, 124, 112, 0.16)',
         linkDirect: 'rgba(60, 56, 48, 0.42)',
@@ -1438,8 +1572,8 @@
         neutralMix: '#b5afa2',
         floorLine: 'rgba(34, 32, 29, 0.28)',
         handleFill: '#fcfbf8',
-        sectionStroke: '#22201d',
-        sectionMuted: 'rgba(34, 32, 29, 0.45)',
+        sectionStroke: secC,
+        sectionMuted: this._rgba(secC, 0.45),
         sectionCenterOff: '#fcfbf8',
         dimDraft: '#6d685f',
         dimStroke: '#22201d',
@@ -1455,8 +1589,13 @@
     }
 
     render() {
+      const targetDpr = this._targetDpr();
+      if (this._curDpr !== targetDpr) {
+        this.resize();
+        return;
+      }
       const ctx = this.ctx;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = this._curDpr || targetDpr;
       const w = this.canvas.width / dpr;
       const h = this.canvas.height / dpr;
       if (w <= 0 || h <= 0) return;
@@ -1577,15 +1716,16 @@
         }
       }
 
-      // Context buildings & Trees already drawn; draw Terrain Pads + Ramps/Stairs below bubbles
+      // Context buildings & Trees already drawn; draw Sun ground shadows + Terrain Pads + Ramps/Stairs below bubbles
+      if (state.layers.sun) {
+        this._drawSunGroundShadows(ctx, state, pal);
+      }
       this._drawTerrainMods(ctx, state, pal);
       this._drawCirculations(ctx, state, pal);
 
-      // Unselected section line draws behind bubbles so labels stay uncluttered
+      // Unselected section lines draw behind bubbles so labels stay uncluttered (draw ALL defined section lines!)
       const secActive = this._isSectionActive(state);
-      if (!secActive) {
-        this._drawSectionLineAndArrows(ctx, pal, false);
-      }
+      this._drawSectionLineAndArrows(ctx, pal, secActive);
 
       // Determine focus space for relevance grading (dragged or primary selected or hovered)
       const focusId = (this.dragState && this.dragState.primaryId) ||
@@ -1593,6 +1733,7 @@
         this.hoverId;
       const focusVol = focusId ? this.api.getVolume(focusId) : null;
       const activeKws = this.api.getActiveKeywordSet();
+      const showPlanKeywords = state.layers.planKeywords !== false;
 
       // Compute proximity merges & relevance bridges BEFORE drawing bubbles (lines beneath labels, badges above!)
       const bridges = [];
@@ -1600,23 +1741,25 @@
       const mergedKwsByVol = new Map();
       const vols = [...state.volumes].sort((a, b) => (a.zOrder || 0) - (b.zOrder || 0));
 
-      for (let i = 0; i < vols.length; i++) {
-        for (let j = i + 1; j < vols.length; j++) {
-          const A = vols[i], B = vols[j];
-          const edgeDist = eng.minEdgeDistanceRects(A, B, state.useGross);
-          if (edgeDist > 6.5) continue;
-          const rel = prog.computeRelevance(A, B, activeKws);
-          if (rel.hasConflict && edgeDist <= 5.0) {
-            conflicts.push({ A, B, edgeDist });
-          }
-          if (rel.sharedKeywords.length > 0 || rel.hasDirectLink) {
-            if (rel.score >= 0.25 || rel.hasDirectLink) {
-              bridges.push({ A, B, rel, edgeDist });
-              if (!mergedKwsByVol.has(A.id)) mergedKwsByVol.set(A.id, new Set());
-              if (!mergedKwsByVol.has(B.id)) mergedKwsByVol.set(B.id, new Set());
-              for (const k of rel.sharedKeywords) {
-                mergedKwsByVol.get(A.id).add(k);
-                mergedKwsByVol.get(B.id).add(k);
+      if (showPlanKeywords) {
+        for (let i = 0; i < vols.length; i++) {
+          for (let j = i + 1; j < vols.length; j++) {
+            const A = vols[i], B = vols[j];
+            const edgeDist = eng.minEdgeDistanceRects(A, B, state.useGross);
+            if (edgeDist > 6.5) continue;
+            const rel = prog.computeRelevance(A, B, activeKws);
+            if (rel.hasConflict && edgeDist <= 5.0) {
+              conflicts.push({ A, B, edgeDist });
+            }
+            if (rel.sharedKeywords.length > 0 || rel.hasDirectLink) {
+              if (rel.score >= 0.25 || rel.hasDirectLink) {
+                bridges.push({ A, B, rel, edgeDist });
+                if (!mergedKwsByVol.has(A.id)) mergedKwsByVol.set(A.id, new Set());
+                if (!mergedKwsByVol.has(B.id)) mergedKwsByVol.set(B.id, new Set());
+                for (const k of rel.sharedKeywords) {
+                  mergedKwsByVol.get(A.id).add(k);
+                  mergedKwsByVol.get(B.id).add(k);
+                }
               }
             }
           }
@@ -1624,23 +1767,25 @@
       }
 
       // Draw proximity connection hairlines underneath bubbles
-      for (const br of bridges) {
-        const isFocusLink = focusVol && (br.A.id === focusVol.id || br.B.id === focusVol.id);
-        const pA = this.worldToScreen(br.A.x, br.A.y);
-        const pB = this.worldToScreen(br.B.x, br.B.y);
-        ctx.save();
-        if (focusVol) {
-          ctx.strokeStyle = isFocusLink ? pal.linkFocus : pal.linkDim;
-          ctx.lineWidth = isFocusLink ? 1.7 : 0.8;
-        } else {
-          ctx.strokeStyle = br.rel.hasDirectLink ? pal.linkDirect : pal.linkIndirect;
-          ctx.lineWidth = br.rel.hasDirectLink ? 1.2 : 0.8;
+      if (showPlanKeywords) {
+        for (const br of bridges) {
+          const isFocusLink = focusVol && (br.A.id === focusVol.id || br.B.id === focusVol.id);
+          const pA = this.worldToScreen(br.A.x, br.A.y);
+          const pB = this.worldToScreen(br.B.x, br.B.y);
+          ctx.save();
+          if (focusVol) {
+            ctx.strokeStyle = isFocusLink ? pal.linkFocus : pal.linkDim;
+            ctx.lineWidth = isFocusLink ? 1.7 : 0.8;
+          } else {
+            ctx.strokeStyle = br.rel.hasDirectLink ? pal.linkDirect : pal.linkIndirect;
+            ctx.lineWidth = br.rel.hasDirectLink ? 1.2 : 0.8;
+          }
+          ctx.beginPath();
+          ctx.moveTo(pA.x, pA.y);
+          ctx.lineTo(pB.x, pB.y);
+          ctx.stroke();
+          ctx.restore();
         }
-        ctx.beginPath();
-        ctx.moveTo(pA.x, pA.y);
-        ctx.lineTo(pB.x, pB.y);
-        ctx.stroke();
-        ctx.restore();
       }
 
       // Draw bubbles
@@ -1683,9 +1828,9 @@
         ctx.restore();
       }
 
-      // Draw merged shared-keyword bridges cleanly ON TOP (only focused links, or direct links <= 4.5m when unfocused)
+      // Draw merged shared-keyword bridges cleanly ON TOP (only when Plan keywords are visible)
       const placedPills = [];
-      for (const br of bridges) {
+      for (const br of (showPlanKeywords ? bridges : [])) {
         if (br.rel.sharedKeywords.length === 0) continue;
         const isFocusLink = focusVol && (br.A.id === focusVol.id || br.B.id === focusVol.id);
         if (focusVol && !isFocusLink) continue;
@@ -1736,13 +1881,11 @@
         if (sel) this._drawHandles(ctx, sel, state.useGross, pal);
       }
 
-      // Clipping Plane: when selected/active render full line+handles in front; when unselected render only clickable text boxes
+      // Clipping Planes: always draw active badges (and front line/handles when selected)
       if (secActive) {
-        this._drawSectionLineAndArrows(ctx, pal, true);
-        this._drawSectionBadgesAndHandles(ctx, pal, true, w, h);
-      } else {
-        this._drawSectionBadgesAndHandles(ctx, pal, false, w, h);
+        this._drawSectionLineAndArrows(ctx, pal, true, true);
       }
+      this._drawSectionBadgesAndHandles(ctx, pal, secActive, w, h);
 
       // Saved Plan dimensions + draft
       for (const dim of state.dimensions.filter(d => d.view === 'plan')) {
@@ -1778,7 +1921,17 @@
         this._drawRainwaterOverlay(ctx, state, pal);
       }
 
-      // Draw interactive draft previews for Pad / Poly / Ramp / Stair tools
+      // User-drawn Waterways, Water Nodes & Kotagiri Routing System
+      if (state.layers.waterSystem !== false || state.tool === 'water' || state.layers.rainwater) {
+        this._drawWaterSystem(ctx, state, pal);
+      }
+
+      // Sun Compass HUD if Sun layer is active
+      if (state.layers.sun) {
+        this._drawSunCompass(ctx, w, h, state, pal);
+      }
+
+      // Draw interactive draft previews for Pad / Poly / Ramp / Stair / Water tools
       this._drawDrafts(ctx, state, pal);
 
       // Marquee box (L->R Window: solid blue | R->L Crossing: dashed green)
@@ -1845,20 +1998,21 @@
       ctx.translate(center.x, center.y);
       ctx.rotate(theta);
 
-      // Compute fill & relevance-graded outline saturation
-      let fillAlpha = 0.28;
+      // Compute fill & relevance-graded outline saturation + transparency mode
+      const isTransparent = state.layers.transparentBubbles !== false;
+      let fillAlpha = isTransparent ? 0.28 : 0.90;
       let strokeColor = cat.color;
       let lineWidth = 1.4;
 
       if (isSelected || isFocus) {
-        fillAlpha = 0.42;
+        fillAlpha = isTransparent ? 0.42 : 0.96;
         strokeColor = pal.ink;
         lineWidth = 2.2;
       } else if (rel) {
         const s = rel.score; // 0..1
         strokeColor = this._mixColor(pal.neutralMix, cat.color, Math.pow(s, 0.7));
         lineWidth = 0.9 + s * 2.4;
-        fillAlpha = 0.14 + s * 0.26;
+        fillAlpha = isTransparent ? (0.14 + s * 0.26) : (0.78 + s * 0.16);
       }
 
       const rgb = this._hexToRgb(cat.color);
@@ -1942,7 +2096,10 @@
         ? `${dims.totalArea.toFixed(0)} m² (${dims.floors}F · ${dims.footprintArea.toFixed(1)}/F)`
         : `${dims.totalArea.toFixed(0)} m²`;
 
-      ctx.fillStyle = pal.ink;
+      const yiq = (rgb.r * 299 + rgb.g * 587 + rgb.b * 114) / 1000;
+      const textMain = !isTransparent ? (yiq < 138 ? '#fcfbf8' : '#1b1916') : pal.ink;
+      const textSub = !isTransparent ? (yiq < 138 ? 'rgba(252,251,248,0.85)' : 'rgba(27,25,22,0.82)') : pal.inkSub;
+      ctx.fillStyle = textMain;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
@@ -1953,17 +2110,17 @@
         ctx.fillText(this._truncate(ctx, title, maxTextW), 0, pd > 46 ? -8 : -4);
 
         ctx.font = '10.5px ui-monospace, monospace';
-        ctx.fillStyle = pal.inkSub;
+        ctx.fillStyle = textSub;
         ctx.fillText(this._truncate(ctx, areaStr, maxTextW), 0, pd > 46 ? 6 : 8);
 
         // Active keywords (exclude already merged ones so bridge stays clean)
-        if (pd >= 66 && pw >= 60) {
+        if (state.layers.planKeywords !== false && pd >= 66 && pw >= 60) {
           const activeList = (vol.keywords || [])
             .filter(k => activeKws.has(k) && !(mergedSet && mergedSet.has(k)))
             .map(k => this.api.getKeywordLabel(k));
           if (activeList.length > 0) {
             ctx.font = '9.5px sans-serif';
-            ctx.fillStyle = pal.inkSoft;
+            ctx.fillStyle = textSub;
             const kwText = this._truncate(ctx, activeList.slice(0, 3).join(' · '), maxTextW);
             ctx.fillText(kwText, 0, 22);
           }
@@ -2081,111 +2238,126 @@
       ctx.restore();
     }
 
-    _drawSectionLineAndArrows(ctx, pal, isActive) {
-      const plane = this.api.getActivePlane();
-      if (!plane) return;
-      const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
-      const half = 65;
-      const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
-      const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
+    _drawSectionLineAndArrows(ctx, pal, activeSelected, frontOnly = false) {
+      const state = this.api.getState();
+      const planes = state.planes || [];
+      const activeId = state.activePlaneId || (planes[0] && planes[0].id);
 
-      ctx.save();
-      ctx.globalAlpha = isActive ? 1 : 0.42;
-      ctx.strokeStyle = plane.enabled ? pal.sectionStroke : pal.sectionMuted;
-      ctx.lineWidth = isActive ? (plane.enabled ? 2.1 : 1.4) : (plane.enabled ? 1.3 : 1.0);
-      ctx.setLineDash([9, 4, 2, 4]);
-      ctx.beginPath();
-      ctx.moveTo(pA.x, pA.y);
-      ctx.lineTo(pB.x, pB.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      for (const plane of planes) {
+        const isMain = plane.id === activeId;
+        if (frontOnly && !(isMain && activeSelected)) continue;
+        if (!frontOnly && isMain && activeSelected) continue;
 
-      // View direction arrows (pointing into kept side: basis.vx, basis.vy)
-      const dirScreen = { x: basis.vx, y: -basis.vy };
-      for (const endPt of [pA, pB]) {
-        const tip = { x: endPt.x + dirScreen.x * 16, y: endPt.y + dirScreen.y * 16 };
+        const isSelHighlight = isMain && activeSelected;
+        const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
+        const half = 65;
+        const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
+        const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
+
+        ctx.save();
+        ctx.globalAlpha = isSelHighlight ? 1 : (isMain ? 0.52 : 0.28);
+        ctx.strokeStyle = plane.enabled ? pal.sectionStroke : pal.sectionMuted;
+        ctx.lineWidth = isSelHighlight ? (plane.enabled ? 2.1 : 1.4) : (isMain ? 1.3 : 1.0);
+        ctx.setLineDash([9, 4, 2, 4]);
         ctx.beginPath();
-        ctx.moveTo(endPt.x, endPt.y);
-        ctx.lineTo(tip.x, tip.y);
+        ctx.moveTo(pA.x, pA.y);
+        ctx.lineTo(pB.x, pB.y);
         ctx.stroke();
+        ctx.setLineDash([]);
 
-        const ang = Math.atan2(dirScreen.y, dirScreen.x);
-        ctx.beginPath();
-        ctx.moveTo(tip.x, tip.y);
-        ctx.lineTo(tip.x - Math.cos(ang - 0.5) * 6, tip.y - Math.sin(ang - 0.5) * 6);
-        ctx.lineTo(tip.x - Math.cos(ang + 0.5) * 6, tip.y - Math.sin(ang + 0.5) * 6);
-        ctx.closePath();
-        ctx.fillStyle = ctx.strokeStyle;
-        ctx.fill();
+        // View direction arrows (pointing into kept side: basis.vx, basis.vy)
+        const dirScreen = { x: basis.vx, y: -basis.vy };
+        const arrowLen = isMain ? 16 : 12;
+        for (const endPt of [pA, pB]) {
+          const tip = { x: endPt.x + dirScreen.x * arrowLen, y: endPt.y + dirScreen.y * arrowLen };
+          ctx.beginPath();
+          ctx.moveTo(endPt.x, endPt.y);
+          ctx.lineTo(tip.x, tip.y);
+          ctx.stroke();
+
+          const ang = Math.atan2(dirScreen.y, dirScreen.x);
+          ctx.beginPath();
+          ctx.moveTo(tip.x, tip.y);
+          ctx.lineTo(tip.x - Math.cos(ang - 0.5) * 6, tip.y - Math.sin(ang - 0.5) * 6);
+          ctx.lineTo(tip.x - Math.cos(ang + 0.5) * 6, tip.y - Math.sin(ang + 0.5) * 6);
+          ctx.closePath();
+          ctx.fillStyle = ctx.strokeStyle;
+          ctx.fill();
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
-    _drawSectionBadgesAndHandles(ctx, pal, isActive, w, h) {
-      const plane = this.api.getActivePlane();
-      if (!plane) return;
-      const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
-      const half = 65;
-      const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
-      const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
-      const pC = this.worldToScreen(basis.cx, basis.cy);
-      const name = plane.name || 'A';
+    _drawSectionBadgesAndHandles(ctx, pal, activeSelected, w, h) {
+      const state = this.api.getState();
+      const planes = state.planes || [];
+      const activeId = state.activePlaneId || (planes[0] && planes[0].id);
 
-      const drawBadge = (cx, cy, label, handleKey) => {
-        ctx.font = '600 10px sans-serif';
-        const bw = Math.max(22, ctx.measureText(label).width + 12);
-        const bh = 18;
-        const bx = cx - bw * 0.5;
-        const by = cy - bh * 0.5;
-        ctx.fillStyle = isActive ? pal.sectionStroke : pal.dimBg;
-        ctx.strokeStyle = isActive ? pal.sectionStroke : pal.dimBorder;
-        ctx.lineWidth = isActive ? 1.6 : 1.1;
-        this._roundRect(ctx, bx, by, bw, bh, 4);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = isActive ? pal.sectionCenterOff : pal.ink;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(label, cx, cy + 0.5);
-        this.sectionTextBoxes.push({ planeId: plane.id, handle: handleKey, x: bx, y: by, w: bw, h: bh });
-      };
+      for (const plane of planes) {
+        const isMain = plane.id === activeId;
+        const isHighlight = isMain && activeSelected;
+        const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
+        const half = 65;
+        const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
+        const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
+        const pC = this.worldToScreen(basis.cx, basis.cy);
+        const name = plane.name || 'A';
 
-      ctx.save();
-      drawBadge(pA.x, pA.y, `Sec ${name}`, 'a');
-      drawBadge(pB.x, pB.y, `${name}'`, 'b');
-
-      // When zoomed in and both endpoint text boxes fall outside the viewport, clip line against inner margin box
-      const inView = (pt) => pt.x >= 20 && pt.x <= w - 20 && pt.y >= 36 && pt.y <= h - 22;
-      if (!inView(pA) && !inView(pB)) {
-        const minX = 46, maxX = Math.max(50, w - 46);
-        const minY = 48, maxY = Math.max(52, h - 34);
-        const dx = pB.x - pA.x, dy = pB.y - pA.y;
-        let t0 = 0, t1 = 1;
-        const clip = (p, q) => {
-          if (Math.abs(p) < 1e-8) return q >= 0;
-          const r = q / p;
-          if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
-          else { if (r < t0) return false; if (r < t1) t1 = r; }
-          return true;
+        const drawBadge = (cx, cy, label, handleKey) => {
+          ctx.font = isMain ? '600 10px sans-serif' : '500 9.5px sans-serif';
+          const bw = Math.max(22, ctx.measureText(label).width + 12);
+          const bh = 18;
+          const bx = cx - bw * 0.5;
+          const by = cy - bh * 0.5;
+          ctx.fillStyle = isHighlight ? pal.sectionStroke : pal.dimBg;
+          ctx.strokeStyle = isHighlight ? pal.sectionStroke : (isMain ? pal.sectionStroke : pal.dimBorder);
+          ctx.lineWidth = isHighlight ? 1.6 : (isMain ? 1.2 : 0.9);
+          this._roundRect(ctx, bx, by, bw, bh, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isHighlight ? pal.sectionCenterOff : pal.ink;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, cx, cy + 0.5);
+          this.sectionTextBoxes.push({ planeId: plane.id, handle: handleKey, x: bx, y: by, w: bw, h: bh });
         };
-        if (clip(-dx, pA.x - minX) && clip(dx, maxX - pA.x) && clip(-dy, pA.y - minY) && clip(dy, maxY - pA.y) && t0 <= t1) {
-          const ex = pA.x + t0 * dx;
-          const ey = pA.y + t0 * dy;
-          drawBadge(ex, ey, `Sec ${name}–${name}'`, 'body');
-        }
-      }
 
-      // Center grab handle + endpoint rotate dots ONLY when section is active/selected
-      if (isActive) {
-        ctx.beginPath();
-        ctx.arc(pC.x, pC.y, 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = plane.enabled ? pal.sectionStroke : pal.sectionCenterOff;
-        ctx.strokeStyle = pal.handleFill;
-        ctx.lineWidth = 1.5;
-        ctx.fill();
-        ctx.stroke();
+        ctx.save();
+        if (!isMain) ctx.globalAlpha = 0.78;
+        drawBadge(pA.x, pA.y, `Sec ${name}`, 'a');
+        drawBadge(pB.x, pB.y, `${name}'`, 'b');
+
+        const inView = (pt) => pt.x >= 20 && pt.x <= w - 20 && pt.y >= 36 && pt.y <= h - 22;
+        if (!inView(pA) && !inView(pB)) {
+          const minX = 46, maxX = Math.max(50, w - 46);
+          const minY = 48, maxY = Math.max(52, h - 34);
+          const dx = pB.x - pA.x, dy = pB.y - pA.y;
+          let t0 = 0, t1 = 1;
+          const clip = (p, q) => {
+            if (Math.abs(p) < 1e-8) return q >= 0;
+            const r = q / p;
+            if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else { if (r < t0) return false; if (r < t1) t1 = r; }
+            return true;
+          };
+          if (clip(-dx, pA.x - minX) && clip(dx, maxX - pA.x) && clip(-dy, pA.y - minY) && clip(dy, maxY - pA.y) && t0 <= t1) {
+            const ex = pA.x + t0 * dx;
+            const ey = pA.y + t0 * dy;
+            drawBadge(ex, ey, `Sec ${name}–${name}'`, 'body');
+          }
+        }
+
+        if (isHighlight) {
+          ctx.beginPath();
+          ctx.arc(pC.x, pC.y, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = plane.enabled ? pal.sectionStroke : pal.sectionCenterOff;
+          ctx.strokeStyle = pal.handleFill;
+          ctx.lineWidth = 1.5;
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     _drawDimension(ctx, dim, isDraft, isSelected, pal) {
@@ -2500,7 +2672,24 @@
         parts.push(`<path d="${polyPath(site.siteBoundary, true)}" fill="${pal.boundaryFill}" stroke="${pal.boundaryStroke}" stroke-width="1.8" stroke-dasharray="8 4"/>`);
       }
 
+      // Grading Pads (outline-only retaining walls)
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      for (const mod of (state.terrainMods || [])) {
+        if (!mod.pts || mod.pts.length < 3) continue;
+        if (mod.retainingWalls !== false && siteTools && siteTools.buildMonolithicRetainingWallData) {
+          const wd = siteTools.buildMonolithicRetainingWallData(mod);
+          if (wd && wd.outerPts && wd.outerPts.length >= 3) {
+            parts.push(`<path d="${polyPath(wd.outerPts.map(p => [p.x, p.y]), true)}" fill="none" stroke="${pal.padWall}" stroke-width="1.4"/>`);
+          }
+          if (wd && wd.innerPts && wd.innerPts.length >= 3) {
+            parts.push(`<path d="${polyPath(wd.innerPts.map(p => [p.x, p.y]), true)}" fill="none" stroke="${pal.padWall}" stroke-width="1.4"/>`);
+          }
+        }
+      }
+
       const activeKws = this.api.getActiveKeywordSet();
+      const bubbleOpacity = state.layers.transparentBubbles === false ? '0.90' : '0.30';
+      const showKws = state.layers.planKeywords !== false;
       const vols = [...state.volumes].sort((a, b) => (a.zOrder || 0) - (b.zOrder || 0));
       for (const vol of vols) {
         const cat = prog.getSpaceStyle(vol);
@@ -2510,7 +2699,7 @@
         const pd = dims.d * this.cam.pxPerM;
         const deg = -((vol.rot || 0) * 180 / Math.PI);
         parts.push(`<g transform="translate(${center.x},${center.y}) rotate(${deg.toFixed(2)})">`);
-        parts.push(`<rect x="${(-pw / 2).toFixed(2)}" y="${(-pd / 2).toFixed(2)}" width="${pw.toFixed(2)}" height="${pd.toFixed(2)}" fill="${cat.color}" fill-opacity="0.30" stroke="${cat.color}" stroke-width="1.4"/>`);
+        parts.push(`<rect x="${(-pw / 2).toFixed(2)}" y="${(-pd / 2).toFixed(2)}" width="${pw.toFixed(2)}" height="${pd.toFixed(2)}" fill="${cat.color}" fill-opacity="${bubbleOpacity}" stroke="${cat.color}" stroke-width="1.4"/>`);
         const roof = eng.getRoofSpec(vol);
         if (roof.type !== 'flat' || roof.overhang > 0.05) {
           const ovPx = roof.overhang * this.cam.pxPerM;
@@ -2544,18 +2733,20 @@
       }
 
       // Bridges
-      for (let i = 0; i < vols.length; i++) {
-        for (let j = i + 1; j < vols.length; j++) {
-          const A = vols[i], B = vols[j];
-          if (eng.minEdgeDistanceRects(A, B, state.useGross) > 9.0) continue;
-          const rel = prog.computeRelevance(A, B, activeKws);
-          if (rel.sharedKeywords.length === 0) continue;
-          const pA = toS(A.x, A.y), pB = toS(B.x, B.y);
-          const mx = (parseFloat(pA.x) + parseFloat(pB.x)) * 0.5;
-          const my = (parseFloat(pA.y) + parseFloat(pB.y)) * 0.5;
-          const txt = rel.sharedKeywords.slice(0, 3).map(k => this.api.getKeywordLabel(k)).join(' · ');
-          parts.push(`<line x1="${pA.x}" y1="${pA.y}" x2="${pB.x}" y2="${pB.y}" stroke="${pal.linkDirect}" stroke-width="1"/>`);
-          parts.push(`<text x="${mx.toFixed(1)}" y="${my.toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="${pal.ink}">${this._esc(txt)}</text>`);
+      if (showKws) {
+        for (let i = 0; i < vols.length; i++) {
+          for (let j = i + 1; j < vols.length; j++) {
+            const A = vols[i], B = vols[j];
+            if (eng.minEdgeDistanceRects(A, B, state.useGross) > 9.0) continue;
+            const rel = prog.computeRelevance(A, B, activeKws);
+            if (rel.sharedKeywords.length === 0) continue;
+            const pA = toS(A.x, A.y), pB = toS(B.x, B.y);
+            const mx = (parseFloat(pA.x) + parseFloat(pB.x)) * 0.5;
+            const my = (parseFloat(pA.y) + parseFloat(pB.y)) * 0.5;
+            const txt = rel.sharedKeywords.slice(0, 3).map(k => this.api.getKeywordLabel(k)).join(' · ');
+            parts.push(`<line x1="${pA.x}" y1="${pA.y}" x2="${pB.x}" y2="${pB.y}" stroke="${pal.linkDirect}" stroke-width="1"/>`);
+            parts.push(`<text x="${mx.toFixed(1)}" y="${my.toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="9.5" fill="${pal.ink}">${this._esc(txt)}</text>`);
+          }
         }
       }
 
@@ -3032,6 +3223,42 @@
       }
       for (const c of (state.circulations || [])) checkPoly(siteTools.getCirculationCorners(c));
 
+      if (opts.includeWater) {
+        const checkPt = (px, py, kindLabel) => {
+          if (px === undefined || py === undefined) return;
+          const d = Math.hypot(world.x - px, world.y - py);
+          if (d < bestD) {
+            bestD = d;
+            bestPt = { x: px, y: py };
+            snapKind = kindLabel;
+            refPt = { x: px, y: py };
+          }
+        };
+        for (const wn of (state.waterNodes || [])) checkPt(wn.x, wn.y, wn.kind || 'node');
+        for (const ww of (state.waterways || [])) {
+          if (ww.id === opts.excludeWaterwayId || !ww.pts) continue;
+          for (const p of ww.pts) checkPt(p.x, p.y, ww.kind || 'water');
+          if (ww.pts.length >= 2 && siteTools.closestPointOnPolyline) {
+            const cp = siteTools.closestPointOnPolyline(world.x, world.y, ww.pts);
+            if (cp && cp.dist < bestD) {
+              bestD = cp.dist;
+              bestPt = { x: cp.x, y: cp.y };
+              snapKind = 'channel';
+              refPt = bestPt;
+            }
+          }
+        }
+        const siteWater = (window.GROUNDWORK_SITE && window.GROUNDWORK_SITE.waterways) || [];
+        for (const sw of siteWater) {
+          const pts = Array.isArray(sw) ? sw : (sw && sw.pts ? sw.pts : []);
+          for (const p of pts) {
+            const px = Array.isArray(p) ? p[0] : p.x;
+            const py = Array.isArray(p) ? p[1] : p.y;
+            checkPt(px, py, 'stream');
+          }
+        }
+      }
+
       const guides = [];
       if (snapKind && refPt) {
         guides.push({ kind: 'line', p1: refPt, p2: bestPt, label: snapKind });
@@ -3279,6 +3506,40 @@
         const isCutDom = ew.cutVol >= ew.fillVol;
 
         ctx.save();
+        // Outline-only retaining wall rings (sharp mitered corners, NO solid color fill)
+        if (mod.retainingWalls !== false) {
+          const wallData = siteTools.buildMonolithicRetainingWallData(mod);
+          ctx.lineJoin = 'miter';
+          ctx.miterLimit = 10;
+          ctx.strokeStyle = isSel ? pal.ink : (pal.padWall || (isDark ? '#8b8376' : '#4a453c'));
+          ctx.lineWidth = isSel ? 2.0 : 1.45;
+          if (wallData && wallData.outerPts && wallData.outerPts.length >= 3) {
+            ctx.beginPath();
+            wallData.outerPts.forEach((p, idx) => {
+              const sp = this.worldToScreen(p.x, p.y);
+              if (idx === 0) ctx.moveTo(sp.x, sp.y);
+              else ctx.lineTo(sp.x, sp.y);
+            });
+            ctx.closePath();
+            ctx.stroke();
+          }
+          if (wallData && wallData.innerPts && wallData.innerPts.length >= 3) {
+            ctx.beginPath();
+            wallData.innerPts.forEach((p, idx) => {
+              const sp = this.worldToScreen(p.x, p.y);
+              if (idx === 0) ctx.moveTo(sp.x, sp.y);
+              else ctx.lineTo(sp.x, sp.y);
+            });
+            ctx.closePath();
+            ctx.stroke();
+          }
+        }
+        // Subtle dashed pad boundary outline (no fill inside pad or walls)
+        ctx.lineJoin = 'miter';
+        ctx.miterLimit = 10;
+        ctx.strokeStyle = isSel ? pal.ink : (isCutDom ? (pal.cutColor || '#b85d43') : (pal.fillColor || '#9b7729'));
+        ctx.lineWidth = isSel ? 1.6 : 1.0;
+        ctx.setLineDash([5, 3]);
         ctx.beginPath();
         mod.pts.forEach((p, idx) => {
           const sp = this.worldToScreen(p.x, p.y);
@@ -3286,24 +3547,6 @@
           else ctx.lineTo(sp.x, sp.y);
         });
         ctx.closePath();
-
-        ctx.fillStyle = isCutDom
-          ? (isDark ? 'rgba(184, 93, 67, 0.14)' : 'rgba(184, 93, 67, 0.12)')
-          : (isDark ? 'rgba(201, 162, 82, 0.16)' : 'rgba(201, 162, 82, 0.14)');
-        ctx.fill();
-
-        if (mod.retainingWalls !== false) {
-          ctx.lineJoin = 'miter';
-          ctx.miterLimit = 10;
-          ctx.strokeStyle = isDark ? '#787166' : '#575249';
-          ctx.lineWidth = Math.max(2.5, (mod.wallThickness || 0.35) * this.cam.pxPerM);
-          ctx.stroke();
-        }
-        ctx.lineJoin = 'miter';
-        ctx.miterLimit = 10;
-        ctx.strokeStyle = isSel ? pal.ink : (isCutDom ? '#b85d43' : '#9b7729');
-        ctx.lineWidth = isSel ? 2.0 : 1.3;
-        ctx.setLineDash([5, 3]);
         ctx.stroke();
         ctx.setLineDash([]);
 
@@ -3482,9 +3725,9 @@
     _drawRainwaterOverlay(ctx, state, pal) {
       const rain = this.api.getRainwaterAnalysis ? this.api.getRainwaterAnalysis() : null;
       if (!rain) return;
-      const isDark = state.theme === 'dark';
-      const streamCol = isDark ? '#69b3e7' : '#2c76a8';
-      const sinkCol = isDark ? '#80caff' : '#1b5f8c';
+      const streamCol = pal.rainStream || (state.theme === 'dark' ? '#69b3e7' : '#2c76a8');
+      const sinkCol = streamCol;
+      const sinkFill = this._rgba ? this._rgba(streamCol, 0.20) : 'rgba(44,118,168,0.18)';
 
       ctx.save();
       for (const sl of rain.streamlines) {
@@ -3517,7 +3760,7 @@
       for (const c of rain.collections) {
         const sp = this.worldToScreen(c.x, c.y);
         const rPx = Math.max(8, Math.min(18, Math.sqrt(c.catchmentM2) * 0.4));
-        ctx.fillStyle = isDark ? 'rgba(105,179,231,0.22)' : 'rgba(44,118,168,0.18)';
+        ctx.fillStyle = sinkFill;
         ctx.strokeStyle = sinkCol;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
@@ -3622,6 +3865,441 @@
         ctx.setLineDash([]);
         ctx.restore();
       }
+      if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft && this.waterDraft.length > 0) {
+        const eng = window.GROUNDWORK_ENGINE;
+        const kind = state.waterLineKind || state.waterDrawKind || 'swale';
+        const col = kind === 'greywater' ? '#6b8e5a' : (pal.rainStream || '#2c76a8');
+        const allPts = this.cursorWorld ? [...this.waterDraft, this.cursorWorld] : [...this.waterDraft];
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.4;
+        if (kind === 'pipe' || kind === 'interceptor' || kind === 'greywater') ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        allPts.forEach((p, idx) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (const p of this.waterDraft) {
+          const sp = this.worldToScreen(p.x, p.y);
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        if (allPts.length >= 2) {
+          let totLen = 0;
+          for (let i = 1; i < allPts.length; i++) {
+            totLen += Math.hypot(allPts[i].x - allPts[i - 1].x, allPts[i].y - allPts[i - 1].y);
+          }
+          const z0 = eng.getGroundZ(allPts[0].x, allPts[0].y);
+          const z1 = eng.getGroundZ(allPts[allPts.length - 1].x, allPts[allPts.length - 1].y);
+          const slopePct = totLen > 0.2 ? ((z0 - z1) / totLen) * 100 : 0;
+          const cp = this.worldToScreen(allPts[allPts.length - 1].x, allPts[allPts.length - 1].y);
+          const lbl = `${kind} · ${totLen.toFixed(1)}m · ${slopePct.toFixed(1)}%`;
+          ctx.font = '600 9.5px ui-monospace, monospace';
+          const tw = ctx.measureText(lbl).width + 10;
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1;
+          ctx.fillRect(cp.x + 8, cp.y - 20, tw, 16);
+          ctx.strokeRect(cp.x + 8, cp.y - 20, tw, 16);
+          ctx.fillStyle = pal.ink;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(lbl, cp.x + 13, cp.y - 12);
+        }
+        ctx.restore();
+      }
+    }
+
+    _commitWaterwayDraft() {
+      if (!this.waterDraft || this.waterDraft.length < 2) {
+        this.waterDraft = [];
+        return;
+      }
+      const state = this.api.getState();
+      const pts = [];
+      for (const p of this.waterDraft) {
+        if (!pts.length || Math.hypot(p.x - pts[pts.length - 1].x, p.y - pts[pts.length - 1].y) > 0.25) {
+          pts.push({ x: p.x, y: p.y });
+        }
+      }
+      this.waterDraft = [];
+      this.snapGuides = [];
+      if (pts.length >= 2) {
+        this.api.addWaterway({
+          kind: state.waterLineKind || state.waterDrawKind || 'swale',
+          pts
+        });
+      }
+      this.render();
+    }
+
+    _hitTestWaterNode(sx, sy) {
+      const nodes = (this.api.getState().waterNodes || []);
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const sp = this.worldToScreen(nodes[i].x, nodes[i].y);
+        if (Math.hypot(sx - sp.x, sy - sp.y) <= 13) return nodes[i];
+      }
+      return null;
+    }
+
+    _hitTestWaterwayVertex(sx, sy) {
+      const state = this.api.getState();
+      if (!state.selectedItem || state.selectedItem.kind !== 'waterway') return null;
+      const ww = (state.waterways || []).find(w => w.id === state.selectedItem.id);
+      if (!ww || !ww.pts) return null;
+      for (let idx = 0; idx < ww.pts.length; idx++) {
+        const sp = this.worldToScreen(ww.pts[idx].x, ww.pts[idx].y);
+        if (Math.hypot(sx - sp.x, sy - sp.y) <= 10) return { ww, idx };
+      }
+      return null;
+    }
+
+    _hitTestWaterwayBody(wx, wy) {
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const list = (this.api.getState().waterways || []);
+      const tol = Math.max(0.65, Math.min(2.0, 9 / Math.max(0.4, this.cam.pxPerM)));
+      for (let i = list.length - 1; i >= 0; i--) {
+        const ww = list[i];
+        if (!ww.pts || ww.pts.length < 2) continue;
+        const cp = siteTools.closestPointOnPolyline(wx, wy, ww.pts);
+        if (cp && cp.dist <= tol) return ww;
+      }
+      return null;
+    }
+
+    _drawWaterSystem(ctx, state, pal) {
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const rain = this.api.getRainwaterAnalysis ? this.api.getRainwaterAnalysis() : null;
+      const ws = rain && rain.waterSystem ? rain.waterSystem : null;
+      const isDark = state.theme === 'dark';
+      const rainCol = pal.rainStream || (isDark ? '#69b3e7' : '#2c76a8');
+      const kindCols = {
+        swale: rainCol,
+        interceptor: isDark ? '#7ecaa0' : '#2f7a56',
+        channel: rainCol,
+        pipe: isDark ? '#aea3dc' : '#584b8a',
+        greywater: isDark ? '#83ba72' : '#537e45'
+      };
+
+      ctx.save();
+      // 1. Computed functional routes (roof -> waterway/node, greywater -> reed-bed -> D1, cistern -> outfall)
+      if (ws && ws.routes) {
+        const routeCols = {
+          roof: rainCol,
+          'waterway-link': rainCol,
+          greywater: kindCols.greywater,
+          irrigation: '#3c9658',
+          overflow: isDark ? '#78a5c2' : '#4f7a96'
+        };
+        for (const r of ws.routes) {
+          if (!r.fromPt || !r.toPt) continue;
+          const a = this.worldToScreen(r.fromPt.x, r.fromPt.y);
+          const b = this.worldToScreen(r.toPt.x, r.toPt.y);
+          if (Math.hypot(b.x - a.x, b.y - a.y) < 4) continue;
+          const col = r.uphillWarn ? '#b85d43' : (routeCols[r.kind] || rainCol);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = r.kind === 'roof' ? 1.4 : 1.3;
+          ctx.globalAlpha = 0.78;
+          ctx.setLineDash(r.kind === 'overflow' ? [2, 3] : [5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const ang = Math.atan2(b.y - a.y, b.x - a.x);
+          const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5;
+          ctx.beginPath();
+          ctx.moveTo(mx + Math.cos(ang) * 4, my + Math.sin(ang) * 4);
+          ctx.lineTo(mx - Math.cos(ang - 0.55) * 5, my - Math.sin(ang - 0.55) * 5);
+          ctx.moveTo(mx + Math.cos(ang) * 4, my + Math.sin(ang) * 4);
+          ctx.lineTo(mx - Math.cos(ang + 0.55) * 5, my - Math.sin(ang + 0.55) * 5);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      // 2. User-drawn Waterways / Swales / Interceptors / Greywater Pipes
+      for (const ww of (state.waterways || [])) {
+        if (!ww.pts || ww.pts.length < 2) continue;
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'waterway' && state.selectedItem.id === ww.id);
+        const prof = siteTools.computeWaterwayProfile(ww);
+        const col = kindCols[ww.kind] || rainCol;
+        const pxW = Math.max(2.2, Math.min(8, (ww.width || 1.2) * this.cam.pxPerM * 0.6));
+
+        ctx.strokeStyle = this._rgba ? this._rgba(col, 0.24) : 'rgba(44,118,168,0.22)';
+        ctx.lineWidth = pxW + 2;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ww.pts.forEach((p, i) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (i === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.stroke();
+
+        ctx.strokeStyle = isSel ? pal.ink : col;
+        ctx.lineWidth = isSel ? 2.6 : 2.0;
+        if (ww.kind === 'interceptor') ctx.setLineDash([6, 3]);
+        else if (ww.kind === 'pipe') ctx.setLineDash([8, 3]);
+        else if (ww.kind === 'greywater') ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Flow direction chevrons
+        const flowPts = prof.flowPts || ww.pts;
+        for (let i = 0; i < flowPts.length - 1; i++) {
+          const sa = this.worldToScreen(flowPts[i].x, flowPts[i].y);
+          const sb = this.worldToScreen(flowPts[i + 1].x, flowPts[i + 1].y);
+          const segLen = Math.hypot(sb.x - sa.x, sb.y - sa.y);
+          if (segLen < 14) continue;
+          const mx = (sa.x + sb.x) * 0.5, my = (sa.y + sb.y) * 0.5;
+          const ang = Math.atan2(sb.y - sa.y, sb.x - sa.x);
+          ctx.strokeStyle = isSel ? pal.ink : col;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(mx + Math.cos(ang) * 4, my + Math.sin(ang) * 4);
+          ctx.lineTo(mx - Math.cos(ang - 0.55) * 5, my - Math.sin(ang - 0.55) * 5);
+          ctx.moveTo(mx + Math.cos(ang) * 4, my + Math.sin(ang) * 4);
+          ctx.lineTo(mx - Math.cos(ang + 0.55) * 5, my - Math.sin(ang + 0.55) * 5);
+          ctx.stroke();
+        }
+
+        // Compact badge at midpoint (only when selected or zoomed in enough to read cleanly)
+        if (isSel || this.cam.pxPerM >= 5.2) {
+          const midPt = ww.pts[Math.floor(ww.pts.length * 0.5)];
+          const sm = this.worldToScreen(midPt.x, midPt.y);
+          const lbl = `${ww.name} · ${prof.avgSlopePct.toFixed(1)}%`;
+          ctx.font = '600 9px ui-monospace, monospace';
+          const tw = ctx.measureText(lbl).width + 8;
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = isSel ? pal.ink : col;
+          ctx.lineWidth = 1;
+          ctx.fillRect(sm.x - tw * 0.5, sm.y - 19, tw, 14);
+          ctx.strokeRect(sm.x - tw * 0.5, sm.y - 19, tw, 14);
+          ctx.fillStyle = isSel ? pal.ink : col;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(lbl, sm.x, sm.y - 12);
+        }
+
+        if (isSel) {
+          for (const p of ww.pts) {
+            const sp = this.worldToScreen(p.x, p.y);
+            ctx.fillStyle = pal.handleFill;
+            ctx.strokeStyle = pal.ink;
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(sp.x - 4, sp.y - 4, 8, 8);
+            ctx.strokeRect(sp.x - 4, sp.y - 4, 8, 8);
+          }
+        }
+      }
+
+      // 3. Water Infrastructure Nodes (First-Flush, Check-Soak, Cistern, Reed-Bed, Outfall)
+      const nodeColors = {
+        cistern: rainCol,
+        'reed-bed': kindCols.greywater,
+        'first-flush': '#c78c32',
+        'check-soak': '#3b82a0',
+        outfall: '#28648f'
+      };
+      for (const wn of (state.waterNodes || [])) {
+        const sp = this.worldToScreen(wn.x, wn.y);
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'waternode' && state.selectedItem.id === wn.id);
+        const col = nodeColors[wn.kind] || rainCol;
+        ctx.fillStyle = pal.badgeBg;
+        ctx.strokeStyle = isSel ? pal.ink : col;
+        ctx.lineWidth = isSel ? 2.2 : 1.7;
+
+        if (wn.kind === 'cistern') {
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 9, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = this._rgba ? this._rgba(col, 0.35) : col;
+          ctx.fill();
+        } else if (wn.kind === 'reed-bed') {
+          this._roundRect(ctx, sp.x - 10, sp.y - 6, 20, 12, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(sp.x - 6, sp.y); ctx.lineTo(sp.x + 6, sp.y);
+          ctx.moveTo(sp.x - 4, sp.y - 2.5); ctx.lineTo(sp.x + 4, sp.y - 2.5);
+          ctx.stroke();
+        } else if (wn.kind === 'first-flush') {
+          ctx.beginPath();
+          ctx.moveTo(sp.x, sp.y - 8); ctx.lineTo(sp.x + 8, sp.y);
+          ctx.lineTo(sp.x, sp.y + 8); ctx.lineTo(sp.x - 8, sp.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        } else if (wn.kind === 'outfall') {
+          ctx.beginPath();
+          ctx.moveTo(sp.x + 8, sp.y);
+          ctx.lineTo(sp.x - 6, sp.y - 7);
+          ctx.lineTo(sp.x - 6, sp.y + 7);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          ctx.fillRect(sp.x - 7, sp.y - 6, 14, 12);
+          ctx.strokeRect(sp.x - 7, sp.y - 6, 14, 12);
+          ctx.beginPath();
+          ctx.moveTo(sp.x - 5, sp.y); ctx.lineTo(sp.x + 5, sp.y);
+          ctx.stroke();
+        }
+
+        const specTag = wn.kind === 'cistern' ? ` ${wn.capacityM3}m³`
+          : (wn.kind === 'reed-bed' ? ` ${wn.areaM2}m²` : '');
+        const nLbl = `${wn.name}${specTag}`;
+        ctx.font = '600 9px ui-monospace, monospace';
+        const tw = ctx.measureText(nLbl).width + 8;
+        ctx.fillStyle = pal.badgeBg;
+        ctx.strokeStyle = isSel ? pal.ink : col;
+        ctx.lineWidth = 1;
+        ctx.fillRect(sp.x - tw * 0.5, sp.y + 11, tw, 13);
+        ctx.strokeRect(sp.x - tw * 0.5, sp.y + 11, tw, 13);
+        ctx.fillStyle = isSel ? pal.ink : col;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(nLbl, sp.x, sp.y + 17.5);
+      }
+      ctx.restore();
+    }
+
+    _drawSunGroundShadows(ctx, state, pal) {
+      const sun = this.api.getSunAnalysis ? this.api.getSunAnalysis() : null;
+      if (!sun || !sun.solar || sun.solar.altDeg <= 2.5) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const dir = sun.solar.dir;
+      if (!dir || dir.z <= 0.04) return;
+      const rawDx = -dir.x / dir.z;
+      const rawDy = -dir.y / dir.z;
+      const convexHull2D = (pts) => {
+        const s = pts.slice().sort((a, b) => a.x === b.x ? a.y - b.y : a.x - b.x);
+        const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        const lo = [], hi = [];
+        for (const p of s) {
+          while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop();
+          lo.push(p);
+        }
+        for (let i = s.length - 1; i >= 0; i--) {
+          const p = s[i];
+          while (hi.length >= 2 && cross(hi[hi.length - 2], hi[hi.length - 1], p) <= 0) hi.pop();
+          hi.push(p);
+        }
+        lo.pop(); hi.pop();
+        return lo.concat(hi);
+      };
+
+      ctx.save();
+      ctx.fillStyle = state.theme === 'dark' ? 'rgba(0, 0, 0, 0.30)' : 'rgba(28, 25, 20, 0.14)';
+      for (const vol of state.volumes) {
+        const dims = eng.getEffectiveDims(vol, state.useGross);
+        const roof = eng.getRoofSpec(vol);
+        const h = dims.totalHeight + (roof.rise || 0);
+        let sx = rawDx * h, sy = rawDy * h;
+        const sLen = Math.hypot(sx, sy);
+        if (sLen > 45) {
+          const k = 45 / sLen;
+          sx *= k; sy *= k;
+        }
+        const baseCorners = eng.getFootprintCorners(vol, state.useGross);
+        const topCorners = baseCorners.map(c => ({ x: c.x + sx, y: c.y + sy }));
+        const hull = convexHull2D([...baseCorners, ...topCorners]);
+        if (hull.length < 3) continue;
+        ctx.beginPath();
+        hull.forEach((p, idx) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    _drawSunCompass(ctx, w, h, state, pal) {
+      const sun = this.api.getSunAnalysis ? this.api.getSunAnalysis() : null;
+      if (!sun || !sun.solar) return;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const cx = 56;
+      const cy = h - 78;
+      const r = 26;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 6, 0, Math.PI * 2);
+      ctx.fillStyle = pal.northBg;
+      ctx.strokeStyle = pal.northRing;
+      ctx.lineWidth = 1;
+      ctx.fill();
+      ctx.stroke();
+
+      // Cardinal ticks
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = '600 8px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('N', cx, cy - r);
+      ctx.fillText('S', cx, cy + r);
+      ctx.fillText('E', cx + r, cy);
+      ctx.fillText('W', cx - r, cy);
+
+      // Solar day path arc (az in screen: North = -y, East = +x)
+      const arc = (sun.solar.dayArc || []).filter(p => p.altDeg > 0);
+      if (arc.length > 1) {
+        ctx.strokeStyle = '#d99a32';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        arc.forEach((p, idx) => {
+          const rr = r * 0.85 * Math.cos((p.altDeg * Math.PI) / 180);
+          const az = (p.azDeg * Math.PI) / 180;
+          const px = cx + Math.sin(az) * rr;
+          const py = cy - Math.cos(az) * rr;
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
+
+      if (sun.solar.isDaylight) {
+        const rr = r * 0.85 * Math.cos(sun.solar.altRad);
+        const az = sun.solar.azRad;
+        const sx = cx + Math.sin(az) * rr;
+        const sy = cy - Math.cos(az) * rr;
+        ctx.strokeStyle = '#d99a32';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(cx, cy);
+        ctx.stroke();
+        ctx.fillStyle = '#f2b742';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const readout = `${siteTools.formatDayOfYear(sun.dayOfYear)} ${siteTools.formatHourIST(sun.hour).replace(' IST', '')} · ${sun.solar.altDeg.toFixed(0)}°/${sun.solar.azDeg.toFixed(0)}°`;
+      ctx.font = '600 9px ui-monospace, monospace';
+      const tw = ctx.measureText(readout).width + 10;
+      ctx.fillStyle = pal.badgeBg;
+      ctx.strokeStyle = pal.badgeBorder;
+      ctx.fillRect(cx - tw * 0.5, cy + r + 10, tw, 14);
+      ctx.strokeRect(cx - tw * 0.5, cy + r + 10, tw, 14);
+      ctx.fillStyle = pal.ink;
+      ctx.fillText(readout, cx, cy + r + 17);
+      ctx.restore();
     }
 
     _esc(str) {

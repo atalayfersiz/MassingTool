@@ -74,9 +74,26 @@
       this.circulationGroup = new THREE.Group();
       this.snapGuideGroup = new THREE.Group();
       this.rainGroup = new THREE.Group();
+      this.waterSystemGroup = new THREE.Group();
+      this.clipCapGroup = new THREE.Group();
+      this.sunGroup = new THREE.Group();
       this.dimGroup = new THREE.Group();
       this.labelEls = new Map();
       this.dimLabelEls = [];
+
+      this._needsRender = true;
+      this._lastCamSig = '';
+      this._ewSig = '';
+      this._modSig = '';
+      this._circSig = '';
+      this._rainSig = '';
+      this._waterSig = '';
+      this._clipCapSig = '';
+      this._sunSig = '';
+      this._dimSig = '';
+      this._lastModTargets = new Map();
+      this._lastCircTargets = new Map();
+      this._appliedRenderMode = null;
 
       this._setupLights();
       this._buildSiteEnvironment();
@@ -84,9 +101,12 @@
       this.scene.add(this.terrainCutPatchGroup);
       this.scene.add(this.terrainModGroup);
       this.scene.add(this.circulationGroup);
+      this.scene.add(this.clipCapGroup);
       this.scene.add(this.earthworkGroup);
       this.scene.add(this.snapGuideGroup);
       this.scene.add(this.rainGroup);
+      this.scene.add(this.waterSystemGroup);
+      this.scene.add(this.sunGroup);
       this.scene.add(this.dimGroup);
       this.scene.add(this.circEndProxy);
 
@@ -118,6 +138,7 @@
       this.dirLight.shadow.camera.far = 450;
       this.dirLight.shadow.bias = -0.0005;
       this.scene.add(this.dirLight);
+      this.scene.add(this.dirLight.target);
 
       const fill = new THREE.DirectionalLight(0xeef3f7, 0.25);
       fill.position.set(-100, 80, -120);
@@ -295,6 +316,7 @@
           depthWrite: false,
           clippingPlanes: this.activeClipPlanes
         });
+        this.treeCrownMat = crownMat;
         const inst = new THREE.InstancedMesh(crownGeom, crownMat, trees.length);
         const dummy = new THREE.Object3D();
         trees.forEach((t, idx) => {
@@ -354,6 +376,57 @@
       }
     }
 
+    _applyRenderMode(state) {
+      const mode = (state && state.renderMode) || 'presentation';
+      const maxDpr = mode === 'performance' ? 1.25 : 2;
+      const targetDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+      if (Math.abs((this.renderer.getPixelRatio() || 1) - targetDpr) > 0.05) {
+        this.renderer.setPixelRatio(targetDpr);
+        const w = this.container.clientWidth;
+        const h = this.container.clientHeight;
+        if (w >= 4 && h >= 4) this.renderer.setSize(w, h);
+        this._needsRender = true;
+      }
+      const wantShadows = mode !== 'performance' || !!(state && state.layers && state.layers.sun);
+      const wantSize = mode === 'performance' ? 1024 : 2048;
+      if (this.renderer.shadowMap.enabled !== wantShadows) {
+        this.renderer.shadowMap.enabled = wantShadows;
+        this.renderer.shadowMap.needsUpdate = true;
+        this._needsRender = true;
+      }
+      if (this.dirLight && this.dirLight.shadow && this.dirLight.shadow.mapSize.x !== wantSize) {
+        this.dirLight.shadow.mapSize.set(wantSize, wantSize);
+        if (this.dirLight.shadow.map) {
+          this.dirLight.shadow.map.dispose();
+          this.dirLight.shadow.map = null;
+        }
+        this.dirLight.shadow.needsUpdate = true;
+        this._needsRender = true;
+      }
+      this._appliedRenderMode = mode;
+    }
+
+    _applyLayerColors(state, isDark) {
+      if (!this.api.getLayerColor) return;
+      const cContour = this.api.getLayerColor('contours');
+      const cBoundary = this.api.getLayerColor('siteBoundary');
+      const cRoads = this.api.getLayerColor('roads');
+      const cWater = this.api.getLayerColor('waterways');
+      const cBldg = this.api.getLayerColor('buildings');
+      const cTrees = this.api.getLayerColor('trees');
+      const cSec = this.api.getLayerColor('sectionLine');
+      if (this.contourMat && cContour) this.contourMat.color.set(cContour);
+      if (this.boundaryMat && cBoundary) this.boundaryMat.color.set(cBoundary);
+      if (this.roadMat && cRoads) this.roadMat.color.set(cRoads);
+      if (this.waterMat && cWater) this.waterMat.color.set(cWater);
+      if (this.bldgMat && cBldg) this.bldgMat.color.set(cBldg);
+      if (this.treeCrownMat && cTrees) this.treeCrownMat.color.set(cTrees);
+      if (cSec) {
+        if (this.clipFillMat) this.clipFillMat.color.set(cSec);
+        if (this.clipEdgeMat) this.clipEdgeMat.color.set(cSec);
+      }
+    }
+
     _getSelectionPivot3D(state) {
       if (!state || !state.selectedIds || state.selectedIds.length === 0) return null;
       const eng = window.GROUNDWORK_ENGINE;
@@ -408,6 +481,7 @@
       this.camera.position.copy(info.pivot).add(offset);
       this.orbit.update();
       this._lastPivotPos = info.pivot.clone();
+      this._needsRender = true;
       return true;
     }
 
@@ -681,9 +755,12 @@
       this.orbit.target.set(cx, cz, -cy);
       this.camera.position.set(cx + 68, cz + 56, -cy + 78);
       this.orbit.update();
+      this._needsRender = true;
     }
 
     _bindEvents() {
+      this.orbit.addEventListener('change', () => { this._needsRender = true; });
+      this.transform.addEventListener('change', () => { this._needsRender = true; });
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Alt') this._altHeld = true;
       });
@@ -818,7 +895,7 @@
           const patch = this.transformOrig.end === 'start'
             ? (this.transformOrig.autoTerrainZ ? { startLift: lift } : { startLift: lift, zStart: Math.round(newZ * 100) / 100 })
             : (this.transformOrig.autoTerrainZ ? { endLift: lift } : { endLift: lift, zEnd: Math.round(newZ * 100) / 100 });
-          this.api.updateCirculation(this.transformOrig.circId, patch, { silentUndo: true, skip3DTransformSync: true });
+          this.api.updateCirculation(this.transformOrig.circId, patch, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
           return;
         }
 
@@ -864,7 +941,7 @@
           } else {
             patch.targetZ = Math.round((this.transformOrig.origTargetZ + dz) * 100) / 100;
           }
-          this.api.updateTerrainMod(this.transformOrig.itemId, patch, { silentUndo: true, skip3DTransformSync: true });
+          this.api.updateTerrainMod(this.transformOrig.itemId, patch, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
           return;
         }
 
@@ -896,7 +973,7 @@
             patch.zStart = Math.round((this.transformOrig.origZStart + dz) * 100) / 100;
             patch.zEnd = Math.round((this.transformOrig.origZEnd + dz) * 100) / 100;
           }
-          this.api.updateCirculation(this.transformOrig.itemId, patch, { silentUndo: true, skip3DTransformSync: true });
+          this.api.updateCirculation(this.transformOrig.itemId, patch, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
           return;
         }
 
@@ -940,7 +1017,7 @@
             zBase: Math.round((orig.zBase + dz) * 100) / 100
           });
         }
-        this.api.updateVolumesBatch(updates, { silentUndo: true, skip3DTransformSync: true });
+        this.api.updateVolumesBatch(updates, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
       });
 
       const dom = this.renderer.domElement;
@@ -1123,6 +1200,7 @@
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
+      this._needsRender = true;
     }
 
     syncFromState(opts = {}) {
@@ -1131,6 +1209,8 @@
       const prog = window.GROUNDWORK_PROGRAM;
       const isDark = state.theme === 'dark';
       this._applyTheme(isDark);
+      this._applyRenderMode(state);
+      this._applyLayerColors(state, isDark);
       this._syncTerrainMesh();
 
       // 1. Layers visibility & terrain translucency
@@ -1142,6 +1222,9 @@
       this.plotBuildingsGroup.visible = state.layers.buildings && !!state.layers.plotBuildings;
       this.treesGroup.visible = state.layers.trees;
       this.earthworkGroup.visible = state.layers.cutFill;
+      this.rainGroup.visible = !!state.layers.rainwater;
+      this.waterSystemGroup.visible = state.layers.waterSystem !== false || !!state.layers.rainwater || state.tool === 'water';
+      this.sunGroup.visible = !!state.layers.sun;
 
       if (this.terrainMat.transparent !== state.layers.translucentTerrain) {
         this.terrainMat.transparent = state.layers.translucentTerrain;
@@ -1178,8 +1261,9 @@
         const cat = prog.getSpaceStyle(vol);
         const isSelected = state.selectedIds.includes(vol.id);
 
+        const isTransparent = state.layers.transparentBubbles !== false;
         let grp = this.volumeGroups.get(vol.id);
-        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}`;
+        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}|${isTransparent ? 1 : 0}`;
         if (!grp) {
           grp = new THREE.Group();
           grp.userData.volId = vol.id;
@@ -1199,8 +1283,9 @@
             color: new THREE.Color(cat.color),
             roughness: 0.72,
             metalness: 0.04,
-            transparent: true,
-            opacity: isSelected ? 0.88 : 0.74,
+            transparent: isTransparent,
+            opacity: isTransparent ? (isSelected ? 0.88 : 0.74) : 1.0,
+            depthWrite: true,
             clippingPlanes: this.activeClipPlanes
           });
           const boxMesh = new THREE.Mesh(boxGeom, boxMat);
@@ -1226,8 +1311,9 @@
               color: roofColor,
               roughness: 0.78,
               metalness: 0.05,
-              transparent: true,
-              opacity: isSelected ? 0.94 : 0.86,
+              transparent: isTransparent,
+              opacity: isTransparent ? (isSelected ? 0.94 : 0.86) : 1.0,
+              depthWrite: true,
               clippingPlanes: this.activeClipPlanes
             });
             const roofBuilt = this._buildRoofMeshes(vol.id, dims, roof, boxMat, roofMat, edgeMat);
@@ -1352,28 +1438,43 @@
       this._lastOrbitSelKey = selKey;
       if (!selInfo) this._lastPivotPos = null;
 
-      // 4. Rebuild Cut & Fill Soil Meshes + Rainwater Overlay
+      // 4. Rebuild Cut & Fill Soil Meshes + Clipping Caps + Rainwater + Water System + Sun Dome
       this._rebuildEarthworkMeshes(state);
+      this._rebuildClipCaps(state, isDark);
       this._rebuildRainwaterMeshes(state, isDark);
+      this._rebuildWaterSystemMeshes(state, isDark, opts);
+      this._syncSun3D(state, isDark);
 
       // 5. Rebuild 3D Dimensions
       this._rebuildDimensions();
 
       // 6. Sync clean HTML 3D labels (Name + Area ONLY, NO keywords)
       this._syncLabelElements(state);
+      this._needsRender = true;
     }
 
     _rebuildEarthworkMeshes(state) {
+      const eng = window.GROUNDWORK_ENGINE;
+      const cutHex = (this.api.getLayerColor && this.api.getLayerColor('cut')) || '#b85d43';
+      const fillHex = (this.api.getLayerColor && this.api.getLayerColor('fill')) || '#c9a252';
+      const on = !!state.layers.cutFill;
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const sig = on
+        ? `${tVer}|${state.useGross}|${state.renderMode || 'presentation'}|${cutHex}|${fillHex}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)}`).join(';')}`
+        : 'off';
+      if (this._ewSig === sig) return;
+      this._ewSig = sig;
+
       while (this.earthworkGroup.children.length) {
         const ch = this.earthworkGroup.children.pop();
         if (ch.geometry) ch.geometry.dispose();
         if (ch.material) ch.material.dispose();
       }
-      if (!state.layers.cutFill) return;
+      if (!on) return;
 
-      const eng = window.GROUNDWORK_ENGINE;
       const cutPos = [];
       const fillPos = [];
+      const maxSamples = state.renderMode === 'performance' ? 10 : 14;
 
       const pushQuad = (arr, ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz) => {
         arr.push(ax, ay, az, bx, by, bz, cx, cy, cz);
@@ -1381,7 +1482,7 @@
       };
 
       for (const vol of state.volumes) {
-        const ew = eng.computeEarthwork(vol, state.useGross, 14);
+        const ew = eng.computeEarthwork(vol, state.useGross, maxSamples);
         const stride = ew.nx + 1;
         const zB = ew.zBase - this.zDatum;
 
@@ -1443,7 +1544,7 @@
         gCut.setAttribute('position', new THREE.Float32BufferAttribute(cutPos, 3));
         gCut.computeVertexNormals();
         const mCut = new THREE.MeshStandardMaterial({
-          color: 0xb85d43,
+          color: new THREE.Color(cutHex),
           roughness: 0.85,
           transparent: true,
           opacity: 0.60,
@@ -1460,7 +1561,7 @@
         gFill.setAttribute('position', new THREE.Float32BufferAttribute(fillPos, 3));
         gFill.computeVertexNormals();
         const mFill = new THREE.MeshStandardMaterial({
-          color: 0xc9a252,
+          color: new THREE.Color(fillHex),
           roughness: 0.85,
           transparent: true,
           opacity: 0.62,
@@ -1474,18 +1575,24 @@
     }
 
     _rebuildDimensions() {
+      const state = this.api.getState();
+      const isDark = state.theme === 'dark';
+      const dims = state.dimensions.filter(d => d.view === '3d');
+      const all = this.dimDraft ? [...dims, { ...this.dimDraft, draft: true }] : dims;
+      const dSig = `${isDark}|${all.map(d => `${d.id || 'draft'}:${d.p1.x.toFixed(2)},${d.p1.y.toFixed(2)},${d.p1.z.toFixed(2)}:${d.p2.x.toFixed(2)},${d.p2.y.toFixed(2)},${d.p2.z.toFixed(2)}`).join(';')}`;
+      if (this._dimSig === dSig) return;
+      this._dimSig = dSig;
+      this._needsRender = true;
+
       while (this.dimGroup.children.length) {
         const ch = this.dimGroup.children.pop();
         if (ch.geometry) ch.geometry.dispose();
         if (ch.material) ch.material.dispose();
       }
-      for (const el of this.dimLabelEls) el.remove();
+      for (const dl of this.dimLabelEls) {
+        if (dl && dl.el && dl.el.remove) dl.el.remove();
+      }
       this.dimLabelEls = [];
-
-      const state = this.api.getState();
-      const isDark = state.theme === 'dark';
-      const dims = state.dimensions.filter(d => d.view === '3d');
-      const all = this.dimDraft ? [...dims, { ...this.dimDraft, draft: true }] : dims;
 
       for (const d of all) {
         const a = this.toThree(d.p1.x, d.p1.y, d.p1.z + 0.15);
@@ -1606,7 +1713,13 @@
     _animate() {
       requestAnimationFrame(() => this._animate());
       if (this.container.offsetParent === null) return; // hidden viewport
-      this.orbit.update();
+      const orbitChanged = this.orbit.update();
+      const cp = this.camera.position;
+      const ct = this.orbit.target;
+      const camSig = `${cp.x.toFixed(3)},${cp.y.toFixed(3)},${cp.z.toFixed(3)}|${ct.x.toFixed(3)},${ct.y.toFixed(3)},${ct.z.toFixed(3)}`;
+      if (!orbitChanged && camSig === this._lastCamSig && !this._needsRender) return;
+      this._lastCamSig = camSig;
+      this._needsRender = false;
       this.renderer.render(this.scene, this.camera);
       this._updateProjectedLabels();
     }
@@ -2001,13 +2114,21 @@
     }
 
     _rebuildTerrainModMeshes(state, isDark, opts = {}) {
+      const mods = state.terrainMods || [];
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
+      const selId = state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '';
+      const modSig = `${isDark}|${wallHex}|${selId}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight || 0}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      if (this._modSig === modSig && !opts.skip3DTransformSync) {
+        return this._lastModTargets;
+      }
+      this._modSig = modSig;
+
       this.terrainModPickers = [];
       const targetMap = new Map();
-      const mods = state.terrainMods || [];
       const seenIds = new Set();
 
-      const siteTools = window.GROUNDWORK_SITE_TOOLS;
-      const wallCol = isDark ? 0x6c665d : 0x7c7466;
+      const wallCol = new THREE.Color(wallHex);
       const wallEdgeCol = isDark ? 0xa49d91 : 0x3b3832;
 
       for (const mod of mods) {
@@ -2116,17 +2237,28 @@
           this.terrainModGroups.delete(id);
         }
       }
+      this._lastModTargets = targetMap;
       return targetMap;
     }
 
     _rebuildCirculationMeshes(state, isDark, opts = {}) {
-      this.circPickers = [];
-      const targetMap = new Map();
       const list = state.circulations || [];
-      const seenIds = new Set();
-
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const selId = state.selectedItem && state.selectedItem.kind === 'circulation' ? state.selectedItem.id : '';
+      const liftKey = this.activeCircLiftEnd ? `${this.activeCircLiftEnd.circId}:${this.activeCircLiftEnd.end}` : '';
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const volKey = state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)}`).join(';');
+      const circSig = `${isDark}|${tVer}|${state.useGross}|${selId}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
+      if (this._circSig === circSig && !opts.skip3DTransformSync) {
+        return this._lastCircTargets;
+      }
+      this._circSig = circSig;
+
+      this.circPickers = [];
+      const targetMap = new Map();
+      const seenIds = new Set();
+
       const endLiftPins = [];
       const bodyMeshes = [];
 
@@ -2336,20 +2468,32 @@
           this.circGroups.delete(id);
         }
       }
+      this._lastCircTargets = targetMap;
       return targetMap;
     }
 
     _rebuildRainwaterMeshes(state, isDark) {
+      const eng = window.GROUNDWORK_ENGINE;
+      const on = !!state.layers.rainwater;
+      const rainHex = (this.api.getLayerColor && this.api.getLayerColor('rainwater')) || (isDark ? '#69b3e7' : '#2c76a8');
+      const rc = state.rainConfig || { intensityMmHr: 50, durationHr: 1, annualMm: 1550 };
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const sig = on
+        ? `${tVer}|${isDark}|${rainHex}|${rc.intensityMmHr}|${rc.durationHr}|${(state.waterways || []).length}|${(state.waterNodes || []).length}|${state.volumes.length}`
+        : 'off';
+      if (this._rainSig === sig) return;
+      this._rainSig = sig;
+
       while (this.rainGroup.children.length) {
         const ch = this.rainGroup.children.pop();
         if (ch.geometry) ch.geometry.dispose();
         if (ch.material) ch.material.dispose();
       }
-      if (!state.layers.rainwater) return;
+      if (!on) return;
       const rain = this.api.getRainwaterAnalysis ? this.api.getRainwaterAnalysis() : null;
       if (!rain) return;
 
-      const streamCol = isDark ? 0x69b3e7 : 0x2c76a8;
+      const streamCol = new THREE.Color(rainHex);
       const streamMat = new THREE.LineBasicMaterial({ color: streamCol, transparent: true, opacity: 0.85, clippingPlanes: this.activeClipPlanes });
       for (const sl of rain.streamlines) {
         if (!sl.pts || sl.pts.length < 2) continue;
@@ -2357,7 +2501,7 @@
         this.rainGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts3), streamMat));
       }
 
-      const ringMat = new THREE.MeshBasicMaterial({ color: isDark ? 0x80caff : 0x1b5f8c, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false, clippingPlanes: this.activeClipPlanes });
+      const ringMat = new THREE.MeshBasicMaterial({ color: streamCol, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false, clippingPlanes: this.activeClipPlanes });
       for (const c of rain.collections) {
         const rad = Math.max(1.8, Math.min(4.8, Math.sqrt(c.catchmentM2) * 0.14));
         const cg = new THREE.CircleGeometry(rad, 24);
@@ -2365,6 +2509,369 @@
         const cm = new THREE.Mesh(cg, ringMat);
         cm.position.set(c.x, c.z - this.zDatum + 0.3, -c.y);
         this.rainGroup.add(cm);
+      }
+    }
+
+    _disposeGroup(grp) {
+      while (grp.children.length) {
+        const ch = grp.children.pop();
+        ch.traverse(obj => {
+          if (obj.geometry) obj.geometry.dispose();
+          if (obj.material) obj.material.dispose();
+        });
+      }
+    }
+
+    _rebuildClipCaps(state, isDark) {
+      const plane = this.api.getActivePlane();
+      const enabled = !!(plane && plane.enabled && state.layers.clipFillCap !== false);
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const prog = window.GROUNDWORK_PROGRAM;
+      const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
+      const bldgHex = (this.api.getLayerColor && this.api.getLayerColor('buildings')) || (isDark ? '#3d3b36' : '#c9c2b4');
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const sig = enabled
+        ? `${plane.id}:${(plane.cx || 0).toFixed(2)}:${(plane.cy || 0).toFixed(2)}:${(plane.angleDeg || 0).toFixed(2)}|${tVer}|${state.useGross}|${state.layers.buildings}|${state.layers.plotBuildings}|${state.layers.transparentBubbles !== false}|${wallHex}|${bldgHex}|${isDark}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${v.floors},${v.floorHeight},${(v.rot || 0).toFixed(3)},${v.roofType || ''},${v.roofAngle || ''},${v.color || ''}`).join(';')}|${(state.terrainMods || []).map(m => `${m.id}:${m.wallAlign}:${m.wallThickness}:${m.targetZ}:${m.deltaZ || 0}:${m.retainingWalls !== false}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}|${(state.circulations || []).map(c => `${c.id}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0}`).join(';')}`
+        : 'off';
+
+      if (this._clipCapSig === sig) return;
+      this._clipCapSig = sig;
+      this._disposeGroup(this.clipCapGroup);
+      if (!enabled) return;
+
+      const basis = eng.getPlaneBasis(plane);
+      const addCap = (ptsSZ, colorVal, opacity = 1.0, offsetDepth = 0.03, outlineCol = null) => {
+        const clean = [];
+        for (const pt of ptsSZ) {
+          if (!pt || !Number.isFinite(pt.s) || !Number.isFinite(pt.z)) continue;
+          const prev = clean[clean.length - 1];
+          if (!prev || Math.hypot(pt.s - prev.s, pt.z - prev.z) > 1e-3) clean.push(pt);
+        }
+        if (clean.length < 3) return;
+        const first = clean[0], last = clean[clean.length - 1];
+        if (Math.hypot(first.s - last.s, first.z - last.z) < 1e-3) clean.pop();
+        if (clean.length < 3) return;
+
+        const shape = new THREE.Shape();
+        shape.moveTo(clean[0].s, clean[0].z - this.zDatum);
+        for (let i = 1; i < clean.length; i++) {
+          shape.lineTo(clean[i].s, clean[i].z - this.zDatum);
+        }
+        shape.closePath();
+
+        const geom = new THREE.ShapeGeometry(shape);
+        const pos = geom.attributes.position;
+        if (!pos || pos.count < 3) {
+          geom.dispose();
+          return;
+        }
+        for (let i = 0; i < pos.count; i++) {
+          const wp = eng.planeToWorld(pos.getX(i), offsetDepth, basis);
+          pos.setXYZ(i, wp.x, pos.getY(i), -wp.y);
+        }
+        pos.needsUpdate = true;
+        geom.computeVertexNormals();
+        geom.computeBoundingSphere();
+
+        const mat = new THREE.MeshBasicMaterial({
+          color: colorVal,
+          side: THREE.DoubleSide,
+          transparent: opacity < 0.999,
+          opacity,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          clippingPlanes: []
+        });
+        this.clipCapGroup.add(new THREE.Mesh(geom, mat));
+
+        if (outlineCol) {
+          const linePts = clean.map(p => {
+            const wp = eng.planeToWorld(p.s, offsetDepth + 0.008, basis);
+            return new THREE.Vector3(wp.x, p.z - this.zDatum, -wp.y);
+          });
+          linePts.push(linePts[0].clone());
+          const lg = new THREE.BufferGeometry().setFromPoints(linePts);
+          const lm = new THREE.LineBasicMaterial({ color: outlineCol, clippingPlanes: [] });
+          this.clipCapGroup.add(new THREE.Line(lg, lm));
+        }
+      };
+
+      // 1. Cut Terrain Earth Cross-Section Skirt (clipped strictly to terrain heightfield domain)
+      const hf = this.site.heightfield;
+      const hfMaxX = hf.minX + (hf.nx - 1) * hf.cellSize;
+      const hfMaxY = hf.minY + (hf.ny - 1) * hf.cellSize;
+      const terrPts = [];
+      const sSpan = 90;
+      const sStep = 1.5;
+      for (let s = -sSpan; s <= sSpan + 1e-6; s += sStep) {
+        const wp = eng.planeToWorld(s, 0, basis);
+        if (wp.x < hf.minX || wp.x > hfMaxX || wp.y < hf.minY || wp.y > hfMaxY) continue;
+        const zSurf = eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y);
+        terrPts.push({ s, z: zSurf });
+      }
+      if (terrPts.length >= 2) {
+        const zBot = this.site.meta.zMin - 1.5;
+        terrPts.push({ s: terrPts[terrPts.length - 1].s, z: zBot }, { s: terrPts[0].s, z: zBot });
+        addCap(terrPts, isDark ? '#3a352e' : '#7a7062', 1.0, 0.025, isDark ? '#a49d91' : '#3b3832');
+      }
+
+      // 2. Cut Space Volumes (including pitched roof profile)
+      const volOpaque = state.layers.transparentBubbles === false;
+      for (const vol of state.volumes) {
+        const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross);
+        if (!sl || sl.kind !== 'cut') continue;
+        const topPts = (sl.wallRoofPts && sl.wallRoofPts.length >= 2)
+          ? sl.wallRoofPts
+          : [{ s: sl.sMin, z: sl.zTop }, { s: sl.sMax, z: sl.zTop }];
+        const poly = [{ s: sl.sMin, z: sl.zBase }, { s: sl.sMax, z: sl.zBase }, ...topPts.slice().reverse()];
+        const cat = prog.getSpaceStyle(vol);
+        const capCol = new THREE.Color(cat.color).lerp(new THREE.Color(isDark ? 0xffffff : 0x22201d), 0.14);
+        addCap(poly, capCol, volOpaque ? 1.0 : 0.90, 0.04, isDark ? '#ece8df' : '#1b1a17');
+      }
+
+      // 3. Cut Pad Retaining Walls
+      for (const mod of (state.terrainMods || [])) {
+        if (mod.retainingWalls === false) continue;
+        const slm = siteTools.sliceTerrainModWithPlane(mod, plane);
+        if (!slm || !slm.wallStations) continue;
+        for (const ws of slm.wallStations) {
+          const s0 = ws.sLeft !== undefined ? ws.sLeft : (ws.s - (ws.thickness || 0.35) * 0.5);
+          const s1 = ws.sRight !== undefined ? ws.sRight : (ws.s + (ws.thickness || 0.35) * 0.5);
+          if (Math.abs(s1 - s0) > 0.03 && ws.zHigh > ws.zLow + 0.03) {
+            addCap([
+              { s: s0, z: ws.zLow },
+              { s: s1, z: ws.zLow },
+              { s: s1, z: ws.zHigh },
+              { s: s0, z: ws.zHigh }
+            ], wallHex, 1.0, 0.045, isDark ? '#a49d91' : '#3b3832');
+          }
+        }
+      }
+
+      // 4. Cut Ramps & Stairs
+      for (const circ of (state.circulations || [])) {
+        const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
+        const slc = siteTools.sliceCirculationWithPlane(circ, prof, plane);
+        if (!slc || slc.kind !== 'cut' || !slc.topPts || slc.topPts.length < 2) continue;
+        const poly = [...slc.topPts, ...slc.bottomPts.slice().reverse()];
+        const cCol = circ.kind === 'stair' ? (isDark ? '#7d98a8' : '#8ea3b2') : (isDark ? '#a68c62' : '#baa37d');
+        addCap(poly, cCol, 1.0, 0.045, isDark ? '#e6e1d6' : '#33302b');
+      }
+
+      // 5. Cut Context Buildings
+      if (state.layers.buildings) {
+        for (const b of (this.site.buildings || [])) {
+          if (eng.isBuildingInsidePlot(b) && !state.layers.plotBuildings) continue;
+          if (!b.fp || b.fp.length < 3 || !b.v || b.v.length < 3) continue;
+          let bzMin = Infinity, bzMax = -Infinity;
+          for (let k = 2; k < b.v.length; k += 3) {
+            if (b.v[k] < bzMin) bzMin = b.v[k];
+            if (b.v[k] > bzMax) bzMax = b.v[k];
+          }
+          if (!Number.isFinite(bzMin) || bzMax <= bzMin + 0.1) continue;
+          const lp = b.fp.map(pt => eng.worldToPlane(pt[0], pt[1], basis));
+          const crossS = [];
+          for (let i = 0; i < lp.length; i++) {
+            const a = lp[i], q = lp[(i + 1) % lp.length];
+            if ((a.depth >= 0 && q.depth < 0) || (q.depth >= 0 && a.depth < 0)) {
+              const t = a.depth / (a.depth - q.depth);
+              crossS.push(a.s + t * (q.s - a.s));
+            }
+          }
+          crossS.sort((a, b2) => a - b2);
+          for (let i = 0; i + 1 < crossS.length; i += 2) {
+            const sA = crossS[i], sB = crossS[i + 1];
+            if (sB - sA > 0.08) {
+              addCap([
+                { s: sA, z: bzMin },
+                { s: sB, z: bzMin },
+                { s: sB, z: bzMax },
+                { s: sA, z: bzMax }
+              ], bldgHex, 1.0, 0.04, isDark ? '#8c8578' : '#575249');
+            }
+          }
+        }
+      }
+    }
+
+    _syncSun3D(state, isDark) {
+      const sc = state.sunConfig || { dayOfYear: 355, hour: 10.5 };
+      const on = !!(state.layers && state.layers.sun);
+      const sunSig = `${on ? 1 : 0}|${sc.dayOfYear}|${sc.hour}|${isDark}`;
+      if (this._sunSig === sunSig) return;
+      this._sunSig = sunSig;
+      this._disposeGroup(this.sunGroup);
+
+      const sb = this.site.meta.siteBounds;
+      const cx = (sb.minX + sb.maxX) * 0.5;
+      const cy = (sb.minY + sb.maxY) * 0.5;
+      const zMid = (sb.minZ + sb.maxZ) * 0.5;
+      const cz = zMid - this.zDatum;
+
+      if (!on) {
+        if (this.dirLight) {
+          this.dirLight.position.set(110, 180, 95);
+          this.dirLight.target.position.set(0, 0, 0);
+          this.dirLight.target.updateMatrixWorld();
+          this.dirLight.intensity = isDark ? 0.68 : 0.72;
+          this.dirLight.color.setHex(0xfff8ed);
+        }
+        return;
+      }
+
+      const sun = this.api.getSunAnalysis ? this.api.getSunAnalysis() : null;
+      if (!sun || !sun.solar) return;
+      const s = sun.solar;
+
+      if (this.dirLight) {
+        if (s.isDaylight && s.altDeg > 1.5) {
+          const v = new THREE.Vector3(s.dir.x, s.dir.z, -s.dir.y).normalize();
+          this.dirLight.position.set(cx + v.x * 165, cz + v.y * 165, -cy + v.z * 165);
+          this.dirLight.target.position.set(cx, cz, -cy);
+          this.dirLight.target.updateMatrixWorld();
+          this.dirLight.intensity = s.altDeg < 15 ? 0.62 : (isDark ? 0.94 : 1.08);
+          this.dirLight.color.setHex(s.altDeg < 15 ? 0xffcf96 : 0xfff8e6);
+        } else {
+          this.dirLight.intensity = 0.08;
+        }
+      }
+
+      // Horizon compass ring around site
+      const R = 68;
+      const ringPts = [];
+      for (let i = 0; i <= 64; i++) {
+        const a = (i / 64) * Math.PI * 2;
+        ringPts.push(this.toThree(cx + Math.cos(a) * R, cy + Math.sin(a) * R, zMid + 2));
+      }
+      const ringMat = new THREE.LineBasicMaterial({ color: 0xd99a32, transparent: true, opacity: 0.45, clippingPlanes: [] });
+      this.sunGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(ringPts), ringMat));
+
+      // Sunrise -> Sunset Sky Arc
+      const arcPts = (s.dayArc || []).filter(p => p.altDeg >= 0).map(p =>
+        this.toThree(cx + p.dir.x * R, cy + p.dir.y * R, zMid + 2 + p.dir.z * R)
+      );
+      if (arcPts.length >= 2) {
+        const arcMat = new THREE.LineBasicMaterial({ color: 0xf2b742, transparent: true, opacity: 0.85, clippingPlanes: [] });
+        this.sunGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(arcPts), arcMat));
+      }
+
+      // Current Sun Sphere & Solar Ray Vector
+      if (s.isDaylight && s.altDeg > 0) {
+        const sunPos = this.toThree(cx + s.dir.x * R, cy + s.dir.y * R, zMid + 2 + s.dir.z * R);
+        const sunMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(2.6, 16, 12),
+          new THREE.MeshBasicMaterial({ color: 0xffc84d, clippingPlanes: [] })
+        );
+        sunMesh.position.copy(sunPos);
+        this.sunGroup.add(sunMesh);
+
+        const rayMat = new THREE.LineDashedMaterial({ color: 0xf2b742, dashSize: 2.2, gapSize: 1.4, transparent: true, opacity: 0.72, clippingPlanes: [] });
+        const rayGeom = new THREE.BufferGeometry().setFromPoints([sunPos, this.toThree(cx, cy, zMid)]);
+        const rayLine = new THREE.Line(rayGeom, rayMat);
+        rayLine.computeLineDistances();
+        this.sunGroup.add(rayLine);
+      }
+    }
+
+    _rebuildWaterSystemMeshes(state, isDark, opts = {}) {
+      if (opts.silentUndo && this._waterSig && this._waterSig !== 'off') return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const on = state.layers.waterSystem !== false || !!state.layers.rainwater || state.tool === 'water';
+      const rainHex = (this.api.getLayerColor && this.api.getLayerColor('rainwater')) || (isDark ? '#69b3e7' : '#2c76a8');
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const sig = on
+        ? `${tVer}|${isDark}|${rainHex}|${(state.waterways || []).map(w => `${w.id}:${w.kind}:${w.width}:${(w.pts || []).map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(',')}`).join(';')}|${(state.waterNodes || []).map(n => `${n.id}:${n.kind}:${n.x.toFixed(1)},${n.y.toFixed(1)},${n.capacityM3},${n.areaM2}`).join(';')}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.waterTargetId || ''}`).join(';')}`
+        : 'off';
+      if (this._waterSig === sig) return;
+      this._waterSig = sig;
+      this._disposeGroup(this.waterSystemGroup);
+      if (!on) return;
+
+      const sel = state.selectedItem;
+      const kindCols = {
+        swale: rainHex,
+        interceptor: isDark ? '#7ecaa0' : '#2f7a56',
+        channel: rainHex,
+        pipe: isDark ? '#aea3dc' : '#584b8a',
+        greywater: isDark ? '#83ba72' : '#537e45'
+      };
+
+      // 1. Waterways / Swales / Pipes draped on terrain
+      for (const ww of (state.waterways || [])) {
+        if (!ww.pts || ww.pts.length < 2) continue;
+        const pts3 = [];
+        for (let i = 0; i < ww.pts.length - 1; i++) {
+          const a = ww.pts[i], b = ww.pts[i + 1];
+          const segL = Math.hypot(b.x - a.x, b.y - a.y);
+          const steps = Math.max(2, Math.ceil(segL / 2.2));
+          for (let s = (i === 0 ? 0 : 1); s <= steps; s++) {
+            const t = s / steps;
+            const wx = a.x + (b.x - a.x) * t;
+            const wy = a.y + (b.y - a.y) * t;
+            const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wx, wy) : eng.getGroundZ(wx, wy);
+            pts3.push(this.toThree(wx, wy, gz + 0.24));
+          }
+        }
+        if (pts3.length < 2) continue;
+        const isSel = !!(sel && sel.kind === 'waterway' && sel.id === ww.id);
+        const col = isSel ? (isDark ? '#f2eee6' : '#22201d') : (kindCols[ww.kind] || rainHex);
+        const rad = (ww.kind === 'pipe' || ww.kind === 'greywater') ? 0.14 : Math.max(0.18, Math.min(0.45, (ww.width || 1.0) * 0.24));
+        const curve = new THREE.CatmullRomCurve3(pts3);
+        const tGeom = new THREE.TubeGeometry(curve, Math.max(12, pts3.length * 2), rad, 6, false);
+        const tMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(col),
+          roughness: 0.55,
+          clippingPlanes: this.activeClipPlanes
+        });
+        this.waterSystemGroup.add(new THREE.Mesh(tGeom, tMat));
+      }
+
+      // 2. Water Infrastructure Nodes
+      for (const wn of (state.waterNodes || [])) {
+        const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wn.x, wn.y) : eng.getGroundZ(wn.x, wn.y);
+        const baseZ = wn.z || gz;
+        const isSel = !!(sel && sel.kind === 'waternode' && sel.id === wn.id);
+        let mesh;
+        if (wn.kind === 'cistern') {
+          const r = Math.max(1.2, Math.min(3.5, Math.sqrt((wn.capacityM3 || 30) / 8)));
+          const g = new THREE.CylinderGeometry(r, r, 1.8, 18);
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isSel ? '#ffffff' : rainHex), roughness: 0.45, transparent: true, opacity: 0.85, clippingPlanes: this.activeClipPlanes }));
+          mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.9, -wn.y);
+        } else if (wn.kind === 'reed-bed') {
+          const side = Math.max(2.0, Math.min(6.0, Math.sqrt(wn.areaM2 || 15)));
+          const g = new THREE.BoxGeometry(side * 1.25, 0.55, side * 0.85);
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isSel ? '#a3d98c' : '#5c8c4e'), roughness: 0.85, clippingPlanes: this.activeClipPlanes }));
+          mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.28, -wn.y);
+        } else if (wn.kind === 'first-flush') {
+          const g = new THREE.CylinderGeometry(0.45, 0.45, 1.4, 10);
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color('#d09a43'), roughness: 0.5, clippingPlanes: this.activeClipPlanes }));
+          mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.7, -wn.y);
+        } else {
+          const col = wn.kind === 'outfall' ? '#28648f' : '#3b82a0';
+          const g = new THREE.BoxGeometry(1.4, 0.5, 1.4);
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(col), roughness: 0.75, clippingPlanes: this.activeClipPlanes }));
+          mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.25, -wn.y);
+        }
+        this.waterSystemGroup.add(mesh);
+      }
+
+      // 3. Functional routing connectors
+      const rain = this.api.getRainwaterAnalysis ? this.api.getRainwaterAnalysis() : null;
+      const routes = rain && rain.waterSystem ? rain.waterSystem.routes : [];
+      for (const r of routes) {
+        if (!r.fromPt || !r.toPt) continue;
+        const gzA = eng.getPadGroundZ ? eng.getPadGroundZ(r.fromPt.x, r.fromPt.y) : eng.getGroundZ(r.fromPt.x, r.fromPt.y);
+        const gzB = eng.getPadGroundZ ? eng.getPadGroundZ(r.toPt.x, r.toPt.y) : eng.getGroundZ(r.toPt.x, r.toPt.y);
+        const col = r.uphillWarn ? 0xb85d43 : (r.kind === 'greywater' || r.kind === 'irrigation' ? 0x5c8c4e : new THREE.Color(rainHex).getHex());
+        const lGeom = new THREE.BufferGeometry().setFromPoints([
+          this.toThree(r.fromPt.x, r.fromPt.y, gzA + 0.6),
+          this.toThree(r.toPt.x, r.toPt.y, gzB + 0.45)
+        ]);
+        const lMat = new THREE.LineDashedMaterial({ color: col, dashSize: 1.2, gapSize: 0.7, transparent: true, opacity: 0.78, clippingPlanes: this.activeClipPlanes });
+        const line = new THREE.Line(lGeom, lMat);
+        line.computeLineDistances();
+        this.waterSystemGroup.add(line);
       }
     }
 

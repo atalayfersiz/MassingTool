@@ -31,6 +31,9 @@
       theme: 'light',
       layout: 'split',
       tool: 'select',
+      renderMode: 'performance',
+      liveSync: true,
+      climateSubTab: 'water',
       dockSort: 'program',
       useGross: false,
       sidebarTab: 'selected',
@@ -47,8 +50,15 @@
       annotations: [],
       terrainMods: [],
       circulations: [],
+      waterways: [],
+      waterNodes: [],
       terrainDrawShape: 'rect',
+      waterDrawMode: 'line',
+      waterLineKind: 'swale',
+      waterNodeKind: 'cistern',
       rainConfig: { intensityMmHr: 50, durationHr: 1.0, annualMm: 1600 },
+      sunConfig: { dayOfYear: 355, hour: 10.5, preset: 'winter' },
+      layerColors: {},
       layers: {
         siteBoundary: true,
         contours: true,
@@ -61,8 +71,13 @@
         translucentTerrain: false,
         rectDims: true,
         annotations: true,
+        planKeywords: true,
+        clipFillCap: true,
+        transparentBubbles: true,
         snap: true,
-        rainwater: false
+        rainwater: false,
+        waterSystem: true,
+        sun: false
       },
       iterations: [],
       nextGroupNum: 1,
@@ -71,14 +86,61 @@
     };
   }
 
+  const DEFAULT_LAYER_COLORS_LIGHT = {
+    siteBoundary: '#24221f',
+    contours: '#857d6e',
+    roads: '#b9b09d',
+    waterways: '#7395ab',
+    buildings: '#9c9587',
+    trees: '#6a8262',
+    cut: '#b85d43',
+    fill: '#c9a252',
+    padWall: '#575249',
+    sectionLine: '#22201d',
+    rainwater: '#2c76a8'
+  };
+  const DEFAULT_LAYER_COLORS_DARK = {
+    siteBoundary: '#dfd9cc',
+    contours: '#a49c8d',
+    roads: '#787166',
+    waterways: '#6187a0',
+    buildings: '#7d776c',
+    trees: '#7e9478',
+    cut: '#d47a61',
+    fill: '#d8b463',
+    padWall: '#9a9284',
+    sectionLine: '#ece8df',
+    rainwater: '#69b3e7'
+  };
+
+  function getDefaultLayerColors(theme) {
+    return theme === 'dark' ? DEFAULT_LAYER_COLORS_DARK : DEFAULT_LAYER_COLORS_LIGHT;
+  }
+
+  function getLayerColor(key) {
+    const custom = state && state.layerColors && state.layerColors[key];
+    if (custom && /^#[0-9a-f]{6}$/i.test(custom)) return custom;
+    const defs = getDefaultLayerColors(state ? state.theme : 'light');
+    return defs[key] || '#6d685f';
+  }
+
   let state = loadInitialState();
   let undoStack = [];
   let redoStack = [];
   let kwSearch = '';
+  let _persistTimer = null;
+  let _persistDirty = false;
+  let _viewsDirty = false;
+  let _lastDockSig = '';
+  let _lastSecHudSig = '';
+  let _sunAnimTimer = null;
 
   function normalizeVolume(v) {
     const locked = prog.isAreaLocked(v);
     const roof = eng.getRoofSpec(v);
+    const wr = (v && v.waterRoute && typeof v.waterRoute === 'object')
+      ? { mode: ['auto', 'manual', 'none'].includes(v.waterRoute.mode) ? v.waterRoute.mode : 'auto', targetId: v.waterRoute.targetId || null }
+      : { mode: 'auto', targetId: null };
     return {
       ...v,
       areaLocked: locked,
@@ -88,7 +150,8 @@
       roofType: roof.type,
       roofAngle: roof.angle,
       roofDir: roof.dir,
-      roofOverhang: roof.overhang
+      roofOverhang: roof.overhang,
+      waterRoute: wr
     };
   }
 
@@ -110,7 +173,11 @@
     return {
       ...def,
       ...s,
+      renderMode: s.renderMode === 'presentation' ? 'presentation' : 'performance',
+      liveSync: s.liveSync !== false,
+      climateSubTab: s.climateSubTab === 'sun' ? 'sun' : 'water',
       layers: { ...def.layers, ...(s.layers || {}) },
+      layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
       planes: Array.isArray(s.planes) && s.planes.length ? s.planes : def.planes,
       volumes: Array.isArray(s.volumes) ? s.volumes.map(normalizeVolume) : [],
@@ -121,18 +188,39 @@
       annotations: Array.isArray(s.annotations) ? s.annotations : [],
       terrainMods: Array.isArray(s.terrainMods) ? s.terrainMods.map(m => siteTools.normalizeTerrainMod(m)) : [],
       circulations: Array.isArray(s.circulations) ? s.circulations.map(c => siteTools.normalizeCirculation(c)) : [],
+      waterways: Array.isArray(s.waterways) ? s.waterways.map(w => siteTools.normalizeWaterway(w)) : [],
+      waterNodes: Array.isArray(s.waterNodes) ? s.waterNodes.map(n => siteTools.normalizeWaterNode(n)) : [],
       terrainDrawShape: s.terrainDrawShape === 'poly' ? 'poly' : 'rect',
+      waterDrawMode: s.waterDrawMode === 'node' ? 'node' : 'line',
+      waterLineKind: ['swale', 'interceptor', 'channel', 'pipe', 'greywater'].includes(s.waterLineKind) ? s.waterLineKind : 'swale',
+      waterNodeKind: ['first-flush', 'check-soak', 'cistern', 'reed-bed', 'outfall'].includes(s.waterNodeKind) ? s.waterNodeKind : 'cistern',
       rainConfig: { ...def.rainConfig, ...(s.rainConfig || {}) },
+      sunConfig: { ...def.sunConfig, ...(s.sunConfig || {}) },
       iterations: Array.isArray(s.iterations) ? s.iterations : [],
       nextCustomNum: Number.isFinite(s.nextCustomNum) ? s.nextCustomNum : 1
     };
   }
 
-  function persistAuto() {
+  function persistAutoNow() {
+    clearTimeout(_persistTimer);
+    _persistTimer = null;
+    _persistDirty = false;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (_) {}
   }
+
+  function schedulePersistAuto() {
+    _persistDirty = true;
+    clearTimeout(_persistTimer);
+    _persistTimer = setTimeout(() => {
+      persistAutoNow();
+    }, 350);
+  }
+
+  window.addEventListener('beforeunload', () => {
+    if (_persistDirty) persistAutoNow();
+  });
 
   function snapshotForUndo() {
     return JSON.stringify({
@@ -144,6 +232,9 @@
       annotations: state.annotations,
       terrainMods: state.terrainMods,
       circulations: state.circulations,
+      waterways: state.waterways,
+      waterNodes: state.waterNodes,
+      layerColors: state.layerColors,
       keywords: state.keywords,
       selectedIds: state.selectedIds,
       selectedItem: state.selectedItem,
@@ -162,7 +253,7 @@
   function applySnapshot(jsonStr) {
     const snap = JSON.parse(jsonStr);
     Object.assign(state, snap);
-    refreshAll();
+    refreshAll({ forceSidebar: true });
   }
 
   function undo() {
@@ -655,11 +746,20 @@
     return true;
   }
 
-  function updateActivePlane(patch) {
+  function updateActivePlane(patch, opts = {}) {
     const p = getActivePlane();
     if (!p) return;
     Object.assign(p, patch);
-    refreshAll();
+    refreshAll(opts);
+  }
+
+  function setActivePlane(planeId, fit = false) {
+    if (!planeId) return;
+    const found = state.planes.find(p => p.id === planeId);
+    if (!found) return;
+    state.activePlaneId = found.id;
+    refreshAll({ forceSidebar: true });
+    if (fit) sectionView.fitSection();
   }
 
   function addDimension(view, p1, p2) {
@@ -776,17 +876,129 @@
     toast(`Deleted ramp/stair`);
   }
 
+  function addWaterway(raw) {
+    pushUndo();
+    const ww = siteTools.normalizeWaterway({
+      ...raw,
+      name: raw && raw.name ? raw.name : undefined
+    });
+    state.waterways.push(ww);
+    state.layers.waterSystem = true;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'waterway', id: ww.id };
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+    toast(`Added ${ww.name}`);
+    return ww;
+  }
+
+  function updateWaterway(id, patch, opts = {}) {
+    const idx = state.waterways.findIndex(w => w.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const next = siteTools.normalizeWaterway({ ...state.waterways[idx], ...patch, id });
+    state.waterways[idx] = next;
+    refreshAll(opts);
+  }
+
+  function deleteWaterway(id) {
+    pushUndo();
+    state.waterways = state.waterways.filter(w => w.id !== id);
+    if (state.selectedItem && state.selectedItem.kind === 'waterway' && state.selectedItem.id === id) {
+      state.selectedItem = null;
+    }
+    refreshAll({ forceSidebar: true });
+    toast('Deleted waterway');
+  }
+
+  function addWaterNode(raw) {
+    pushUndo();
+    const nd = siteTools.normalizeWaterNode(raw);
+    state.waterNodes.push(nd);
+    state.layers.waterSystem = true;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'waternode', id: nd.id };
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+    toast(`Placed ${nd.name}`);
+    return nd;
+  }
+
+  function updateWaterNode(id, patch, opts = {}) {
+    const idx = state.waterNodes.findIndex(n => n.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const next = siteTools.normalizeWaterNode({ ...state.waterNodes[idx], ...patch, id });
+    state.waterNodes[idx] = next;
+    refreshAll(opts);
+  }
+
+  function deleteWaterNode(id) {
+    pushUndo();
+    state.waterNodes = state.waterNodes.filter(n => n.id !== id);
+    if (state.selectedItem && state.selectedItem.kind === 'waternode' && state.selectedItem.id === id) {
+      state.selectedItem = null;
+    }
+    refreshAll({ forceSidebar: true });
+    toast('Deleted water node');
+  }
+
+  function generateWaterChain() {
+    pushUndo();
+    const res = siteTools.generateSuggestedWaterChain(state);
+    state.waterways = res.waterways;
+    state.waterNodes = res.waterNodes;
+    state.layers.waterSystem = true;
+    state.layers.rainwater = true;
+    refreshAll({ forceSidebar: true });
+    toast('Generated Kotagiri rainwater & greywater routing chain');
+    return res;
+  }
+
+  function setRenderMode(mode) {
+    state.renderMode = mode === 'presentation' ? 'presentation' : 'performance';
+    refreshAll({ forceSidebar: true, forceAllViews: true });
+    toast(state.renderMode === 'presentation' ? 'Presentation (Visual) Mode' : 'Performance Mode');
+  }
+
+  function triggerManualSync() {
+    _viewsDirty = false;
+    refreshAll({ forceSidebar: true, forceAllViews: true });
+    toast('Synced all views');
+  }
+
+  let _isLiveDragFrame = false;
+  let _dragSettleTimer = null;
   let _rainCacheKey = '';
   let _rainCacheVal = null;
   function getRainwaterAnalysis() {
-    const volSig = state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.w.toFixed(1)},${v.d.toFixed(1)}`).join('|');
+    if (_isLiveDragFrame && _rainCacheVal) return _rainCacheVal;
+    const volSig = state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.w.toFixed(1)},${v.d.toFixed(1)},${v.zBase.toFixed(1)},${(v.waterRoute && v.waterRoute.mode) || 'auto'}:${(v.waterRoute && v.waterRoute.targetId) || ''}`).join('|');
     const circSig = state.circulations.map(c => `${c.id}:${c.x.toFixed(1)},${c.y.toFixed(1)},${c.length.toFixed(1)},${c.width.toFixed(1)},${(c.startLift || 0).toFixed(2)},${(c.endLift || 0).toFixed(2)},${c.cutSoil !== false}`).join('|');
+    const wwSig = (state.waterways || []).map(w => `${w.id}:${w.kind}:${(w.width || 0).toFixed(1)}:${(w.pts || []).map(p => p.x.toFixed(1) + ',' + p.y.toFixed(1)).join(';')}`).join('|');
+    const wnSig = (state.waterNodes || []).map(n => `${n.id}:${n.kind}:${n.x.toFixed(1)},${n.y.toFixed(1)}:${n.capacityM3 || 0}:${n.areaM2 || 0}`).join('|');
     const cfg = state.rainConfig || {};
-    const key = `${eng.getTerrainVersion()}|${state.useGross}|${cfg.intensityMmHr}|${cfg.durationHr}|${cfg.annualMm}|${volSig}|${circSig}`;
+    const key = `${eng.getTerrainVersion()}|${state.useGross}|${cfg.intensityMmHr}|${cfg.durationHr}|${cfg.annualMm}|${volSig}|${circSig}|${wwSig}|${wnSig}`;
     if (_rainCacheVal && _rainCacheKey === key) return _rainCacheVal;
     _rainCacheKey = key;
     _rainCacheVal = siteTools.computeRainwaterAnalysis(state);
     return _rainCacheVal;
+  }
+
+  let _sunCacheKey = '';
+  let _sunCacheSolarKey = '';
+  let _sunCacheVal = null;
+  function getSunAnalysis() {
+    const sc = state.sunConfig || {};
+    const solarKey = `${sc.dayOfYear}|${Number(sc.hour || 10.5).toFixed(2)}`;
+    if (_isLiveDragFrame && _sunCacheVal && _sunCacheSolarKey === solarKey) return _sunCacheVal;
+    const volSig = state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.w.toFixed(1)},${v.d.toFixed(1)},${v.zBase.toFixed(1)},${(v.rot || 0).toFixed(2)},${v.floors || 1},${v.floorHeight || 3}`).join('|');
+    const key = `${eng.getTerrainVersion()}|${state.useGross}|${solarKey}|${volSig}`;
+    if (_sunCacheVal && _sunCacheKey === key) return _sunCacheVal;
+    _sunCacheKey = key;
+    _sunCacheSolarKey = solarKey;
+    _sunCacheVal = siteTools.computeSunAnalysis(state);
+    return _sunCacheVal;
   }
 
   function addAnnotation(ann) {
@@ -961,6 +1173,8 @@
     state.annotations = [];
     state.terrainMods = [];
     state.circulations = [];
+    state.waterways = [];
+    state.waterNodes = [];
     refreshAll({ forceSidebar: true });
     toast('Board cleared');
   }
@@ -968,8 +1182,11 @@
   // Instantiate Viewports
   const api = {
     getState: () => state,
+    getLayerColor,
+    getDefaultLayerColors,
     getVolume,
     getActivePlane,
+    setActivePlane,
     getActiveKeywordSet,
     getKeywordLabel,
     pushUndo,
@@ -995,7 +1212,17 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addWaterway,
+    updateWaterway,
+    deleteWaterway,
+    addWaterNode,
+    updateWaterNode,
+    deleteWaterNode,
+    generateWaterChain,
     getRainwaterAnalysis,
+    getSunAnalysis,
+    setRenderMode,
+    triggerManualSync,
     setTool,
     openInlineTextEditor,
     updateCursorReadout: (pt) => {
@@ -1015,52 +1242,94 @@
   const sectionView = new window.GroundworkSectionView(document.getElementById('sectionCanvas'), api);
 
   function refreshAll(opts = {}) {
-    eng.setTerrainMods(state.terrainMods || []);
-    const cutouts = [];
-    for (const c of (state.circulations || [])) {
-      if (c.cutSoil === false) continue;
-      const prof = siteTools.computeCirculationProfile(c, state.volumes, state.useGross);
-      const corners = siteTools.getCirculationCorners(c);
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const pt of corners) {
-        if (pt.x < minX) minX = pt.x;
-        if (pt.x > maxX) maxX = pt.x;
-        if (pt.y < minY) minY = pt.y;
-        if (pt.y > maxY) maxY = pt.y;
+    if (_dragSettleTimer) {
+      clearTimeout(_dragSettleTimer);
+      _dragSettleTimer = null;
+    }
+    const prevLiveDrag = _isLiveDragFrame;
+    _isLiveDragFrame = !!opts.silentUndo;
+    try {
+      eng.setTerrainMods(state.terrainMods || []);
+      const cutouts = [];
+      for (const c of (state.circulations || [])) {
+        if (c.cutSoil === false) continue;
+        const prof = siteTools.computeCirculationProfile(c, state.volumes, state.useGross);
+        const corners = siteTools.getCirculationCorners(c);
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const pt of corners) {
+          if (pt.x < minX) minX = pt.x;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+        cutouts.push({
+          id: c.id,
+          x: c.x,
+          y: c.y,
+          length: c.length,
+          width: c.width,
+          halfL: c.length * 0.5,
+          halfW: c.width * 0.5,
+          rot: c.rot || 0,
+          cos: Math.cos(c.rot || 0),
+          sin: Math.sin(c.rot || 0),
+          bbox: { minX: minX - 0.1, maxX: maxX + 0.1, minY: minY - 0.1, maxY: maxY + 0.1 },
+          soffitZAtU: prof.soffitZAtU,
+          surfaceZAtU: prof.surfaceZAtU,
+          slabThickness: c.slabThickness || 0.25
+        });
       }
-      cutouts.push({
-        id: c.id,
-        x: c.x,
-        y: c.y,
-        length: c.length,
-        width: c.width,
-        halfL: c.length * 0.5,
-        halfW: c.width * 0.5,
-        rot: c.rot || 0,
-        cos: Math.cos(c.rot || 0),
-        sin: Math.sin(c.rot || 0),
-        bbox: { minX: minX - 0.1, maxX: maxX + 0.1, minY: minY - 0.1, maxY: maxY + 0.1 },
-        soffitZAtU: prof.soffitZAtU,
-        surfaceZAtU: prof.surfaceZAtU,
-        slabThickness: c.slabThickness || 0.25
-      });
+      eng.setCircCutouts(cutouts);
+      if (opts.silentUndo) {
+        schedulePersistAuto();
+      } else {
+        persistAutoNow();
+      }
+      updateTopBarMetrics();
+      renderProgramDock();
+      renderSectionHud();
+      const ae = document.activeElement;
+      const editingSidebarInput = !opts.forceSidebar && ae && ae.closest && ae.closest('#sidebarBody') &&
+        (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio' && ae.type !== 'color'));
+      if (editingSidebarInput || (opts.silentUndo && !opts.forceSidebar)) {
+        updateSidebarLiveValues();
+      } else {
+        renderSidebar();
+      }
+
+      const manualDefer = !state.liveSync && opts.sourceView && !opts.forceAllViews;
+      if (manualDefer) {
+        _viewsDirty = true;
+        updateSyncButtonUI();
+        if (opts.sourceView === 'plan') planView.render();
+        else if (opts.sourceView === '3d') view3D.syncFromState(opts);
+        else if (opts.sourceView === 'section') sectionView.render();
+      } else {
+        _viewsDirty = false;
+        updateSyncButtonUI();
+        planView.render();
+        view3D.syncFromState(opts);
+        sectionView.render();
+      }
+
+      if (opts.silentUndo) {
+        _dragSettleTimer = setTimeout(() => {
+          _dragSettleTimer = null;
+          if (state.liveSync !== false) refreshAll({ forceSidebar: true });
+          else renderSidebar();
+        }, 180);
+      }
+    } finally {
+      _isLiveDragFrame = prevLiveDrag;
     }
-    eng.setCircCutouts(cutouts);
-    persistAuto();
-    updateTopBarMetrics();
-    renderProgramDock();
-    renderSectionHud();
-    const ae = document.activeElement;
-    const editingSidebarInput = !opts.forceSidebar && ae && ae.closest && ae.closest('#sidebarBody') &&
-      (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && ae.type !== 'checkbox' && ae.type !== 'radio' && ae.type !== 'color'));
-    if (editingSidebarInput) {
-      updateSidebarLiveValues();
-    } else {
-      renderSidebar();
+  }
+
+  function updateSyncButtonUI() {
+    const syncBtn = document.getElementById('btnManualSync');
+    if (syncBtn) {
+      syncBtn.style.display = state.liveSync === false ? 'inline-block' : 'none';
+      syncBtn.classList.toggle('sync-dirty', !!_viewsDirty);
     }
-    planView.render();
-    view3D.syncFromState(opts);
-    sectionView.render();
   }
 
   function updateTopBarMetrics() {
@@ -1119,6 +1388,10 @@
 
     const activePlane = getActivePlane();
     document.getElementById('btn3dClipToggle').classList.toggle('active', !!(activePlane && activePlane.enabled));
+    const clipCapBtn = document.getElementById('btn3dClipCapToggle');
+    if (clipCapBtn) clipCapBtn.classList.toggle('active', state.layers.clipFillCap !== false);
+    const opaqueBtn = document.getElementById('btn3dOpaqueToggle');
+    if (opaqueBtn) opaqueBtn.classList.toggle('active', state.layers.transparentBubbles === false);
     document.getElementById('btn3dTranslucent').classList.toggle('active', !!state.layers.translucentTerrain);
 
     const snapEnabled = state.layers.snap !== false;
@@ -1130,13 +1403,17 @@
     if (secSnapBtn) secSnapBtn.classList.toggle('active', snapEnabled);
     const rainBtn = document.getElementById('btnPlanRainToggle');
     if (rainBtn) rainBtn.classList.toggle('active', !!state.layers.rainwater);
+    const sunBtn = document.getElementById('btnPlanSunToggle');
+    if (sunBtn) sunBtn.classList.toggle('active', !!state.layers.sun);
+    const kwPlanBtn = document.getElementById('btnPlanKwToggle');
+    if (kwPlanBtn) kwPlanBtn.classList.toggle('active', state.layers.planKeywords !== false);
     const box3dBtn = document.getElementById('btn3dBoxSelect');
     if (box3dBtn) box3dBtn.classList.toggle('active', !!(view3D && view3D.boxSelectMode));
     const rectDimBtn = document.getElementById('btnToggleRectDims');
 
     const drawBar = document.getElementById('planDrawBar');
     if (drawBar) {
-      const isDraw = state.tool === 'terrain' || state.tool === 'ramp' || state.tool === 'stair';
+      const isDraw = state.tool === 'terrain' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water';
       drawBar.style.display = isDraw ? 'inline-flex' : 'none';
       const shapeSw = document.getElementById('terrainShapeSwitch');
       if (shapeSw) {
@@ -1145,16 +1422,40 @@
           b.classList.toggle('active', b.dataset.shape === state.terrainDrawShape);
         });
       }
+      const waterCtrl = document.getElementById('waterDrawControls');
+      if (waterCtrl) {
+        waterCtrl.style.display = state.tool === 'water' ? 'inline-flex' : 'none';
+        const modeSw = document.getElementById('waterModeSwitch');
+        if (modeSw) {
+          modeSw.querySelectorAll('.seg-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.wmode === (state.waterDrawMode || 'line'));
+          });
+        }
+        const selLine = document.getElementById('selWaterLineKind');
+        const selNode = document.getElementById('selWaterNodeKind');
+        if (selLine) {
+          selLine.style.display = state.waterDrawMode === 'node' ? 'none' : 'inline-block';
+          selLine.value = state.waterLineKind || 'swale';
+        }
+        if (selNode) {
+          selNode.style.display = state.waterDrawMode === 'node' ? 'inline-block' : 'none';
+          selNode.value = state.waterNodeKind || 'cistern';
+        }
+      }
       const hint = document.getElementById('planDrawHint');
       if (hint) {
         if (state.tool === 'terrain') {
           hint.textContent = state.terrainDrawShape === 'poly'
-            ? 'Click corners · Double-click or click start to close pad'
-            : 'Drag rectangle on Plan to grade & build retaining walls';
+            ? 'Click corners · Double-click or click start to close'
+            : 'Drag rectangle on Plan to grade & retain';
         } else if (state.tool === 'ramp') {
-          hint.textContent = 'Drag start to end on Plan to place parametric ramp';
+          hint.textContent = 'Drag start to end on Plan to place ramp';
         } else if (state.tool === 'stair') {
-          hint.textContent = 'Drag start to end on Plan to place parametric stair';
+          hint.textContent = 'Drag start to end on Plan to place stair';
+        } else if (state.tool === 'water') {
+          hint.textContent = state.waterDrawMode === 'node'
+            ? 'Click Plan to place water infrastructure node'
+            : 'Click downhill points · Double-click or Enter to finish';
         }
       }
     }
@@ -1163,6 +1464,15 @@
     if (planAnnBtn) planAnnBtn.classList.toggle('active', !!state.layers.annotations);
     const secAnnBtn = document.getElementById('btnSecAnnToggle');
     if (secAnnBtn) secAnnBtn.classList.toggle('active', !!state.layers.annotations);
+
+    const rmBtn = document.getElementById('btnRenderMode');
+    if (rmBtn) {
+      const isPres = state.renderMode === 'presentation';
+      rmBtn.textContent = isPres ? 'Visual' : 'Perf';
+      rmBtn.classList.toggle('active', isPres);
+      rmBtn.title = isPres ? 'Presentation (Visual) Mode Active — Click for Performance Mode' : 'Performance Mode Active — Click for Presentation (Visual) Mode';
+    }
+    updateSyncButtonUI();
 
     const isDark = state.theme === 'dark';
     document.body.dataset.theme = isDark ? 'dark' : 'light';
@@ -1179,6 +1489,13 @@
 
     const focusVol = state.selectedIds.length > 0 ? getVolume(state.selectedIds[0]) : null;
     const focusSpace = focusVol || (state.selectedIds.length ? getSpaceTemplate(state.selectedIds[0]) : null);
+
+    const kwSig = state.dockSort === 'relevance' ? [...activeKws].join(',') : '';
+    const placedSig = state.volumes.map(v => `${v.id}:${v.area.toFixed(1)}:${v.ref || ''}:${v.short || ''}:${v.customColor || ''}`).join(';');
+    const customSig = state.customSpaces.map(c => `${c.id}:${c.area}:${c.ref}:${c.short}:${c.customColor}`).join(';');
+    const dockSig = `${state.dockSort}|${state.selectedIds.join(',')}|${kwSig}|${placedSig}|${customSig}`;
+    if (_lastDockSig === dockSig) return;
+    _lastDockSig = dockSig;
 
     const allTemplates = [...catalog, ...state.customSpaces];
     let items = allTemplates.map(sp => {
@@ -1238,6 +1555,9 @@
     if (active) {
       titleEl.textContent = `Section ${active.name}–${active.name}' (${Math.round(active.angleDeg)}°)`;
     }
+    const secSig = `${state.activePlaneId}|${state.planes.map(p => `${p.id}:${p.name}`).join(',')}`;
+    if (_lastSecHudSig === secSig) return;
+    _lastSecHudSig = secSig;
     const tabsEl = document.getElementById('secQuickTabs');
     tabsEl.innerHTML = '';
     for (const pl of state.planes) {
@@ -1508,6 +1828,14 @@
         <label class="kw-check-row">
           <span class="kw-check-left"><input type="checkbox" id="chkPadRetain" ${mod.retainingWalls !== false ? 'checked' : ''} /><span>Build Retaining Walls Around Border</span></span>
         </label>
+        <div class="field">
+          <label>Wall Placement (Plan Outlines Only)</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn ${mod.wallAlign === 'inward' ? 'active' : ''}" data-wallalign="inward" style="flex:1;">Inward</button>
+            <button type="button" class="seg-btn ${(mod.wallAlign || 'center') === 'center' ? 'active' : ''}" data-wallalign="center" style="flex:1;">Centered</button>
+            <button type="button" class="seg-btn ${mod.wallAlign === 'outward' ? 'active' : ''}" data-wallalign="outward" style="flex:1;">Outward</button>
+          </div>
+        </div>
         <div class="field-grid">
           <div class="field">
             <label>Wall Thick (m)</label>
@@ -1531,6 +1859,7 @@
           <div class="earth-stat"><div class="k">Max Wall H</div><div class="v">${ew.maxWallHeight.toFixed(2)} m</div></div>
           <div class="earth-stat"><div class="k">Wall Surface</div><div class="v">${ew.wallArea.toFixed(0)} m²</div></div>
         </div>
+        ${ew.maxWallHeight > 2.0 ? '<div class="warn-line">Brief note: Wall height > 2.0 m — consider stepping into multiple ≤ 1.5–2 m terraces &amp; adding an upslope interceptor drain (Water tool H).</div>' : ''}
         <div class="row-between">
           <button type="button" class="btn" id="btnPadDone" style="flex:1">Done</button>
           <button type="button" class="btn danger" id="btnPadDel">Delete Pad</button>
@@ -1597,6 +1926,11 @@
     });
     document.getElementById('chkPadRetain').addEventListener('change', (e) => {
       updateTerrainMod(mod.id, { retainingWalls: e.target.checked }, { forceSidebar: true });
+    });
+    body.querySelectorAll('[data-wallalign]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        updateTerrainMod(mod.id, { wallAlign: btn.dataset.wallalign }, { forceSidebar: true });
+      });
     });
     document.getElementById('inPadWallT').addEventListener('change', (e) => {
       updateTerrainMod(mod.id, { wallThickness: parseFloat(e.target.value) || 0.35 }, { forceSidebar: true });
@@ -1819,16 +2153,288 @@
     document.getElementById('btnCircDel').addEventListener('click', () => deleteCirculation(circ.id));
   }
 
+  function renderSelectedWaterway(body, ww) {
+    const prof = siteTools.computeWaterwayProfile(ww);
+    const kindLabels = [
+      ['swale', 'Contour Swale (Bio)'],
+      ['interceptor', 'Interceptor Drain (Upslope)'],
+      ['channel', 'Stone Channel / Overflow'],
+      ['pipe', 'Roof Collector Pipe'],
+      ['greywater', 'Greywater Line']
+    ];
+    const warnMsgs = [];
+    if (prof.uphillSegs > 0 || prof.drop < -0.15) {
+      warnMsgs.push(`Uphill segment detected (ΔZ ${prof.drop >= 0 ? '-' : '+'}${Math.abs(prof.drop).toFixed(2)} m) — water needs gravity fall.`);
+    }
+    if (prof.erosionWarn) {
+      warnMsgs.push(`Steep segment slope (${prof.maxSegSlopePct.toFixed(1)}% > 8.5%) — add Check/Soak basin or flatten along contour to prevent scour.`);
+    }
+    if (prof.flatWarn) {
+      warnMsgs.push(`Very flat grade (${prof.avgSlopePct.toFixed(1)}%) — keep ≥ 0.5–1% fall so monsoon water does not stagnate.`);
+    }
+
+    body.innerHTML = `
+      <div class="panel-section">
+        <div class="panel-title">
+          <span>Waterway / Channel</span>
+          <span>${prof.length.toFixed(1)} m</span>
+        </div>
+        <div class="field">
+          <label>Name</label>
+          <input type="text" id="inWwName" value="${escapeHtml(ww.name)}" />
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Type</label>
+            <select id="selWwKind">
+              ${kindLabels.map(([k, lbl]) => `<option value="${k}" ${ww.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>Width (m)</label>
+            <input type="number" id="inWwWidth" step="0.1" min="0.15" max="4" value="${(ww.width || 0.8).toFixed(2)}" />
+          </div>
+        </div>
+        <div class="earth-box">
+          <div class="earth-stat"><div class="k">Start → End Z</div><div class="v" style="font-size:10.5px;">${prof.startZ.toFixed(1)} → ${prof.endZ.toFixed(1)}m</div></div>
+          <div class="earth-stat"><div class="k">Avg Slope</div><div class="v">${prof.avgSlopePct.toFixed(1)}% (${prof.drop >= 0 ? 'Fall' : 'Rise'} ${Math.abs(prof.drop).toFixed(1)}m)</div></div>
+        </div>
+        ${warnMsgs.length ? `<div class="warn-line">${warnMsgs.join('<br/>')}</div>` : `<div class="note-box">Gravity flow OK (${prof.avgSlopePct.toFixed(1)}% avg fall). Drag vertices on Plan to reshape.</div>`}
+        <div class="row-between">
+          <button type="button" class="btn" id="btnWwReverse" style="flex:1">Reverse Flow</button>
+          <button type="button" class="btn danger" id="btnWwDel">Delete</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('inWwName').addEventListener('change', (e) => updateWaterway(ww.id, { name: e.target.value }, { forceSidebar: true }));
+    document.getElementById('selWwKind').addEventListener('change', (e) => updateWaterway(ww.id, { kind: e.target.value }, { forceSidebar: true }));
+    document.getElementById('inWwWidth').addEventListener('change', (e) => updateWaterway(ww.id, { width: parseFloat(e.target.value) || 0.8 }, { forceSidebar: true }));
+    document.getElementById('btnWwReverse').addEventListener('click', () => {
+      updateWaterway(ww.id, { pts: ww.pts.slice().reverse() }, { forceSidebar: true });
+    });
+    document.getElementById('btnWwDel').addEventListener('click', () => deleteWaterway(ww.id));
+  }
+
+  function renderSelectedWaterNode(body, wn) {
+    const gz = eng.getGroundZ(wn.x, wn.y);
+    const kindLabels = [
+      ['first-flush', 'First-Flush Diverter'],
+      ['check-soak', 'Check / Soak Basin'],
+      ['cistern', 'Rainwater Cistern / Tank'],
+      ['reed-bed', 'Greywater Reed-Bed'],
+      ['outfall', 'Stream Outfall (Scour-Safe)']
+    ];
+    body.innerHTML = `
+      <div class="panel-section">
+        <div class="panel-title">
+          <span>Water Node</span>
+          <span>Z ${gz.toFixed(1)} m</span>
+        </div>
+        <div class="field">
+          <label>Name</label>
+          <input type="text" id="inWnName" value="${escapeHtml(wn.name)}" />
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Node Function</label>
+            <select id="selWnKind">
+              ${kindLabels.map(([k, lbl]) => `<option value="${k}" ${wn.kind === k ? 'selected' : ''}>${lbl}</option>`).join('')}
+            </select>
+          </div>
+          ${wn.kind === 'reed-bed'
+            ? `<div class="field"><label>Bed Area (m²)</label><input type="number" id="inWnArea" step="1" min="2" max="500" value="${(wn.areaM2 || 16).toFixed(0)}" /></div>`
+            : `<div class="field"><label>Capacity (m³)</label><input type="number" id="inWnCap" step="1" min="0" max="500" value="${(wn.capacityM3 || 0).toFixed(0)}" /></div>`}
+        </div>
+        <div class="note-box">Drag node on Plan to reposition. Cleanly integrates into D8 runoff &amp; Kotagiri treatment chain.</div>
+        <div class="row-between">
+          <button type="button" class="btn" id="btnWnDone" style="flex:1">Done</button>
+          <button type="button" class="btn danger" id="btnWnDel">Delete</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('inWnName').addEventListener('change', (e) => updateWaterNode(wn.id, { name: e.target.value }, { forceSidebar: true }));
+    document.getElementById('selWnKind').addEventListener('change', (e) => updateWaterNode(wn.id, { kind: e.target.value }, { forceSidebar: true }));
+    const capEl = document.getElementById('inWnCap');
+    if (capEl) capEl.addEventListener('change', (e) => updateWaterNode(wn.id, { capacityM3: parseFloat(e.target.value) || 0 }, { forceSidebar: true }));
+    const areaEl = document.getElementById('inWnArea');
+    if (areaEl) areaEl.addEventListener('change', (e) => updateWaterNode(wn.id, { areaM2: parseFloat(e.target.value) || 12 }, { forceSidebar: true }));
+    document.getElementById('btnWnDone').addEventListener('click', clearSelection);
+    document.getElementById('btnWnDel').addEventListener('click', () => deleteWaterNode(wn.id));
+  }
+
   function renderTabRainwater(body) {
+    const subTab = state.climateSubTab === 'sun' ? 'sun' : 'water';
+    const nav = document.createElement('div');
+    nav.className = 'climate-subtabs';
+    nav.innerHTML = `
+      <button type="button" class="seg-btn ${subTab === 'water' ? 'active' : ''}" data-csub="water">Water &amp; Rain</button>
+      <button type="button" class="seg-btn ${subTab === 'sun' ? 'active' : ''}" data-csub="sun">Sun &amp; Solar</button>
+    `;
+    body.appendChild(nav);
+    nav.querySelectorAll('[data-csub]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.climateSubTab = btn.dataset.csub;
+        renderSidebar();
+      });
+    });
+
+    if (subTab === 'sun') {
+      renderClimateSunSubtab(body);
+    } else {
+      renderClimateWaterSubtab(body);
+    }
+  }
+
+  function renderClimateSunSubtab(body) {
+    const sc = state.sunConfig || { dayOfYear: 355, hour: 10.5, preset: 'winter' };
+    const sun = getSunAnalysis();
+    const sol = sun.solar;
+    const presets = [
+      ['summer', 'Jun 21', 172],
+      ['equinox', 'Mar 21', 80],
+      ['monsoon', 'Nov 15', 319],
+      ['winter', 'Dec 21', 355]
+    ];
+
+    const p1 = document.createElement('div');
+    p1.className = 'panel-section';
+    p1.innerHTML = `
+      <div class="panel-title">
+        <span>Kotagiri Sun Control</span>
+        <button type="button" class="btn ${state.layers.sun ? 'active' : ''}" id="btnSunOverlaySide" style="padding:2px 8px;">${state.layers.sun ? 'Sun ON' : 'Show Sun'}</button>
+      </div>
+      <div class="note-box" style="font-family:var(--mono);font-size:10px;">
+        Kotagiri, TN · ${sun.location.lat.toFixed(2)}°N, ${sun.location.lon.toFixed(2)}°E · IST (UTC+5:30)
+      </div>
+      <div class="segmented" style="display:flex;">
+        ${presets.map(([k, lbl, doy]) => `<button type="button" class="seg-btn ${Math.round(sc.dayOfYear) === doy ? 'active' : ''}" data-sunpreset="${k}" data-sundoy="${doy}" style="flex:1;">${lbl}</button>`).join('')}
+      </div>
+      <div class="field">
+        <div class="row-between">
+          <label>Date (Day ${Math.round(sc.dayOfYear)})</label>
+          <span id="lblSunDate" style="font-family:var(--mono);font-size:10.5px;">${siteTools.formatDayOfYear(sc.dayOfYear)}</span>
+        </div>
+        <input type="range" id="rngSunDay" min="1" max="365" step="1" value="${Math.round(sc.dayOfYear)}" />
+      </div>
+      <div class="field">
+        <div class="row-between">
+          <label>Time of Day</label>
+          <div class="row-between" style="gap:4px;">
+            <span id="lblSunHour" style="font-family:var(--mono);font-size:10.5px;">${siteTools.formatHourIST(sc.hour)}</span>
+            <button type="button" class="btn ${_sunAnimTimer ? 'active' : ''}" id="btnSunPlay" style="padding:1px 6px;font-size:10px;">${_sunAnimTimer ? 'Pause' : 'Play'}</button>
+          </div>
+        </div>
+        <input type="range" id="rngSunHour" min="5.5" max="18.5" step="0.25" value="${Number(sc.hour).toFixed(2)}" />
+      </div>
+      <div class="earth-box">
+        <div class="earth-stat"><div class="k">Altitude</div><div class="v">${sol.altDeg.toFixed(1)}°</div></div>
+        <div class="earth-stat"><div class="k">Azimuth (N=0°)</div><div class="v">${sol.azDeg.toFixed(1)}°</div></div>
+        <div class="earth-stat"><div class="k">Sunrise / Sunset</div><div class="v" style="font-size:10.5px;">${siteTools.formatHourIST(sol.sunriseHr).replace(' IST', '')} – ${siteTools.formatHourIST(sol.sunsetHr).replace(' IST', '')}</div></div>
+        <div class="earth-stat"><div class="k">Site Avg Sun</div><div class="v">${sun.avgSunHours} hrs/d</div></div>
+      </div>
+    `;
+    body.appendChild(p1);
+
+    const p2 = document.createElement('div');
+    p2.className = 'panel-section';
+    const sorted = sun.volumes.slice().sort((a, b) => (a.briefFit === 'warn' ? -1 : 1) - (b.briefFit === 'warn' ? -1 : 1) || b.sunHours - a.sunHours);
+    p2.innerHTML = `<div class="panel-title"><span>Solar Exposure Analysis (${sun.volumes.length})</span><span>${sun.warnCount ? sun.warnCount + ' notes' : 'OK'}</span></div>` +
+      (sorted.length === 0
+        ? `<div class="note-box">Place program spaces to analyze terrain + neighbor shading across the Kotagiri slope.</div>`
+        : sorted.map(v => {
+          const pct = Math.min(100, Math.round((v.sunHours / 11) * 100));
+          return `
+            <div class="rain-basin-row" data-selvol="${v.id}" style="cursor:pointer;">
+              <div style="min-width:0;flex:1;">
+                <div><strong>${escapeHtml(v.ref)} ${escapeHtml(v.short)}</strong> <span style="font-size:10px;color:${v.instantLit ? '#3e7d53' : 'var(--ink-muted)'};">${v.instantLit ? '☀ Lit' : 'Shaded'}</span></div>
+                <div style="font-size:10px;color:${v.briefFit === 'warn' ? 'var(--cut-color)' : 'var(--ink-muted)'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(v.fitNote)}</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <div class="sun-bar-wrap"><div class="sun-bar-fill" style="width:${pct}%;background:${v.briefFit === 'warn' ? 'var(--cut-color)' : '#d4963a'};"></div></div>
+                <span style="font-family:var(--mono);font-size:10.5px;width:34px;text-align:right;">${v.sunHours}h</span>
+              </div>
+            </div>
+          `;
+        }).join(''));
+    body.appendChild(p2);
+
+    document.getElementById('btnSunOverlaySide').addEventListener('click', () => {
+      state.layers.sun = !state.layers.sun;
+      refreshAll({ forceSidebar: true });
+    });
+    p1.querySelectorAll('[data-sunpreset]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.layers.sun = true;
+        state.sunConfig = { ...sc, preset: btn.dataset.sunpreset, dayOfYear: parseInt(btn.dataset.sundoy, 10) };
+        refreshAll({ forceSidebar: true });
+      });
+    });
+    document.getElementById('rngSunDay').addEventListener('input', (e) => {
+      state.layers.sun = true;
+      const doy = parseInt(e.target.value, 10) || 355;
+      state.sunConfig = { ...sc, dayOfYear: doy, preset: 'custom' };
+      const lbl = document.getElementById('lblSunDate');
+      if (lbl) lbl.textContent = siteTools.formatDayOfYear(doy);
+      refreshAll({ silentUndo: true });
+    });
+    document.getElementById('rngSunDay').addEventListener('change', () => refreshAll({ forceSidebar: true }));
+    document.getElementById('rngSunHour').addEventListener('input', (e) => {
+      state.layers.sun = true;
+      const hr = parseFloat(e.target.value) || 10.5;
+      state.sunConfig = { ...sc, hour: hr };
+      const lbl = document.getElementById('lblSunHour');
+      if (lbl) lbl.textContent = siteTools.formatHourIST(hr);
+      refreshAll({ silentUndo: true });
+    });
+    document.getElementById('rngSunHour').addEventListener('change', () => refreshAll({ forceSidebar: true }));
+    document.getElementById('btnSunPlay').addEventListener('click', () => {
+      if (_sunAnimTimer) {
+        clearInterval(_sunAnimTimer);
+        _sunAnimTimer = null;
+        refreshAll({ forceSidebar: true });
+      } else {
+        state.layers.sun = true;
+        _sunAnimTimer = setInterval(() => {
+          if (state.sidebarTab !== 'rain' || state.climateSubTab !== 'sun') {
+            clearInterval(_sunAnimTimer);
+            _sunAnimTimer = null;
+            return;
+          }
+          let nextHr = (Number(state.sunConfig.hour) || 6.5) + 0.25;
+          if (nextHr > 18.25) nextHr = 6.0;
+          state.sunConfig.hour = nextHr;
+          refreshAll({ silentUndo: true });
+          const rng = document.getElementById('rngSunHour');
+          const lbl = document.getElementById('lblSunHour');
+          if (rng) rng.value = nextHr.toFixed(2);
+          if (lbl) lbl.textContent = siteTools.formatHourIST(nextHr);
+        }, 90);
+        renderSidebar();
+      }
+    });
+    p2.querySelectorAll('[data-selvol]').forEach(row => {
+      row.addEventListener('click', () => selectVolume(row.dataset.selvol, false));
+    });
+  }
+
+  function renderClimateWaterSubtab(body) {
     const rain = getRainwaterAnalysis();
+    const ws = rain.waterSystem;
     const cfg = state.rainConfig || { intensityMmHr: 50, durationHr: 1.0, annualMm: 1600 };
 
     const p1 = document.createElement('div');
     p1.className = 'panel-section';
     p1.innerHTML = `
       <div class="panel-title">
-        <span>Rainwater Flow &amp; Harvesting</span>
-        <button type="button" class="btn ${state.layers.rainwater ? 'active' : ''}" id="btnRainLayerSide" style="padding:2px 8px;">${state.layers.rainwater ? 'Overlay ON' : 'Show Flow'}</button>
+        <span>Rainwater &amp; Site Routing</span>
+        <div class="bar-group">
+          <button type="button" class="btn ${state.layers.rainwater ? 'active' : ''}" id="btnRainLayerSide" style="padding:2px 7px;">Flow</button>
+          <button type="button" class="btn ${state.layers.waterSystem !== false ? 'active' : ''}" id="btnWaterSysSide" style="padding:2px 7px;">System</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn active" id="btnGenWaterChain" style="flex:1;">Auto-Generate Kotagiri Chain</button>
+        <button type="button" class="btn" id="btnDrawWaterTool">Draw (H)</button>
       </div>
       <div class="field-grid">
         <div class="field"><label>Storm (mm/hr)</label><input type="number" id="inRainInt" step="5" min="5" max="250" value="${cfg.intensityMmHr}" /></div>
@@ -1836,44 +2442,71 @@
         <div class="field" style="grid-column:span 2;"><label>Annual Kotagiri Rainfall (mm/yr)</label><input type="number" id="inRainAnnual" step="50" min="100" max="6000" value="${cfg.annualMm}" /></div>
       </div>
       <div class="earth-box">
-        <div class="earth-stat"><div class="k">Roof Storm Harvest</div><div class="v">${rain.roofStormM3} m³</div></div>
-        <div class="earth-stat"><div class="k">Cistern Suggested</div><div class="v">${rain.suggestedCisternM3} m³</div></div>
-        <div class="earth-stat"><div class="k">Peak Runoff</div><div class="v">${rain.peakRunoffLs} L/s</div></div>
+        <div class="earth-stat"><div class="k">Roof Harvested</div><div class="v">${ws.capturedRoofStormM3}/${rain.roofStormM3} m³</div></div>
+        <div class="earth-stat"><div class="k">Cistern Cap.</div><div class="v">${ws.totalCisternCapM3} m³ (${ws.cisternFillPct}%)</div></div>
+        <div class="earth-stat"><div class="k">Greywater → D1</div><div class="v" style="font-size:11px;">${ws.greywaterDailyL} L/d (${ws.irrigationCoveragePct}%)</div></div>
         <div class="earth-stat"><div class="k">Annual Roof Yield</div><div class="v">${rain.roofAnnualM3} m³/yr</div></div>
       </div>
     `;
     body.appendChild(p1);
 
+    const pChain = document.createElement('div');
+    pChain.className = 'panel-section';
+    pChain.innerHTML = `<div class="panel-title"><span>Kotagiri Brief Water Chain</span><span>${ws.chainSteps.filter(s => s.ok).length}/${ws.chainSteps.length}</span></div>` +
+      ws.chainSteps.map(st => `
+        <div class="chain-step-row">
+          <div class="chain-step-top">
+            <span>${escapeHtml(st.label)}</span>
+            <span class="chain-badge ${st.ok ? 'ok' : 'warn'}">${st.ok ? 'OK' : 'NEED'}</span>
+          </div>
+          <div style="font-size:10px;color:var(--ink-muted);">${escapeHtml(st.detail)}</div>
+        </div>
+      `).join('') +
+      ws.padDrainWarnings.map(pw => `<div class="warn-line">Pad "${escapeHtml(pw.padName)}" (${pw.maxWallH}m wall) needs an upslope interceptor drain.</div>`).join('') +
+      (ws.d6LeachateNote ? `<div class="note-box">${escapeHtml(ws.d6LeachateNote)}</div>` : '');
+    body.appendChild(pChain);
+
+    const pItems = document.createElement('div');
+    pItems.className = 'panel-section';
+    pItems.innerHTML = `<div class="panel-title">Drawn Waterways (${state.waterways.length}) &amp; Nodes (${state.waterNodes.length})</div>` +
+      (state.waterways.length === 0 && state.waterNodes.length === 0
+        ? `<div class="note-box">Use Tool <strong>Water (H)</strong> on Plan to draw swales/interceptors/channels/pipes or place Cistern/Reed-Bed nodes, or click Auto-Generate above.</div>`
+        : [
+          ...state.waterways.map(w => {
+            const prof = siteTools.computeWaterwayProfile(w);
+            return `<div class="rain-basin-row" data-selww="${w.id}" style="cursor:pointer;"><div><strong>${escapeHtml(w.name)}</strong> <span style="color:var(--ink-muted);">(${w.kind})</span></div><div style="font-family:var(--mono);font-size:10px;color:${prof.uphillSegs > 0 ? 'var(--cut-color)' : 'var(--ink-muted)'};">${prof.length}m · ${prof.avgSlopePct}%</div></div>`;
+          }),
+          ...state.waterNodes.map(n => `<div class="rain-basin-row" data-selwn="${n.id}" style="cursor:pointer;"><div><strong>${escapeHtml(n.name)}</strong></div><div style="font-family:var(--mono);font-size:10px;color:var(--ink-muted);">${n.kind}${n.capacityM3 ? ' · ' + n.capacityM3 + 'm³' : (n.areaM2 ? ' · ' + n.areaM2 + 'm²' : '')}</div></div>`)
+        ].join(''));
+    body.appendChild(pItems);
+
     const p2 = document.createElement('div');
     p2.className = 'panel-section';
-    p2.innerHTML = `<div class="panel-title">Detected Collection &amp; Outlets (${rain.collections.length})</div>` +
-      (rain.collections.length === 0
-        ? `<div class="note-box">No major flow convergence cells detected at this grid threshold.</div>`
-        : rain.collections.map(c => `
-            <div class="rain-basin-row">
-              <div><strong>${c.id}</strong> · ${escapeHtml(c.kind)} <span style="color:var(--ink-muted);">(${c.z.toFixed(1)}m)</span></div>
-              <div style="font-family:var(--mono);font-size:10.5px;">${c.catchmentM2} m² · ${c.peakLs} L/s · ${c.stormM3} m³</div>
-            </div>
-          `).join(''));
+    p2.innerHTML = `<div class="panel-title">D8 Convergence &amp; Risk Flags (${rain.collections.length} / ${rain.riskVolumes.length})</div>` +
+      rain.collections.map(c => `
+        <div class="rain-basin-row">
+          <div><strong>${c.id}</strong> · ${escapeHtml(c.kind)} <span style="color:var(--ink-muted);">(${c.z.toFixed(1)}m)</span></div>
+          <div style="font-family:var(--mono);font-size:10.5px;">${c.catchmentM2} m² · ${c.peakLs} L/s</div>
+        </div>
+      `).join('') +
+      rain.riskVolumes.map(r => `
+        <div class="rain-basin-row">
+          <div><strong>${escapeHtml(r.ref)} ${escapeHtml(r.short)}</strong></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--cut-color);">${escapeHtml(r.reason)} (${r.accAreaM2}m²)</div>
+        </div>
+      `).join('');
     body.appendChild(p2);
-
-    const p3 = document.createElement('div');
-    p3.className = 'panel-section';
-    p3.innerHTML = `<div class="panel-title">Flood &amp; Runoff Channel Flags (${rain.riskVolumes.length})</div>` +
-      (rain.riskVolumes.length === 0
-        ? `<div class="note-box">No placed buildings currently sit directly inside a high-accumulation gully (&ge; 140 m²) or local ponding pocket.</div>`
-        : rain.riskVolumes.map(r => `
-            <div class="rain-basin-row">
-              <div><strong>${escapeHtml(r.ref)} ${escapeHtml(r.short)}</strong></div>
-              <div style="font-family:var(--mono);font-size:10px;color:var(--cut-color);">${escapeHtml(r.reason)} (${r.accAreaM2}m²)</div>
-            </div>
-          `).join(''));
-    body.appendChild(p3);
 
     document.getElementById('btnRainLayerSide').addEventListener('click', () => {
       state.layers.rainwater = !state.layers.rainwater;
-      refreshAll();
+      refreshAll({ forceSidebar: true });
     });
+    document.getElementById('btnWaterSysSide').addEventListener('click', () => {
+      state.layers.waterSystem = state.layers.waterSystem === false;
+      refreshAll({ forceSidebar: true });
+    });
+    document.getElementById('btnGenWaterChain').addEventListener('click', generateWaterChain);
+    document.getElementById('btnDrawWaterTool').addEventListener('click', () => setTool('water'));
     const updateRainCfg = (patch) => {
       state.rainConfig = { ...cfg, ...patch };
       refreshAll();
@@ -1881,6 +2514,12 @@
     document.getElementById('inRainInt').addEventListener('change', (e) => updateRainCfg({ intensityMmHr: parseFloat(e.target.value) || 50 }));
     document.getElementById('inRainDur').addEventListener('change', (e) => updateRainCfg({ durationHr: parseFloat(e.target.value) || 1 }));
     document.getElementById('inRainAnnual').addEventListener('change', (e) => updateRainCfg({ annualMm: parseFloat(e.target.value) || 1600 }));
+    pItems.querySelectorAll('[data-selww]').forEach(el => {
+      el.addEventListener('click', () => selectItem('waterway', el.dataset.selww));
+    });
+    pItems.querySelectorAll('[data-selwn]').forEach(el => {
+      el.addEventListener('click', () => selectItem('waternode', el.dataset.selwn));
+    });
   }
 
   function renderSelectedSectionPlane(body, plane) {
@@ -1970,6 +2609,14 @@
       } else if (state.selectedItem.kind === 'circulation') {
         const circ = (state.circulations || []).find(c => c.id === state.selectedItem.id);
         if (circ) { renderSelectedCirculation(body, circ); return; }
+        state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'waterway') {
+        const ww = (state.waterways || []).find(w => w.id === state.selectedItem.id);
+        if (ww) { renderSelectedWaterway(body, ww); return; }
+        state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'waternode') {
+        const wn = (state.waterNodes || []).find(n => n.id === state.selectedItem.id);
+        if (wn) { renderSelectedWaterNode(body, wn); return; }
         state.selectedItem = null;
       }
     }
@@ -2310,6 +2957,45 @@
     `;
     body.appendChild(ewPanel);
 
+    // Water Collection & Routing Panel for this Space Bubble
+    if (vol.ref !== 'D1' && vol.ref !== 'D10') {
+      const wr = vol.waterRoute || { mode: 'auto', targetId: null };
+      const curSelVal = wr.mode === 'none' ? '__none__' : (wr.mode === 'manual' && wr.targetId ? wr.targetId : '__auto__');
+      const targetOpts = [
+        `<option value="__auto__" ${curSelVal === '__auto__' ? 'selected' : ''}>Auto (Nearest Downhill Swale/Cistern)</option>`,
+        `<option value="__none__" ${curSelVal === '__none__' ? 'selected' : ''}>None (Unrouted Overland Runoff)</option>`,
+        ...(state.waterways || []).map(w => `<option value="${w.id}" ${curSelVal === w.id ? 'selected' : ''}>Channel: ${escapeHtml(w.name)}</option>`),
+        ...(state.waterNodes || []).filter(n => n.kind === 'cistern' || n.kind === 'first-flush' || n.kind === 'check-soak').map(n => `<option value="${n.id}" ${curSelVal === n.id ? 'selected' : ''}>Node: ${escapeHtml(n.name)}</option>`)
+      ].join('');
+      const isWet = siteTools.isWetSpace(vol);
+      const rainSnap = getRainwaterAnalysis();
+      const myAssign = rainSnap.waterSystem.roofAssignments.find(a => a.volId === vol.id);
+      const wrPanel = document.createElement('div');
+      wrPanel.className = 'panel-section';
+      wrPanel.innerHTML = `
+        <div class="panel-title">
+          <span>Water Routing (Roof / Greywater)</span>
+          <span>${myAssign ? myAssign.stormM3 + ' m³' : ''}</span>
+        </div>
+        <div class="field">
+          <label>Roof Catchment Route</label>
+          <select id="selVolWaterRoute">${targetOpts}</select>
+        </div>
+        <div class="note-box">
+          ${myAssign && myAssign.routed ? `Routed → <strong>${escapeHtml(myAssign.targetLabel)}</strong>` : 'No collection swale/cistern linked within range — draw with Water tool (H).'}
+          ${isWet ? `<br/>Wet space greywater (~${siteTools.getWetSpaceDailyL(vol)} L/day) → Reed-Bed (D7) → D1 Terraces.` : ''}
+          ${vol.ref === 'D6' ? '<br/>Brief note: Keep covered, lined, with compost leachate capture.' : ''}
+        </div>
+      `;
+      body.appendChild(wrPanel);
+      document.getElementById('selVolWaterRoute').addEventListener('change', (e) => {
+        const val = e.target.value;
+        if (val === '__auto__') updateVolume(vol.id, { waterRoute: { mode: 'auto', targetId: null } }, { forceSidebar: true });
+        else if (val === '__none__') updateVolume(vol.id, { waterRoute: { mode: 'none', targetId: null } }, { forceSidebar: true });
+        else updateVolume(vol.id, { waterRoute: { mode: 'manual', targetId: val } }, { forceSidebar: true });
+      });
+    }
+
     // Keywords & Description on this space
     const kwPanel = document.createElement('div');
     kwPanel.className = 'panel-section';
@@ -2559,6 +3245,24 @@
 
   function renderTabSections(body) {
     const plane = getActivePlane();
+    const isPres = state.renderMode === 'presentation';
+    const perfPanel = document.createElement('div');
+    perfPanel.className = 'panel-section';
+    perfPanel.innerHTML = `
+      <div class="panel-title">Performance &amp; View Sync</div>
+      <div class="segmented" style="display:flex;">
+        <button type="button" class="seg-btn ${!isPres ? 'active' : ''}" data-rmode="performance" style="flex:1;">Performance (Fast)</button>
+        <button type="button" class="seg-btn ${isPres ? 'active' : ''}" data-rmode="presentation" style="flex:1;">Visual (Presentation)</button>
+      </div>
+      <div class="row-between">
+        <label class="kw-check-row" style="flex:1;padding:2px 0;">
+          <span class="kw-check-left"><input type="checkbox" id="chkLiveSync" ${state.liveSync !== false ? 'checked' : ''} /><span>Live Multi-View Sync</span></span>
+        </label>
+        <button type="button" class="btn ${_viewsDirty ? 'sync-dirty' : ''}" id="btnSideManualSync" style="padding:2px 8px;">Update Views</button>
+      </div>
+    `;
+    body.appendChild(perfPanel);
+
     const secPanel = document.createElement('div');
     secPanel.className = 'panel-section';
     const optsHtml = state.planes.map(p => `<option value="${p.id}" ${p.id === plane.id ? 'selected' : ''}>Section ${p.name}–${p.name}'</option>`).join('');
@@ -2571,6 +3275,9 @@
       </div>
       <label class="kw-check-row">
         <span class="kw-check-left"><input type="checkbox" id="chkClipEnabled" ${plane.enabled ? 'checked' : ''} /><span>Enable 3D Clipping Plane</span></span>
+      </label>
+      <label class="kw-check-row">
+        <span class="kw-check-left"><input type="checkbox" id="chkClipFillCap" ${state.layers.clipFillCap !== false ? 'checked' : ''} /><span>Fill Cut Objects at Clip Plane (Poché)</span></span>
       </label>
       <div class="field">
         <label>Angle: ${Math.round(plane.angleDeg)}°</label>
@@ -2595,32 +3302,64 @@
     const layerPanel = document.createElement('div');
     layerPanel.className = 'panel-section';
     const layerDefs = [
-      ['siteBoundary', 'Site Boundary (6,390 m²)'],
-      ['contours', 'Contour Lines (2m & 5m)'],
-      ['roads', 'Access Roads'],
-      ['waterways', 'Waterways / Streams'],
-      ['buildings', 'Context Buildings'],
-      ['plotBuildings', 'Existing Buildings Inside Plot'],
-      ['trees', 'Site Vegetation (Trees)'],
-      ['cutFill', 'Cut & Fill Soil Volumes'],
-      ['snap', 'Magnetic Snap & Smart Guides (S)'],
-      ['rainwater', 'Rainwater Flow & Collection (W)'],
-      ['rectDims', 'Rectangle Dimensions (Zoomed)'],
-      ['annotations', 'Annotations (Text & Lines)'],
-      ['translucentTerrain', 'Translucent Terrain (3D)']
+      ['siteBoundary', 'Site Boundary (6,390 m²)', 'siteBoundary'],
+      ['contours', 'Contour Lines (2m & 5m)', 'contours'],
+      ['roads', 'Access Roads', 'roads'],
+      ['waterways', 'Natural Waterways / Streams', 'waterways'],
+      ['waterSystem', 'Drawn Waterways & Nodes', null],
+      ['buildings', 'Context Buildings', 'buildings'],
+      ['plotBuildings', 'Existing Buildings Inside Plot', null],
+      ['trees', 'Site Vegetation (Trees)', 'trees'],
+      ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
+      ['transparentBubbles', 'Transparent Bubbles', null],
+      ['planKeywords', 'Plan Keywords & Bridges', null],
+      ['snap', 'Magnetic Snap & Smart Guides (S)', null],
+      ['rainwater', 'Rainwater Flow Overlay (W)', 'rainwater'],
+      ['sun', 'Kotagiri Sun Shadows & Arc (O)', null],
+      ['rectDims', 'Rectangle Dimensions (Zoomed)', null],
+      ['annotations', 'Annotations (Text & Lines)', null],
+      ['translucentTerrain', 'Translucent Terrain (3D)', null]
     ];
-    layerPanel.innerHTML = `<div class="panel-title">Site &amp; Model Layers</div>` +
-      layerDefs.map(([k, lbl]) => `
-        <label class="kw-check-row">
-          <span class="kw-check-left"><input type="checkbox" data-layer="${k}" ${state.layers[k] ? 'checked' : ''} /><span>${lbl}</span></span>
-        </label>
-      `).join('');
+    const extraColorDefs = [
+      ['fill', 'Fill Soil Color'],
+      ['padWall', 'Pad Retaining Wall Color'],
+      ['sectionLine', 'Section Cut Line Color']
+    ];
+    layerPanel.innerHTML = `
+      <div class="panel-title">
+        <span>Layers &amp; Editable Colors</span>
+        <button type="button" class="btn subtle" id="btnResetLayerColors" style="padding:1px 6px;font-size:10px;">Reset Colors</button>
+      </div>` +
+      layerDefs.map(([k, lbl, colKey]) => `
+        <div class="layer-row-color">
+          <label class="kw-check-left" style="flex:1;cursor:pointer;">
+            <input type="checkbox" data-layer="${k}" ${state.layers[k] !== false && state.layers[k] ? 'checked' : ''} />
+            <span>${lbl}</span>
+          </label>
+          ${colKey ? `<input type="color" class="layer-color-swatch" data-layercolor="${colKey}" value="${getLayerColor(colKey)}" title="Edit ${lbl} color" />` : ''}
+        </div>
+      `).join('') +
+      `<div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:3px;">` +
+      extraColorDefs.map(([ck, lbl]) => `
+        <div class="layer-row-color">
+          <span style="font-size:11px;color:var(--ink-muted);">${lbl}</span>
+          <input type="color" class="layer-color-swatch" data-layercolor="${ck}" value="${getLayerColor(ck)}" title="Edit ${lbl}" />
+        </div>
+      `).join('') + `</div>`;
     body.appendChild(layerPanel);
 
+    perfPanel.querySelectorAll('[data-rmode]').forEach(btn => {
+      btn.addEventListener('click', () => setRenderMode(btn.dataset.rmode));
+    });
+    document.getElementById('chkLiveSync').addEventListener('change', (e) => {
+      state.liveSync = e.target.checked;
+      if (state.liveSync) triggerManualSync();
+      else updateSyncButtonUI();
+    });
+    document.getElementById('btnSideManualSync').addEventListener('click', triggerManualSync);
+
     document.getElementById('selPlaneSelect').addEventListener('change', (e) => {
-      state.activePlaneId = e.target.value;
-      refreshAll();
-      sectionView.fitSection();
+      setActivePlane(e.target.value, true);
     });
     document.getElementById('btnAddPlane').addEventListener('click', () => {
       const code = String.fromCharCode(65 + state.planes.length);
@@ -2636,7 +3375,7 @@
         projDepth: 18
       });
       state.activePlaneId = id;
-      refreshAll();
+      refreshAll({ forceSidebar: true });
       sectionView.fitSection();
     });
     const delBtn = document.getElementById('btnDelPlane');
@@ -2644,11 +3383,15 @@
       delBtn.addEventListener('click', () => {
         state.planes = state.planes.filter(p => p.id !== plane.id);
         state.activePlaneId = state.planes[0].id;
-        refreshAll();
+        refreshAll({ forceSidebar: true });
       });
     }
     document.getElementById('chkClipEnabled').addEventListener('change', (e) => {
       updateActivePlane({ enabled: e.target.checked });
+    });
+    document.getElementById('chkClipFillCap').addEventListener('change', (e) => {
+      state.layers.clipFillCap = e.target.checked;
+      refreshAll();
     });
     document.getElementById('rngPlaneAngle').addEventListener('input', (e) => {
       updateActivePlane({ angleDeg: parseFloat(e.target.value) });
@@ -2674,10 +3417,26 @@
       updateActivePlane({ projDepth: Math.max(2, parseFloat(e.target.value) || 18) });
     });
     layerPanel.querySelectorAll('input[data-layer]').forEach(cb => {
-      cb.addEventListener('change', (e) => {
-        state.layers[cb.dataset.layer] = e.target.checked;
+      cb.addEventListener('change', () => {
+        state.layers[cb.dataset.layer] = cb.checked;
         refreshAll();
       });
+    });
+    layerPanel.querySelectorAll('input[data-layercolor]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        state.layerColors[inp.dataset.layercolor] = inp.value;
+        refreshAll({ silentUndo: true });
+      });
+      inp.addEventListener('change', () => {
+        state.layerColors[inp.dataset.layercolor] = inp.value;
+        refreshAll({ forceSidebar: true });
+      });
+    });
+    document.getElementById('btnResetLayerColors').addEventListener('click', () => {
+      pushUndo();
+      state.layerColors = {};
+      refreshAll({ forceSidebar: true });
+      toast('Reset layer colors to theme defaults');
     });
   }
 
@@ -2723,6 +3482,9 @@
           state.annotations = JSON.parse(JSON.stringify(it.annotations || []));
           state.terrainMods = JSON.parse(JSON.stringify(it.terrainMods || [])).map(m => siteTools.normalizeTerrainMod(m));
           state.circulations = JSON.parse(JSON.stringify(it.circulations || [])).map(c => siteTools.normalizeCirculation(c));
+          state.waterways = JSON.parse(JSON.stringify(it.waterways || [])).map(w => siteTools.normalizeWaterway(w));
+          state.waterNodes = JSON.parse(JSON.stringify(it.waterNodes || [])).map(n => siteTools.normalizeWaterNode(n));
+          if (it.layerColors) state.layerColors = JSON.parse(JSON.stringify(it.layerColors));
           if (Array.isArray(it.customSpaces)) {
             state.customSpaces = JSON.parse(JSON.stringify(it.customSpaces)).map(normalizeVolume);
           }
@@ -2767,6 +3529,9 @@
       annotations: JSON.parse(JSON.stringify(state.annotations)),
       terrainMods: JSON.parse(JSON.stringify(state.terrainMods || [])),
       circulations: JSON.parse(JSON.stringify(state.circulations || [])),
+      waterways: JSON.parse(JSON.stringify(state.waterways || [])),
+      waterNodes: JSON.parse(JSON.stringify(state.waterNodes || [])),
+      layerColors: JSON.parse(JSON.stringify(state.layerColors || {})),
       customSpaces: JSON.parse(JSON.stringify(state.customSpaces)),
       activePlaneId: state.activePlaneId
     });
@@ -2922,7 +3687,46 @@
     refreshAll();
     toast(state.layers.rainwater ? 'Rainwater Flow Analysis ON' : 'Rainwater Flow Analysis OFF');
   }
+  function toggleSunLayer() {
+    state.layers.sun = !state.layers.sun;
+    refreshAll({ forceSidebar: true });
+    toast(state.layers.sun ? 'Kotagiri Sun & Shadows ON' : 'Kotagiri Sun & Shadows OFF');
+  }
   document.getElementById('btnPlanRainToggle').addEventListener('click', toggleRainwaterLayer);
+  const sunPlanBtn = document.getElementById('btnPlanSunToggle');
+  if (sunPlanBtn) sunPlanBtn.addEventListener('click', toggleSunLayer);
+  const kwPlanBtnEl = document.getElementById('btnPlanKwToggle');
+  if (kwPlanBtnEl) {
+    kwPlanBtnEl.addEventListener('click', () => {
+      state.layers.planKeywords = state.layers.planKeywords === false;
+      refreshAll({ forceSidebar: true });
+      toast(state.layers.planKeywords ? 'Plan Keywords Shown' : 'Plan Keywords Hidden');
+    });
+  }
+  const clipCapBtnEl = document.getElementById('btn3dClipCapToggle');
+  if (clipCapBtnEl) {
+    clipCapBtnEl.addEventListener('click', () => {
+      state.layers.clipFillCap = state.layers.clipFillCap === false;
+      refreshAll({ forceSidebar: true });
+      toast(state.layers.clipFillCap ? 'Fill Cut Objects ON' : 'Fill Cut Objects OFF');
+    });
+  }
+  const opaqueBtnEl = document.getElementById('btn3dOpaqueToggle');
+  if (opaqueBtnEl) {
+    opaqueBtnEl.addEventListener('click', () => {
+      state.layers.transparentBubbles = state.layers.transparentBubbles === false;
+      refreshAll({ forceSidebar: true });
+      toast(state.layers.transparentBubbles ? 'Bubbles Transparent' : 'Bubbles Solid Opaque');
+    });
+  }
+  const rmBtnEl = document.getElementById('btnRenderMode');
+  if (rmBtnEl) {
+    rmBtnEl.addEventListener('click', () => {
+      setRenderMode(state.renderMode === 'presentation' ? 'performance' : 'presentation');
+    });
+  }
+  const syncBtnEl = document.getElementById('btnManualSync');
+  if (syncBtnEl) syncBtnEl.addEventListener('click', triggerManualSync);
   document.getElementById('btn3dBoxSelect').addEventListener('click', () => {
     if (view3D.setBoxSelectMode) view3D.setBoxSelectMode(!view3D.boxSelectMode);
     updateTopBarMetrics();
@@ -2935,6 +3739,27 @@
       refreshAll();
     });
   });
+  document.querySelectorAll('#waterModeSwitch .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.waterDrawMode = btn.dataset.wmode === 'node' ? 'node' : 'line';
+      planView.waterDraft = [];
+      refreshAll();
+    });
+  });
+  const selWLineEl = document.getElementById('selWaterLineKind');
+  if (selWLineEl) {
+    selWLineEl.addEventListener('change', (e) => {
+      state.waterLineKind = e.target.value;
+      refreshAll();
+    });
+  }
+  const selWNodeEl = document.getElementById('selWaterNodeKind');
+  if (selWNodeEl) {
+    selWNodeEl.addEventListener('change', (e) => {
+      state.waterNodeKind = e.target.value;
+      refreshAll();
+    });
+  }
 
   document.getElementById('btnToggleRectDims').addEventListener('click', () => {
     state.layers.rectDims = !state.layers.rectDims;
@@ -3107,6 +3932,7 @@
     planView.dimDraft = null;
     planView.lineDraft = null;
     planView.polyDraft = [];
+    planView.waterDraft = [];
     view3D.dimDraft = null;
     sectionView.dimDraft = null;
     sectionView.lineDraft = null;
@@ -3116,6 +3942,7 @@
       terrain: 'Terrain Pad / Retaining Wall tool (P)',
       ramp: 'Parametric Ramp tool (K)',
       stair: 'Parametric Stair tool (J)',
+      water: 'Waterways & Water Nodes tool (H)',
       dimension: 'Dimension tool (D)',
       line: 'Line / Arrow tool (L)',
       text: 'Text Annotation tool (A)',
@@ -3158,7 +3985,7 @@
       return;
     }
 
-    if (e.key === '?' || (!hasMod && k === 'h')) {
+    if (e.key === '?') {
       e.preventDefault();
       toggleShortcutsModal();
       return;
@@ -3170,11 +3997,13 @@
     else if (k === 'p') { setTool('terrain'); }
     else if (k === 'k') { setTool('ramp'); }
     else if (k === 'j') { setTool('stair'); }
+    else if (k === 'h') { setTool('water'); }
     else if (k === 'd') { setTool('dimension'); }
     else if (k === 'l') { setTool('line'); }
     else if (k === 'a') { setTool('text'); }
     else if (k === 's') { toggleSnapLayer(); }
     else if (k === 'w') { toggleRainwaterLayer(); }
+    else if (k === 'o') { toggleSunLayer(); }
     else if (k === 'u') {
       if (view3D.setBoxSelectMode) view3D.setBoxSelectMode(!view3D.boxSelectMode);
       updateTopBarMetrics();
@@ -3256,6 +4085,8 @@
         else if (state.selectedItem.kind === 'line' || state.selectedItem.kind === 'text') deleteAnnotation(state.selectedItem.id);
         else if (state.selectedItem.kind === 'terrain') deleteTerrainMod(state.selectedItem.id);
         else if (state.selectedItem.kind === 'circulation') deleteCirculation(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'waterway') deleteWaterway(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'waternode') deleteWaterNode(state.selectedItem.id);
         else if (state.selectedItem.kind === 'section') clearSelection();
       }
     } else if (e.key === 'Escape') {
@@ -3289,7 +4120,19 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addWaterway,
+    updateWaterway,
+    deleteWaterway,
+    addWaterNode,
+    updateWaterNode,
+    deleteWaterNode,
+    generateWaterChain,
+    setActivePlane,
+    getLayerColor,
     getRainwaterAnalysis,
+    getSunAnalysis,
+    setRenderMode,
+    triggerManualSync,
     setTool,
     planView,
     view3D,
