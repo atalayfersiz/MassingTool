@@ -63,8 +63,10 @@
       waterNodeKind: 'cistern',
       rainConfig: { intensityMmHr: 50, durationHr: 1.0, annualMm: 1600 },
       sunConfig: { dayOfYear: 355, hour: 10.5, preset: 'winter' },
+      googleEarthOpacity: 0.65,
       layerColors: {},
       layers: {
+        googleEarth: true,
         siteBoundary: true,
         contours: true,
         roads: true,
@@ -210,6 +212,7 @@
       liveSync: s.liveSync !== false,
       climateSubTab: s.climateSubTab === 'sun' ? 'sun' : 'water',
       planRotationDeg: Number.isFinite(Number(s.planRotationDeg)) ? Number(s.planRotationDeg) : 0,
+      googleEarthOpacity: Number.isFinite(Number(s.googleEarthOpacity)) ? Math.max(0.05, Math.min(1, Number(s.googleEarthOpacity))) : 0.65,
       layers: { ...def.layers, ...(s.layers || {}) },
       layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
@@ -1590,6 +1593,8 @@
     if (snap3dBtn) snap3dBtn.classList.toggle('active', snapEnabled);
     const secSnapBtn = document.getElementById('btnSecSnapToggle');
     if (secSnapBtn) secSnapBtn.classList.toggle('active', snapEnabled);
+    const earthBtn = document.getElementById('btnPlanEarthToggle');
+    if (earthBtn) earthBtn.classList.toggle('active', !!state.layers.googleEarth);
     const rainBtn = document.getElementById('btnPlanRainToggle');
     if (rainBtn) rainBtn.classList.toggle('active', !!state.layers.rainwater);
     const sunBtn = document.getElementById('btnPlanSunToggle');
@@ -3645,6 +3650,7 @@
     const layerPanel = document.createElement('div');
     layerPanel.className = 'panel-section';
     const layerDefs = [
+      ['googleEarth', 'Google Earth Satellite (Plan)', null],
       ['siteBoundary', 'Site Boundary (6,390 m²)', 'siteBoundary'],
       ['contours', 'Contour Lines (2m & 5m)', 'contours'],
       ['roads', 'Access Roads', 'roads'],
@@ -3685,6 +3691,13 @@
         </div>
       `).join('') +
       `<div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:3px;">` +
+      `<div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Google Earth Opacity</span>
+        <div style="display:flex;align-items:center;gap:5px;">
+          <input type="range" id="rngGoogleEarthOpacity" min="0.1" max="1" step="0.05" value="${(Number(state.googleEarthOpacity) || 0.65).toFixed(2)}" style="width:74px;" title="Adjust Google Earth underlay opacity" />
+          <span id="lblGoogleEarthOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.googleEarthOpacity) || 0.65) * 100)}%</span>
+        </div>
+      </div>` +
       extraColorDefs.map(([ck, lbl]) => `
         <div class="layer-row-color">
           <span style="font-size:11px;color:var(--ink-muted);">${lbl}</span>
@@ -3767,6 +3780,19 @@
         refreshAll();
       });
     });
+    const rngGe = document.getElementById('rngGoogleEarthOpacity');
+    if (rngGe) {
+      rngGe.addEventListener('input', () => {
+        const v = Math.max(0.05, Math.min(1, parseFloat(rngGe.value) || 0.65));
+        state.googleEarthOpacity = v;
+        const lblGe = document.getElementById('lblGoogleEarthOpacity');
+        if (lblGe) lblGe.textContent = `${Math.round(v * 100)}%`;
+        planView.render();
+      });
+      rngGe.addEventListener('change', () => {
+        persistAuto();
+      });
+    }
     layerPanel.querySelectorAll('input[data-layercolor]').forEach(inp => {
       inp.addEventListener('input', () => {
         state.layerColors[inp.dataset.layercolor] = inp.value;
@@ -4145,6 +4171,14 @@
     toast(state.layers.sun ? 'Kotagiri Sun & Shadows ON' : 'Kotagiri Sun & Shadows OFF');
   }
   document.getElementById('btnPlanRainToggle').addEventListener('click', toggleRainwaterLayer);
+  const earthPlanBtnEl = document.getElementById('btnPlanEarthToggle');
+  if (earthPlanBtnEl) {
+    earthPlanBtnEl.addEventListener('click', () => {
+      state.layers.googleEarth = !state.layers.googleEarth;
+      refreshAll({ forceSidebar: true });
+      toast(state.layers.googleEarth ? 'Google Earth Satellite Layer ON' : 'Google Earth Satellite Layer OFF');
+    });
+  }
   const sunPlanBtn = document.getElementById('btnPlanSunToggle');
   if (sunPlanBtn) sunPlanBtn.addEventListener('click', toggleSunLayer);
   const kwPlanBtnEl = document.getElementById('btnPlanKwToggle');

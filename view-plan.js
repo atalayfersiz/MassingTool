@@ -28,6 +28,17 @@
       this.polyDraft = [];
       this.waterDraft = [];
       this.northArrowBox = null;
+      this._googleEarthImg = null;
+      this._googleEarthReady = false;
+      if (window.GROUNDWORK_GOOGLE_EARTH && window.GROUNDWORK_GOOGLE_EARTH.src) {
+        const geImg = new Image();
+        geImg.onload = () => {
+          this._googleEarthReady = true;
+          this.render();
+        };
+        geImg.src = window.GROUNDWORK_GOOGLE_EARTH.src;
+        this._googleEarthImg = geImg;
+      }
 
       this._bindEvents();
     }
@@ -1694,6 +1705,21 @@
       const site = window.GROUNDWORK_SITE;
       const eng = window.GROUNDWORK_ENGINE;
       const prog = window.GROUNDWORK_PROGRAM;
+
+      // Georeferenced Google Earth Satellite Underlay (aligned to Rhino 0_MAKING MATTERS_Infos::GOOGLE EARTH IMAGE)
+      if (state.layers.googleEarth && this._googleEarthReady && this._googleEarthImg && window.GROUNDWORK_GOOGLE_EARTH) {
+        const ge = window.GROUNDWORK_GOOGLE_EARTH;
+        const pTL = this.worldToScreen(ge.minX, ge.maxY);
+        const imgW = (ge.maxX - ge.minX) * this.cam.pxPerM;
+        const imgH = (ge.maxY - ge.minY) * this.cam.pxPerM;
+        const r = this._planRotRad();
+        ctx.save();
+        ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(state.googleEarthOpacity) || 0.65));
+        ctx.translate(pTL.x, pTL.y);
+        if (Math.abs(r) > 1e-6) ctx.rotate(-r);
+        ctx.drawImage(this._googleEarthImg, 0, 0, imgW, imgH);
+        ctx.restore();
+      }
 
       // Roads
       if (state.layers.roads && site.roadContours) {
