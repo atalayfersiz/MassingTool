@@ -60,6 +60,9 @@
       this._lastPivotPos = null;
       this._syncedTerrainVersion = -1;
       this._altHeld = false;
+      this._spaceHeld = false;
+      this._panDrag = null;
+      this._touchNav = null;
       this.boxSelectMode = false;
       this._boxDrag = null;
 
@@ -67,15 +70,22 @@
       this.terrainModGroups = new Map();
       this.circGroups = new Map();
       this.placedTreeGroups = new Map();
+      this.slabGroups = new Map();
+      this.canopyGroups = new Map();
       this.terrainModPickers = [];
       this.circPickers = [];
       this.placedTreePickers = [];
+      this.slabPickers = [];
+      this.canopyPickers = [];
       this.activeCircLiftEnd = null;
       this.circEndProxy = new THREE.Object3D();
       this.earthworkGroup = new THREE.Group();
+      this.volumePostsGroup = new THREE.Group();
       this.terrainCutPatchGroup = new THREE.Group();
       this.terrainModGroup = new THREE.Group();
       this.circulationGroup = new THREE.Group();
+      this.slabsGroup = new THREE.Group();
+      this.canopiesGroup = new THREE.Group();
       this.placedTreesGroup = new THREE.Group();
       this.snapGuideGroup = new THREE.Group();
       this.rainGroup = new THREE.Group();
@@ -89,8 +99,11 @@
       this._needsRender = true;
       this._lastCamSig = '';
       this._ewSig = '';
+      this._postsSig = '';
       this._modSig = '';
       this._circSig = '';
+      this._slabSig = '';
+      this._canopySig = '';
       this._treeSig = '';
       this._rainSig = '';
       this._waterSig = '';
@@ -99,6 +112,8 @@
       this._dimSig = '';
       this._lastModTargets = new Map();
       this._lastCircTargets = new Map();
+      this._lastSlabTargets = new Map();
+      this._lastCanopyTargets = new Map();
       this._appliedRenderMode = null;
 
       this._setupLights();
@@ -107,9 +122,12 @@
       this.scene.add(this.terrainCutPatchGroup);
       this.scene.add(this.terrainModGroup);
       this.scene.add(this.circulationGroup);
+      this.scene.add(this.slabsGroup);
+      this.scene.add(this.canopiesGroup);
       this.scene.add(this.placedTreesGroup);
       this.scene.add(this.clipCapGroup);
       this.scene.add(this.earthworkGroup);
+      this.scene.add(this.volumePostsGroup);
       this.scene.add(this.snapGuideGroup);
       this.scene.add(this.rainGroup);
       this.scene.add(this.waterSystemGroup);
@@ -505,6 +523,27 @@
       }
     }
 
+    _getObjOpacity(state) {
+      if (state && Number.isFinite(Number(state.objectOpacity))) {
+        return Math.max(0.15, Math.min(1.0, Number(state.objectOpacity)));
+      }
+      return (state && state.layers && state.layers.transparentBubbles === false) ? 1.0 : 0.72;
+    }
+
+    _hasMixedSelection(state) {
+      if (!state) return false;
+      const ms = state.multiSelected || {};
+      const nVol = (state.selectedIds || []).length;
+      const nT = (ms.terrain || []).length + (state.selectedItem && state.selectedItem.kind === 'terrain' && !(ms.terrain || []).includes(state.selectedItem.id) ? 1 : 0);
+      const nC = (ms.circulation || []).length + (state.selectedItem && state.selectedItem.kind === 'circulation' && !(ms.circulation || []).includes(state.selectedItem.id) ? 1 : 0);
+      const nSl = (ms.slab || []).length + (state.selectedItem && state.selectedItem.kind === 'slab' && !(ms.slab || []).includes(state.selectedItem.id) ? 1 : 0);
+      const nCn = (ms.canopy || []).length + (state.selectedItem && state.selectedItem.kind === 'canopy' && !(ms.canopy || []).includes(state.selectedItem.id) ? 1 : 0);
+      const total = nVol + nT + nC + nSl + nCn;
+      if (total < 2) return false;
+      const kinds = (nVol > 0 ? 1 : 0) + (nT > 0 ? 1 : 0) + (nC > 0 ? 1 : 0) + (nSl > 0 ? 1 : 0) + (nCn > 0 ? 1 : 0);
+      return kinds >= 2 || nT > 1 || nC > 1 || nSl > 1 || nCn > 1;
+    }
+
     _getSelectionPivot3D(state) {
       if (!state) return null;
       const eng = window.GROUNDWORK_ENGINE;
@@ -560,6 +599,25 @@
         if (!primaryLabel) primaryLabel = circ.name || circ.kind;
         const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
         expandBox(circ.x, (prof.minZ + prof.maxZ) * 0.5 - this.zDatum, -circ.y, circ.length * 0.5, 1.5, circ.width * 0.5);
+      }
+
+      const slabIds = (ms.slab && ms.slab.length) ? ms.slab : (sel && sel.kind === 'slab' ? [sel.id] : []);
+      for (const id of slabIds) {
+        const sl = (state.slabs || []).find(s => s.id === id);
+        if (!sl || !sl.pts || !sl.pts.length) continue;
+        if (!primaryLabel) primaryLabel = sl.name || 'Slab';
+        const st = siteTools.getPolygonStats(sl.pts);
+        expandBox(st.cx, sl.zTop - this.zDatum, -st.cy, (st.maxX - st.minX) * 0.5, 1.0, (st.maxY - st.minY) * 0.5);
+      }
+
+      const canopyIds = (ms.canopy && ms.canopy.length) ? ms.canopy : (sel && sel.kind === 'canopy' ? [sel.id] : []);
+      for (const id of canopyIds) {
+        const cn = (state.canopies || []).find(c => c.id === id);
+        if (!cn || !cn.pts || !cn.pts.length) continue;
+        if (!primaryLabel) primaryLabel = cn.name || 'Canopy';
+        const info = siteTools.computeCanopyElevation(cn);
+        const st = siteTools.getPolygonStats(cn.pts);
+        expandBox(st.cx, info.zEave - this.zDatum, -st.cy, (st.maxX - st.minX) * 0.5, 1.5, (st.maxY - st.minY) * 0.5);
       }
 
       const treeIds = (ms.tree && ms.tree.length) ? ms.tree : (sel && sel.kind === 'tree' ? [sel.id] : []);
@@ -871,9 +929,14 @@
       this.transform.addEventListener('change', () => { this._needsRender = true; });
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Alt') this._altHeld = true;
+        const tag = document.activeElement ? document.activeElement.tagName : '';
+        if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+          this._spaceHeld = true;
+        }
       });
       window.addEventListener('keyup', (e) => {
         if (e.key === 'Alt') this._altHeld = false;
+        if (e.code === 'Space') this._spaceHeld = false;
       });
 
       this.transform.addEventListener('dragging-changed', (e) => {
@@ -883,7 +946,34 @@
           this.api.pushUndo();
           const state = this.api.getState();
           const obj = this.transform.object;
-          if (obj && obj.userData.itemKind === 'terrain') {
+          if (obj && obj !== this.circEndProxy && this._hasMixedSelection(state) && this.api.captureGroupTransformOrigin) {
+            const groupOrigin = this.api.captureGroupTransformOrigin();
+            this.transformOrig = groupOrigin ? {
+              itemKind: 'group',
+              groupOrigin,
+              origPos: obj.position.clone()
+            } : null;
+          } else if (obj && obj.userData.itemKind === 'slab') {
+            const sl = (state.slabs || []).find(s => s.id === obj.userData.itemId);
+            this.transformOrig = sl ? {
+              itemKind: 'slab',
+              itemId: sl.id,
+              origPos: obj.position.clone(),
+              origPts: sl.pts.map(p => ({ x: p.x, y: p.y })),
+              origZTop: sl.zTop
+            } : null;
+          } else if (obj && obj.userData.itemKind === 'canopy') {
+            const cn = (state.canopies || []).find(c => c.id === obj.userData.itemId);
+            const info = cn ? window.GROUNDWORK_SITE_TOOLS.computeCanopyElevation(cn) : null;
+            this.transformOrig = (cn && info) ? {
+              itemKind: 'canopy',
+              itemId: cn.id,
+              origPos: obj.position.clone(),
+              origPts: cn.pts.map(p => ({ x: p.x, y: p.y })),
+              origZEave: info.zEave,
+              origAutoHeight: cn.autoHeight !== false
+            } : null;
+          } else if (obj && obj.userData.itemKind === 'terrain') {
             const mod = (state.terrainMods || []).find(m => m.id === obj.userData.itemId);
             const siteTools = window.GROUNDWORK_SITE_TOOLS;
             const ew = mod ? siteTools.computeTerrainModEarthwork(mod) : null;
@@ -972,6 +1062,45 @@
         const state = this.api.getState();
         const eng = window.GROUNDWORK_ENGINE;
         const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+        if (this.transformOrig.itemKind === 'group' && this.api.applyGroupTransform) {
+          const dx = grp.position.x - this.transformOrig.origPos.x;
+          const dy = -(grp.position.z - this.transformOrig.origPos.z);
+          const dz = grp.position.y - this.transformOrig.origPos.y;
+          this.api.applyGroupTransform(this.transformOrig.groupOrigin, dx, dy, 0, dz, {
+            silentUndo: true,
+            skip3DTransformSync: true,
+            sourceView: '3d',
+            adaptToHill: Math.abs(dz) < 0.05
+          });
+          return;
+        }
+
+        if (this.transformOrig.itemKind === 'slab') {
+          const dx = grp.position.x - this.transformOrig.origPos.x;
+          const dy = -(grp.position.z - this.transformOrig.origPos.z);
+          const dz = grp.position.y - this.transformOrig.origPos.y;
+          const pts = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
+          this.api.updateSlab(this.transformOrig.itemId, {
+            pts,
+            zTop: Math.round((this.transformOrig.origZTop + dz) * 100) / 100
+          }, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
+          return;
+        }
+
+        if (this.transformOrig.itemKind === 'canopy') {
+          const dx = grp.position.x - this.transformOrig.origPos.x;
+          const dy = -(grp.position.z - this.transformOrig.origPos.z);
+          const dz = grp.position.y - this.transformOrig.origPos.y;
+          const pts = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
+          const patch = { pts };
+          if (Math.abs(dz) > 0.02 || !this.transformOrig.origAutoHeight) {
+            patch.autoHeight = false;
+            patch.zEave = Math.round((this.transformOrig.origZEave + dz) * 100) / 100;
+          }
+          this.api.updateCanopy(this.transformOrig.itemId, patch, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
+          return;
+        }
 
         if (this.transformOrig.itemKind === 'tree') {
           const wp = this.fromThree(grp.position);
@@ -1153,12 +1282,141 @@
       const boxEl = document.getElementById('marquee3dBox');
       dom.addEventListener('contextmenu', (e) => e.preventDefault());
 
-      // Capture-phase: RMB Revit-style pivot orbit (non-jumping) & LMB Rhino Select/Window-Crossing Box
+      const applyRigidOrbitDelta = (pivot, yawDelta, pitchDelta) => {
+        const camOff = new THREE.Vector3().subVectors(this.camera.position, pivot);
+        const tgtOff = new THREE.Vector3().subVectors(this.orbit.target, pivot);
+        const viewDir = new THREE.Vector3().subVectors(this.orbit.target, this.camera.position).normalize();
+        const rightVec = new THREE.Vector3().crossVectors(viewDir, new THREE.Vector3(0, 1, 0));
+        if (rightVec.lengthSq() < 1e-6) rightVec.set(1, 0, 0);
+        else rightVec.normalize();
+        const curElev = Math.atan2(camOff.y, Math.max(0.1, Math.hypot(camOff.x, camOff.z)));
+        const maxUp = Math.min(Math.PI * 0.47, 1.46);
+        const minDown = 0.05;
+        const clampedNext = Math.max(minDown, Math.min(maxUp, curElev - pitchDelta));
+        const effPitch = curElev - clampedNext;
+        const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yawDelta);
+        const qPitch = new THREE.Quaternion().setFromAxisAngle(rightVec, effPitch);
+        const q = qYaw.multiply(qPitch);
+        this.camera.position.copy(pivot).add(camOff.applyQuaternion(q));
+        this.orbit.target.copy(pivot).add(tgtOff.applyQuaternion(q));
+        this.camera.lookAt(this.orbit.target);
+        this._needsRender = true;
+      };
+
+      const applyPanPixels = (dxPx, dyPx) => {
+        const dist = Math.max(6, this.camera.position.distanceTo(this.orbit.target));
+        const h = Math.max(100, dom.clientHeight || 500);
+        const fovRad = (this.camera.fov * Math.PI) / 180;
+        const worldPerPx = (2 * dist * Math.tan(fovRad * 0.5)) / h;
+        const rightVec = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+        const upVec = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+        const shift = new THREE.Vector3()
+          .addScaledVector(rightVec, -dxPx * worldPerPx)
+          .addScaledVector(upVec, dyPx * worldPerPx);
+        this.camera.position.add(shift);
+        this.orbit.target.add(shift);
+        this.camera.lookAt(this.orbit.target);
+        this._needsRender = true;
+      };
+
+      const applyDollyZoom = (scaleFactor) => {
+        const offset = new THREE.Vector3().subVectors(this.camera.position, this.orbit.target);
+        const curLen = offset.length();
+        const nextLen = Math.max(4, Math.min(680, curLen * scaleFactor));
+        offset.setLength(nextLen);
+        this.camera.position.copy(this.orbit.target).add(offset);
+        this.camera.lookAt(this.orbit.target);
+        this._needsRender = true;
+      };
+
+      // Capture-phase Touchpad / Trackpad gesture handler: Pinch zooms, 2-finger swipes orbit (Shift+swipe pans)
+      dom.addEventListener('wheel', (e) => {
+        if (this.isTransforming) return;
+        const state = this.api.getState();
+        const imode = (state && state.inputMode) || 'auto';
+        if (e.ctrlKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          const dy = Math.max(-90, Math.min(90, e.deltaY));
+          applyDollyZoom(Math.exp(dy * 0.0085));
+          return;
+        }
+        const isTrackpad = imode === 'trackpad' || (
+          imode === 'auto' &&
+          e.deltaMode === 0 &&
+          (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48))
+        );
+        if (isTrackpad) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.shiftKey) {
+            applyPanPixels(-e.deltaX, -e.deltaY);
+          } else {
+            const pivot = (this._selectionPivot || this.orbit.target).clone();
+            applyRigidOrbitDelta(pivot, -e.deltaX * 0.0055, -e.deltaY * 0.0055);
+          }
+        }
+      }, { capture: true, passive: false });
+
+      // Native 2-finger touchscreen support (pinch zoom + 2-finger orbit)
+      dom.addEventListener('touchstart', (e) => {
+        if (e.touches && e.touches.length === 2) {
+          e.preventDefault();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          this._touchNav = {
+            dist: Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)),
+            mx: (t0.clientX + t1.clientX) * 0.5,
+            my: (t0.clientY + t1.clientY) * 0.5
+          };
+          this.orbit.enabled = false;
+        }
+      }, { capture: true, passive: false });
+
+      dom.addEventListener('touchmove', (e) => {
+        if (this._touchNav && e.touches && e.touches.length === 2) {
+          e.preventDefault();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+          const mx = (t0.clientX + t1.clientX) * 0.5;
+          const my = (t0.clientY + t1.clientY) * 0.5;
+          const dmx = mx - this._touchNav.mx;
+          const dmy = my - this._touchNav.my;
+          const scale = this._touchNav.dist / dist;
+          if (Math.abs(scale - 1) > 0.004) applyDollyZoom(scale);
+          if (Math.hypot(dmx, dmy) > 0.5) {
+            const pivot = (this._selectionPivot || this.orbit.target).clone();
+            applyRigidOrbitDelta(pivot, -dmx * 0.006, -dmy * 0.006);
+          }
+          this._touchNav.dist = dist;
+          this._touchNav.mx = mx;
+          this._touchNav.my = my;
+        }
+      }, { capture: true, passive: false });
+
+      dom.addEventListener('touchend', () => {
+        if (this._touchNav) {
+          this._touchNav = null;
+          this.orbit.enabled = true;
+        }
+      }, { capture: true });
+
+      // Capture-phase: RMB/Alt+LMB Revit-style pivot orbit, Space+LMB/Shift+RMB pan, & LMB Rhino Select/Box
       dom.addEventListener('pointerdown', (e) => {
         const state = this.api.getState();
-        if (e.button === 2 && this._selectionPivot && !this.isTransforming && !this.transform.axis) {
+        if (
+          !this.isTransforming &&
+          !this.transform.axis &&
+          ((e.button === 0 && this._spaceHeld) || (e.button === 2 && e.shiftKey))
+        ) {
           e.stopPropagation();
-          const pivot = this._selectionPivot.clone();
+          this._panDrag = { lastX: e.clientX, lastY: e.clientY };
+          this.orbit.enabled = false;
+          return;
+        }
+        const wantPivotOrbit = (e.button === 2 && !e.shiftKey && this._selectionPivot) || (e.button === 0 && e.altKey);
+        if (wantPivotOrbit && !this.isTransforming && !this.transform.axis) {
+          e.stopPropagation();
+          const pivot = (this._selectionPivot || this.orbit.target).clone();
           const camOff = new THREE.Vector3().subVectors(this.camera.position, pivot);
           const tgtOff = new THREE.Vector3().subVectors(this.orbit.target, pivot);
           const viewDir = new THREE.Vector3().subVectors(this.orbit.target, this.camera.position).normalize();
@@ -1178,6 +1436,8 @@
         }
         if (
           e.button === 0 &&
+          !e.altKey &&
+          !this._spaceHeld &&
           !this.isTransforming &&
           !this.transform.axis &&
           state.tool === 'select'
@@ -1196,6 +1456,13 @@
       }, { capture: true });
 
       dom.addEventListener('pointermove', (e) => {
+        if (this._panDrag) {
+          e.stopPropagation();
+          applyPanPixels(e.clientX - this._panDrag.lastX, e.clientY - this._panDrag.lastY);
+          this._panDrag.lastX = e.clientX;
+          this._panDrag.lastY = e.clientY;
+          return;
+        }
         if (this._rmbOrbit) {
           e.stopPropagation();
           const dx = e.clientX - this._rmbOrbit.startX;
@@ -1244,6 +1511,12 @@
       }, { capture: true });
 
       dom.addEventListener('pointerup', (e) => {
+        if (this._panDrag) {
+          this._panDrag = null;
+          this.orbit.enabled = true;
+          e.stopPropagation();
+          return;
+        }
         if (this._rmbOrbit) {
           this._rmbOrbit = null;
           this.orbit.enabled = true;
@@ -1291,7 +1564,8 @@
           this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
           this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
           this.raycaster.setFromCamera(this.pointerNDC, this.camera);
-          const hitsT = this.raycaster.intersectObject(this.terrainMesh, false);
+          const treeSurfaces = [this.terrainMesh, ...(this.slabPickers || [])];
+          const hitsT = this.raycaster.intersectObjects(treeSurfaces, false);
           if (hitsT.length > 0) {
             const wp = this.fromThree(hitsT[0].point);
             this.api.addPlacedTree({
@@ -1317,7 +1591,7 @@
           return;
         }
 
-        // Raycast volumes, circulations, terrain pads, and placed trees (NO camera focus jump!)
+        // Raycast volumes, circulations, slabs, canopies, terrain pads, and placed trees (NO camera focus jump!)
         const rect = dom.getBoundingClientRect();
         this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -1329,6 +1603,8 @@
           else if (grp.userData.boxMesh) meshes.push(grp.userData.boxMesh);
         }
         if (this.circPickers.length) meshes.push(...this.circPickers);
+        if (this.slabPickers.length) meshes.push(...this.slabPickers);
+        if (this.canopyPickers.length) meshes.push(...this.canopyPickers);
         if (this.terrainModPickers.length) meshes.push(...this.terrainModPickers);
         if (this.placedTreePickers.length) meshes.push(...this.placedTreePickers);
 
@@ -1344,15 +1620,13 @@
             this.activeCircLiftEnd = { circId: obj.userData.itemId, end: obj.userData.end };
             this.api.selectItem('circulation', obj.userData.itemId);
             this.syncFromState();
-          } else if (obj.userData.itemKind === 'circulation') {
+          } else if (['circulation', 'terrain', 'slab', 'canopy', 'tree'].includes(obj.userData.itemKind)) {
             this.activeCircLiftEnd = null;
-            this.api.selectItem('circulation', obj.userData.itemId);
-          } else if (obj.userData.itemKind === 'terrain') {
-            this.activeCircLiftEnd = null;
-            this.api.selectItem('terrain', obj.userData.itemId);
-          } else if (obj.userData.itemKind === 'tree') {
-            this.activeCircLiftEnd = null;
-            this.api.selectItem('tree', obj.userData.itemId);
+            if (e.shiftKey && this.api.toggleSelectItem) {
+              this.api.toggleSelectItem(obj.userData.itemKind, obj.userData.itemId);
+            } else {
+              this.api.selectItem(obj.userData.itemKind, obj.userData.itemId);
+            }
           }
         } else if (!e.shiftKey) {
           this.activeCircLiftEnd = null;
@@ -1407,6 +1681,8 @@
       this.plotBuildingsGroup.visible = state.layers.buildings && !!state.layers.plotBuildings;
       this.treesGroup.visible = state.layers.trees;
       this.placedTreesGroup.visible = state.layers.trees !== false;
+      this.slabsGroup.visible = state.layers.slabs !== false;
+      this.canopiesGroup.visible = state.layers.canopies !== false;
       this.earthworkGroup.visible = state.layers.cutFill;
       this.rainGroup.visible = !!state.layers.rainwater;
       this.waterSystemGroup.visible = state.layers.waterSystem !== false || !!state.layers.rainwater || state.tool === 'water';
@@ -1447,9 +1723,10 @@
         const cat = prog.getSpaceStyle(vol);
         const isSelected = state.selectedIds.includes(vol.id);
 
-        const isTransparent = state.layers.transparentBubbles !== false;
+        const objOp = this._getObjOpacity(state);
+        const isFullOpaque = objOp >= 0.995;
         let grp = this.volumeGroups.get(vol.id);
-        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}|${isTransparent ? 1 : 0}`;
+        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}|${objOp.toFixed(2)}`;
         if (!grp) {
           grp = new THREE.Group();
           grp.userData.volId = vol.id;
@@ -1469,8 +1746,8 @@
             color: new THREE.Color(cat.color),
             roughness: 0.72,
             metalness: 0.04,
-            transparent: isTransparent,
-            opacity: isTransparent ? (isSelected ? 0.88 : 0.74) : 1.0,
+            transparent: !isFullOpaque,
+            opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSelected ? objOp + 0.10 : objOp),
             depthWrite: true,
             clippingPlanes: this.activeClipPlanes
           });
@@ -1497,8 +1774,8 @@
               color: roofColor,
               roughness: 0.78,
               metalness: 0.05,
-              transparent: isTransparent,
-              opacity: isTransparent ? (isSelected ? 0.94 : 0.86) : 1.0,
+              transparent: !isFullOpaque,
+              opacity: isFullOpaque ? 1.0 : Math.min(0.98, objOp + 0.12),
               depthWrite: true,
               clippingPlanes: this.activeClipPlanes
             });
@@ -1551,9 +1828,11 @@
         }
       }
 
-      // 3b. Rebuild Terrain Pads + Retaining Walls, Ramps/Stairs, and Placed Trees
+      // 3b. Rebuild Terrain Pads + Retaining Walls, Ramps/Stairs, Cantilever Slabs, Canopies, and Placed Trees
       const modTargets = this._rebuildTerrainModMeshes(state, isDark, opts);
       const circTargets = this._rebuildCirculationMeshes(state, isDark, opts);
+      const slabTargets = this._rebuildSlabMeshes(state, isDark, opts);
+      const canopyTargets = this._rebuildCanopyMeshes(state, isDark, opts);
       const treeTargets = this._rebuildPlacedTreeMeshes(state, isDark, opts);
 
       if (
@@ -1563,7 +1842,7 @@
         this.activeCircLiftEnd = null;
       }
 
-      // Attach TransformControls to primary selected volume, circulation (or endpoint lift pin), tree, or terrain pad
+      // Attach TransformControls to primary selected volume, slab, canopy, circulation (or endpoint lift pin), tree, or terrain pad
       if (!this.isTransforming) {
         if (state.selectedIds.length > 0 && state.tool === 'select') {
           const targetGrp = this.volumeGroups.get(state.selectedIds[0]);
@@ -1572,6 +1851,18 @@
             if (this.transform.object !== targetGrp) this.transform.attach(targetGrp);
           } else {
             this.transform.detach();
+          }
+        } else if (state.selectedItem && state.selectedItem.kind === 'slab' && slabTargets.has(state.selectedItem.id)) {
+          const slGrp = slabTargets.get(state.selectedItem.id);
+          if (!(opts.skip3DTransformSync && this.transform.object === slGrp)) {
+            this.transform.showX = true; this.transform.showY = true; this.transform.showZ = true;
+            if (this.transform.object !== slGrp) this.transform.attach(slGrp);
+          }
+        } else if (state.selectedItem && state.selectedItem.kind === 'canopy' && canopyTargets.has(state.selectedItem.id)) {
+          const cnGrp = canopyTargets.get(state.selectedItem.id);
+          if (!(opts.skip3DTransformSync && this.transform.object === cnGrp)) {
+            this.transform.showX = true; this.transform.showY = true; this.transform.showZ = true;
+            if (this.transform.object !== cnGrp) this.transform.attach(cnGrp);
           }
         } else if (state.selectedItem && state.selectedItem.kind === 'terrain' && modTargets.has(state.selectedItem.id)) {
           const tGrp = modTargets.get(state.selectedItem.id);
@@ -1616,16 +1907,17 @@
       const hintEl = document.getElementById('vp3dOrbitHint');
       if (hintEl) {
         if (!selInfo) {
-          hintEl.textContent = 'RMB Orbit · MMB Pan · LMB Select / Box';
+          hintEl.textContent = 'RMB / 2-Finger Orbit · MMB / Shift+Swipe Pan · Pinch Zoom';
         } else if (selInfo.count === 1 && selInfo.primaryLabel) {
-          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.primaryLabel} · MMB Pan · LMB Box`;
+          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.primaryLabel} · 2F Orbit · Space Pan`;
         } else {
-          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.count} selected · MMB Pan`;
+          hintEl.textContent = `RMB Orbit Pivot: ${selInfo.count} selected · 2F Orbit`;
         }
       }
 
-      // 4. Rebuild Cut & Fill Soil Meshes + Clipping Caps + Rainwater + Water System + Sun Dome
+      // 4. Rebuild Cut & Fill Soil Meshes + Lifted Mass Posts + Clipping Caps + Rainwater + Water System + Sun Dome
       this._rebuildEarthworkMeshes(state);
+      this._rebuildVolumeSupportPosts(state, isDark);
       this._rebuildClipCaps(state, isDark);
       this._rebuildRainwaterMeshes(state, isDark);
       this._rebuildWaterSystemMeshes(state, isDark, opts);
@@ -1645,8 +1937,9 @@
       const fillHex = (this.api.getLayerColor && this.api.getLayerColor('fill')) || '#c9a252';
       const on = !!state.layers.cutFill;
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
       const sig = on
-        ? `${tVer}|${state.useGross}|${state.renderMode || 'presentation'}|${cutHex}|${fillHex}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)}`).join(';')}`
+        ? `${tVer}|${ewVer}|${state.useGross}|${state.renderMode || 'presentation'}|${cutHex}|${fillHex}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.foundationMode || 'fill'}`).join(';')}`
         : 'off';
       if (this._ewSig === sig) return;
       this._ewSig = sig;
@@ -1674,6 +1967,9 @@
 
         for (let iy = 0; iy < ew.ny; iy++) {
           for (let ix = 0; ix < ew.nx; ix++) {
+            const mask = ew.cellMask ? ew.cellMask[iy * ew.nx + ix] : 0;
+            if (mask === 2) continue;
+
             const i00 = iy * stride + ix;
             const i10 = i00 + 1;
             const i01 = i00 + stride;
@@ -1706,9 +2002,9 @@
               if (iy === ew.ny - 1) pushQuad(cutPos, x01, zB, z01, x01, t01, z01, x11, t11, z11, x11, zB, z11);
             }
 
-            // Fill cell (ground below zBase)
+            // Fill cell (ground below zBase — suppressed for structural posts & slab-supported masses)
             const minD = Math.min(gz00 - zB, gz10 - zB, gz11 - zB, gz01 - zB);
-            if (minD < -0.03) {
+            if (mask === 0 && minD < -0.03) {
               const b00 = Math.min(zB, gz00);
               const b10 = Math.min(zB, gz10);
               const b11 = Math.min(zB, gz11);
@@ -1757,6 +2053,80 @@
           clippingPlanes: this.activeClipPlanes
         });
         this.earthworkGroup.add(new THREE.Mesh(gFill, mFill));
+      }
+    }
+
+    _rebuildVolumeSupportPosts(state, isDark) {
+      const eng = window.GROUNDWORK_ENGINE;
+      const lifted = (state.volumes || []).filter(v => v.foundationMode === 'posts');
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
+      const sig = lifted.length
+        ? `${isDark}|${tVer}|${ewVer}|${state.useGross}|${lifted.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.postSpacing || 3.5}`).join(';')}`
+        : 'none';
+      if (this._postsSig === sig) return;
+      this._postsSig = sig;
+      this._disposeGroup(this.volumePostsGroup);
+      if (!lifted.length) return;
+
+      const postMat = new THREE.MeshStandardMaterial({
+        color: isDark ? 0x8f887d : 0x565047,
+        roughness: 0.72,
+        metalness: 0.18,
+        clippingPlanes: this.activeClipPlanes
+      });
+      const footingMat = new THREE.MeshStandardMaterial({
+        color: isDark ? 0x676158 : 0x7d7669,
+        roughness: 0.9,
+        clippingPlanes: this.activeClipPlanes
+      });
+
+      for (const vol of lifted) {
+        const dims = eng.getEffectiveDims(vol, state.useGross);
+        const hw = Math.max(0.4, dims.w * 0.5 - 0.35);
+        const hd = Math.max(0.4, dims.d * 0.5 - 0.35);
+        const sp = Math.max(1.8, Math.min(8.0, Number(vol.postSpacing) || 3.5));
+        const nx = Math.max(2, Math.round((hw * 2) / sp) + 1);
+        const ny = Math.max(2, Math.round((hd * 2) / sp) + 1);
+        const c = Math.cos(vol.rot || 0);
+        const s = Math.sin(vol.rot || 0);
+
+        // Under-floor structural bearer plinth frame
+        const bearerG = new THREE.BoxGeometry(dims.w - 0.12, 0.24, dims.d - 0.12);
+        const bearerM = new THREE.Mesh(bearerG, postMat);
+        bearerM.position.set(vol.x, vol.zBase - 0.12 - this.zDatum, -vol.y);
+        bearerM.rotation.y = vol.rot || 0;
+        bearerM.castShadow = true;
+        bearerM.receiveShadow = true;
+        this.volumePostsGroup.add(bearerM);
+
+        // Grid of structural columns down to live terrain / pad / slab surface
+        for (let iy = 0; iy < ny; iy++) {
+          const lv = -hd + (2 * hd) * (iy / (ny - 1));
+          for (let ix = 0; ix < nx; ix++) {
+            const lu = -hw + (2 * hw) * (ix / (nx - 1));
+            const wx = vol.x + lu * c - lv * s;
+            const wy = vol.y + lu * s + lv * c;
+            const supZ = eng.getSupportSurfaceZ
+              ? eng.getSupportSurfaceZ(wx, wy, { maxZ: vol.zBase + 0.05 })
+              : eng.getGroundZ(wx, wy);
+            const hCol = vol.zBase - 0.20 - supZ;
+            if (hCol <= 0.12) continue;
+            const colG = new THREE.BoxGeometry(0.28, hCol + 0.25, 0.28);
+            const colM = new THREE.Mesh(colG, postMat);
+            colM.position.set(wx, supZ + (hCol - 0.05) * 0.5 - this.zDatum, -wy);
+            colM.rotation.y = vol.rot || 0;
+            colM.castShadow = true;
+            colM.receiveShadow = true;
+            this.volumePostsGroup.add(colM);
+
+            const footG = new THREE.BoxGeometry(0.62, 0.22, 0.62);
+            const footM = new THREE.Mesh(footG, footingMat);
+            footM.position.set(wx, supZ + 0.04 - this.zDatum, -wy);
+            footM.rotation.y = vol.rot || 0;
+            this.volumePostsGroup.add(footM);
+          }
+        }
       }
     }
 
@@ -2122,6 +2492,13 @@
           targets.push({ id: m.id, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot, zBase: padZ, zTop: padZ });
         }
       }
+      for (const sl of (state.slabs || [])) {
+        if (dragIds.has(sl.id)) continue;
+        if (sl.pts && sl.pts.length >= 3) {
+          const obb = siteTools.getTerrainModOBB(sl);
+          targets.push({ id: sl.id, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot, zBase: sl.zTop - (sl.thickness || 0.35), zTop: sl.zTop });
+        }
+      }
 
       let bestU = null;
       let bestV = null;
@@ -2255,7 +2632,7 @@
         [0, 4], [1, 5], [2, 6], [3, 7]
       ];
       const tmp = new THREE.Vector3();
-      const hits = { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [] };
+      const hits = { volumes: [], terrain: [], circulation: [], slab: [], canopy: [], tree: [], waterway: [], waternode: [] };
       const testProjectedPts = (pts3, edgePairs) => {
         if (!pts3 || !pts3.length) return false;
         const proj = pts3.map(p3 => {
@@ -2313,6 +2690,21 @@
         const pts3 = cc.map(p => new THREE.Vector3(p.x, zm - this.zDatum, -p.y));
         const cEdges = cc.map((_, i) => [i, (i + 1) % cc.length]);
         if (testProjectedPts(pts3, cEdges)) hits.circulation.push(circ.id);
+      }
+
+      for (const sl of (state.slabs || [])) {
+        if (!sl.pts || sl.pts.length < 3) continue;
+        const pts3 = sl.pts.map(p => new THREE.Vector3(p.x, sl.zTop - this.zDatum, -p.y));
+        const slEdges = sl.pts.map((_, i) => [i, (i + 1) % sl.pts.length]);
+        if (testProjectedPts(pts3, slEdges)) hits.slab.push(sl.id);
+      }
+
+      for (const cn of (state.canopies || [])) {
+        if (!cn.pts || cn.pts.length < 3) continue;
+        const info = siteTools.computeCanopyElevation(cn);
+        const pts3 = cn.pts.map(p => new THREE.Vector3(p.x, info.zEave - this.zDatum, -p.y));
+        const cnEdges = cn.pts.map((_, i) => [i, (i + 1) % cn.pts.length]);
+        if (testProjectedPts(pts3, cnEdges)) hits.canopy.push(cn.id);
       }
 
       for (const tr of (state.placedTrees || [])) {
@@ -2508,11 +2900,13 @@
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const selId = state.selectedItem && state.selectedItem.kind === 'circulation' ? state.selectedItem.id : '';
       const msC = (state.multiSelected && state.multiSelected.circulation ? state.multiSelected.circulation : []).join(',');
-      const isTransparent = state.layers.transparentBubbles !== false;
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
       const liftKey = this.activeCircLiftEnd ? `${this.activeCircLiftEnd.circId}:${this.activeCircLiftEnd.end}` : '';
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
       const volKey = state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)}`).join(';');
-      const circSig = `${isDark}|${tVer}|${state.useGross}|${isTransparent ? 1 : 0}|${selId}|${msC}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
+      const circSig = `${isDark}|${tVer}|${ewVer}|${state.useGross}|${objOp.toFixed(2)}|${selId}|${msC}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
       if (this._circSig === circSig && !opts.skip3DTransformSync) {
         return this._lastCircTargets;
       }
@@ -2565,8 +2959,8 @@
           color: slabCol,
           roughness: 0.78,
           metalness: 0.05,
-          transparent: isTransparent,
-          opacity: isTransparent ? (isSel ? 0.92 : 0.78) : 1.0,
+          transparent: !isFullOpaque,
+          opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSel ? objOp + 0.12 : objOp),
           depthWrite: true,
           side: THREE.DoubleSide,
           clippingPlanes: this.activeClipPlanes
@@ -2796,8 +3190,9 @@
       const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
       const bldgHex = (this.api.getLayerColor && this.api.getLayerColor('buildings')) || (isDark ? '#3d3b36' : '#c9c2b4');
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const objOp = this._getObjOpacity(state);
       const sig = enabled
-        ? `${plane.id}:${(plane.cx || 0).toFixed(2)}:${(plane.cy || 0).toFixed(2)}:${(plane.angleDeg || 0).toFixed(2)}|${tVer}|${state.useGross}|${state.layers.buildings}|${state.layers.plotBuildings}|${state.layers.transparentBubbles !== false}|${wallHex}|${bldgHex}|${isDark}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${v.floors},${v.floorHeight},${(v.rot || 0).toFixed(3)},${v.roofType || ''},${v.roofAngle || ''},${v.color || ''}`).join(';')}|${(state.terrainMods || []).map(m => `${m.id}:${m.wallAlign}:${m.wallThickness}:${m.targetZ}:${m.deltaZ || 0}:${m.retainingWalls !== false}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}|${(state.circulations || []).map(c => `${c.id}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0}`).join(';')}`
+        ? `${plane.id}:${(plane.cx || 0).toFixed(2)}:${(plane.cy || 0).toFixed(2)}:${(plane.angleDeg || 0).toFixed(2)}|${tVer}|${state.useGross}|${state.layers.buildings}|${state.layers.plotBuildings}|${objOp.toFixed(2)}|${wallHex}|${bldgHex}|${isDark}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${v.floors},${v.floorHeight},${(v.rot || 0).toFixed(3)},${v.roofType || ''},${v.roofAngle || ''},${v.color || ''}`).join(';')}|${(state.terrainMods || []).map(m => `${m.id}:${m.wallAlign}:${m.wallThickness}:${m.targetZ}:${m.deltaZ || 0}:${m.retainingWalls !== false}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}|${(state.circulations || []).map(c => `${c.id}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0}`).join(';')}|${(state.slabs || []).map(s => `${s.id}:${s.zTop}:${s.thickness}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`
         : 'off';
 
       if (this._clipCapSig === sig) return;
@@ -2882,7 +3277,7 @@
       }
 
       // 2. Cut Space Volumes (including pitched roof profile)
-      const volOpaque = state.layers.transparentBubbles === false;
+      const volOpaque = objOp >= 0.995;
       for (const vol of state.volumes) {
         const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross);
         if (!sl || sl.kind !== 'cut') continue;
@@ -2892,7 +3287,21 @@
         const poly = [{ s: sl.sMin, z: sl.zBase }, { s: sl.sMax, z: sl.zBase }, ...topPts.slice().reverse()];
         const cat = prog.getSpaceStyle(vol);
         const capCol = new THREE.Color(cat.color).lerp(new THREE.Color(isDark ? 0xffffff : 0x22201d), 0.14);
-        addCap(poly, capCol, volOpaque ? 1.0 : 0.90, 0.04, isDark ? '#ece8df' : '#1b1a17');
+        addCap(poly, capCol, volOpaque ? 1.0 : Math.max(0.45, objOp), 0.04, isDark ? '#ece8df' : '#1b1a17');
+      }
+
+      // 2b. Cut Cantilever Slabs
+      for (const slab of (state.slabs || [])) {
+        const sls = siteTools.sliceSlabWithPlane ? siteTools.sliceSlabWithPlane(slab, plane) : null;
+        if (!sls || sls.kind !== 'cut') continue;
+        for (const sp of sls.spans) {
+          addCap([
+            { s: sp.sMin, z: sls.zBot },
+            { s: sp.sMax, z: sls.zBot },
+            { s: sp.sMax, z: sls.zTop },
+            { s: sp.sMin, z: sls.zTop }
+          ], slab.color || '#b8afa2', volOpaque ? 1.0 : Math.max(0.5, objOp), 0.045, isDark ? '#ece8df' : '#22201d');
+        }
       }
 
       // 3. Cut Pad Retaining Walls
@@ -3140,12 +3549,391 @@
       }
     }
 
+    _rebuildSlabMeshes(state, isDark, opts = {}) {
+      const list = state.slabs || [];
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const selId = state.selectedItem && state.selectedItem.kind === 'slab' ? state.selectedItem.id : '';
+      const msS = (state.multiSelected && state.multiSelected.slab ? state.multiSelected.slab : []).join(',');
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const sig = `${isDark}|${tVer}|${objOp.toFixed(2)}|${selId}|${msS}|${list.map(s => `${s.id}:${s.zTop}:${s.thickness}:${s.supportMode}:${s.railing !== false}:${s.color}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      if (this._slabSig === sig && !opts.skip3DTransformSync) {
+        return this._lastSlabTargets;
+      }
+      this._slabSig = sig;
+      this.slabPickers = [];
+      const targetMap = new Map();
+      const seenIds = new Set();
+
+      for (const slab of list) {
+        if (!slab.pts || slab.pts.length < 3) continue;
+        seenIds.add(slab.id);
+        const st = siteTools.getPolygonStats(slab.pts);
+        const isSel = selId === slab.id || !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('slab', slab.id));
+        const thick = Math.max(0.15, Number(slab.thickness) || 0.35);
+
+        let grp = this.slabGroups.get(slab.id);
+        if (!grp) {
+          grp = new THREE.Group();
+          grp.userData.itemKind = 'slab';
+          grp.userData.itemId = slab.id;
+          this.slabsGroup.add(grp);
+          this.slabGroups.set(slab.id, grp);
+        }
+        while (grp.children.length) {
+          const ch = grp.children.pop();
+          ch.traverse(obj => {
+            if (obj.geometry) obj.geometry.dispose();
+            if (obj.material) obj.material.dispose();
+          });
+        }
+        const isHeld = !!(opts.skip3DTransformSync && this.transform.object === grp);
+        if (!isHeld) {
+          grp.position.set(st.cx, slab.zTop - this.zDatum, -st.cy);
+        }
+        const visualSub = new THREE.Group();
+        if (isHeld) {
+          visualSub.position.set(st.cx - grp.position.x, (slab.zTop - this.zDatum) - grp.position.y, (-st.cy) - grp.position.z);
+        }
+        grp.add(visualSub);
+
+        try {
+          const shape = new THREE.Shape();
+          slab.pts.forEach((p, idx) => {
+            const lx = p.x - st.cx;
+            const ly = p.y - st.cy;
+            if (idx === 0) shape.moveTo(lx, ly);
+            else shape.lineTo(lx, ly);
+          });
+          shape.closePath();
+          const deckGeom = new THREE.ExtrudeGeometry(shape, { depth: thick, bevelEnabled: false });
+          deckGeom.rotateX(-Math.PI * 0.5);
+          deckGeom.translate(0, -thick, 0);
+          const deckMat = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(slab.color || '#c4bcb0'),
+            roughness: 0.76,
+            metalness: 0.06,
+            transparent: !isFullOpaque,
+            opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSel ? objOp + 0.14 : objOp + 0.06),
+            depthWrite: true,
+            clippingPlanes: this.activeClipPlanes
+          });
+          const deckMesh = new THREE.Mesh(deckGeom, deckMat);
+          deckMesh.castShadow = true;
+          deckMesh.receiveShadow = true;
+          deckMesh.userData = { itemKind: 'slab', itemId: slab.id };
+          visualSub.add(deckMesh);
+          this.slabPickers.push(deckMesh);
+
+          const edgeMat = new THREE.LineBasicMaterial({
+            color: isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xaca496 : 0x454038),
+            clippingPlanes: this.activeClipPlanes
+          });
+          visualSub.add(new THREE.LineSegments(new THREE.EdgesGeometry(deckGeom, 18), edgeMat));
+
+          // Structural support system beneath slab (columns / wall-core / cantilever anchor core)
+          const supMat = new THREE.MeshStandardMaterial({
+            color: isDark ? 0x6f695f : 0x7e7669,
+            roughness: 0.85,
+            metalness: 0.08,
+            clippingPlanes: this.activeClipPlanes
+          });
+          const zBot = slab.zTop - thick;
+          if (slab.supportMode === 'columns') {
+            for (const p of slab.pts) {
+              const ix = st.cx + (p.x - st.cx) * 0.84;
+              const iy = st.cy + (p.y - st.cy) * 0.84;
+              const gz = eng.getPadGroundZ ? eng.getPadGroundZ(ix, iy) : eng.getGroundZ(ix, iy);
+              const hCol = zBot - gz;
+              if (hCol > 0.15) {
+                const cGeom = new THREE.BoxGeometry(0.32, hCol + 0.25, 0.32);
+                const cMesh = new THREE.Mesh(cGeom, supMat);
+                cMesh.position.set(ix - st.cx, -(thick + hCol * 0.5), -(iy - st.cy));
+                cMesh.castShadow = true;
+                cMesh.receiveShadow = true;
+                cMesh.userData = { itemKind: 'slab', itemId: slab.id };
+                visualSub.add(cMesh);
+                this.slabPickers.push(cMesh);
+              }
+            }
+          } else {
+            // Cantilever anchor core (offset slightly uphill) or central wall-core
+            const obb = siteTools.getTerrainModOBB(slab);
+            let coreX = st.cx, coreY = st.cy;
+            if (slab.supportMode === 'cantilever') {
+              let bestZ = -Infinity;
+              for (const p of slab.pts) {
+                const gz = eng.getPadGroundZ ? eng.getPadGroundZ(p.x, p.y) : eng.getGroundZ(p.x, p.y);
+                if (gz > bestZ) { bestZ = gz; coreX = st.cx + (p.x - st.cx) * 0.42; coreY = st.cy + (p.y - st.cy) * 0.42; }
+              }
+            }
+            const coreGZ = eng.getPadGroundZ ? eng.getPadGroundZ(coreX, coreY) : eng.getGroundZ(coreX, coreY);
+            const hCore = zBot - coreGZ;
+            if (hCore > 0.15) {
+              const cw = Math.max(0.8, Math.min(obb.w * (slab.supportMode === 'wall-core' ? 0.62 : 0.36), 4.5));
+              const cd = Math.max(0.45, Math.min(obb.d * (slab.supportMode === 'wall-core' ? 0.50 : 0.32), 3.6));
+              const coreG = new THREE.BoxGeometry(cw, hCore + 0.35, cd);
+              const coreM = new THREE.Mesh(coreG, supMat);
+              coreM.position.set(coreX - st.cx, -(thick + hCore * 0.5), -(coreY - st.cy));
+              coreM.rotation.y = obb.rot || 0;
+              coreM.castShadow = true;
+              coreM.receiveShadow = true;
+              coreM.userData = { itemKind: 'slab', itemId: slab.id };
+              visualSub.add(coreM);
+              this.slabPickers.push(coreM);
+            }
+          }
+
+          // Perimeter guardrail where drop > 0.55m
+          if (slab.railing !== false) {
+            const railPts = [];
+            const postPts = [];
+            for (let i = 0; i < slab.pts.length; i++) {
+              const a = slab.pts[i], b = slab.pts[(i + 1) % slab.pts.length];
+              const mX = (a.x + b.x) * 0.5, mY = (a.y + b.y) * 0.5;
+              const gzM = eng.getPadGroundZ ? eng.getPadGroundZ(mX, mY) : eng.getGroundZ(mX, mY);
+              if (slab.zTop - gzM > 0.55) {
+                const pA = new THREE.Vector3(a.x - st.cx, 1.05, -(a.y - st.cy));
+                const pB = new THREE.Vector3(b.x - st.cx, 1.05, -(b.y - st.cy));
+                railPts.push(pA, pB);
+                postPts.push(
+                  new THREE.Vector3(a.x - st.cx, 0, -(a.y - st.cy)),
+                  pA.clone(),
+                  new THREE.Vector3(b.x - st.cx, 0, -(b.y - st.cy)),
+                  pB.clone()
+                );
+              }
+            }
+            if (railPts.length) {
+              visualSub.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(railPts), edgeMat));
+              visualSub.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(postPts), edgeMat));
+            }
+          }
+        } catch (_) {}
+
+        targetMap.set(slab.id, grp);
+      }
+
+      for (const [id, grp] of this.slabGroups.entries()) {
+        if (!seenIds.has(id)) {
+          if (this.transform.object === grp) this.transform.detach();
+          this._disposeGroup(grp);
+          this.slabsGroup.remove(grp);
+          this.slabGroups.delete(id);
+        }
+      }
+      this._lastSlabTargets = targetMap;
+      return targetMap;
+    }
+
+    _rebuildCanopyMeshes(state, isDark, opts = {}) {
+      const list = state.canopies || [];
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const selId = state.selectedItem && state.selectedItem.kind === 'canopy' ? state.selectedItem.id : '';
+      const msC = (state.multiSelected && state.multiSelected.canopy ? state.multiSelected.canopy : []).join(',');
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
+      const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
+      const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
+      const sig = `${isDark}|${tVer}|${ewVer}|${objOp.toFixed(2)}|${selId}|${msC}|${list.map(c => `${c.id}:${c.autoHeight !== false}:${c.clearHeight}:${c.zEave}:${c.roofType}:${c.pitchDeg}:${c.dirDeg}:${c.style}:${c.hasPosts !== false}:${c.color}:${(c.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      if (this._canopySig === sig && !opts.skip3DTransformSync) {
+        return this._lastCanopyTargets;
+      }
+      this._canopySig = sig;
+      this.canopyPickers = [];
+      const targetMap = new Map();
+      const seenIds = new Set();
+
+      for (const cn of list) {
+        if (!cn.pts || cn.pts.length < 3) continue;
+        seenIds.add(cn.id);
+        const info = siteTools.computeCanopyElevation(cn);
+        const obb = info.obb;
+        const isSel = selId === cn.id || !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('canopy', cn.id));
+
+        let grp = this.canopyGroups.get(cn.id);
+        if (!grp) {
+          grp = new THREE.Group();
+          grp.userData.itemKind = 'canopy';
+          grp.userData.itemId = cn.id;
+          this.canopiesGroup.add(grp);
+          this.canopyGroups.set(cn.id, grp);
+        }
+        while (grp.children.length) {
+          const ch = grp.children.pop();
+          ch.traverse(obj => {
+            if (obj.geometry) obj.geometry.dispose();
+            if (obj.material) obj.material.dispose();
+          });
+        }
+        const isHeld = !!(opts.skip3DTransformSync && this.transform.object === grp);
+        if (!isHeld) {
+          grp.position.set(obb.cx, info.zEave - this.zDatum, -obb.cy);
+        }
+        const visualSub = new THREE.Group();
+        if (isHeld) {
+          visualSub.position.set(obb.cx - grp.position.x, (info.zEave - this.zDatum) - grp.position.y, (-obb.cy) - grp.position.z);
+        }
+        grp.add(visualSub);
+
+        const cRot = Math.cos(obb.rot || 0);
+        const sRot = Math.sin(obb.rot || 0);
+        const riseAtWorld = (wx, wy) => {
+          if (cn.roofType === 'flat' || info.rise <= 0.01) return 0;
+          const lu = (wx - obb.cx) * cRot + (wy - obb.cy) * sRot;
+          const lv = -(wx - obb.cx) * sRot + (wy - obb.cy) * cRot;
+          const useU = (cn.dirDeg === 90 || cn.dirDeg === 270);
+          const coord = useU ? lu : lv;
+          const span = Math.max(0.5, useU ? obb.w : obb.d);
+          if (cn.roofType === 'gable') {
+            return Math.max(0, (1 - Math.abs(coord) / (span * 0.5)) * info.rise);
+          }
+          const frac = Math.max(0, Math.min(1, (coord + span * 0.5) / span));
+          return (cn.dirDeg === 180 || cn.dirDeg === 270) ? (1 - frac) * info.rise : frac * info.rise;
+        };
+
+        const roofMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(cn.color || '#9b8266'),
+          roughness: 0.72,
+          metalness: 0.08,
+          side: THREE.DoubleSide,
+          transparent: !isFullOpaque && cn.style === 'solid',
+          opacity: cn.style === 'solid' ? (isFullOpaque ? 1.0 : Math.min(0.95, objOp + 0.05)) : 1.0,
+          clippingPlanes: this.activeClipPlanes
+        });
+        const frameMat = new THREE.MeshStandardMaterial({
+          color: isSel ? 0xd97555 : (isDark ? 0x6f685d : 0x4f4940),
+          roughness: 0.65,
+          metalness: 0.25,
+          clippingPlanes: this.activeClipPlanes
+        });
+
+        // Build solid roof plate OR louvre/pergola slats + perimeter fascia frame
+        if (cn.style === 'solid') {
+          try {
+            const shape = new THREE.Shape();
+            cn.pts.forEach((p, i) => {
+              const lx = p.x - obb.cx, ly = p.y - obb.cy;
+              if (i === 0) shape.moveTo(lx, ly);
+              else shape.lineTo(lx, ly);
+            });
+            shape.closePath();
+            const g = new THREE.ShapeGeometry(shape);
+            g.rotateX(-Math.PI * 0.5);
+            const pos = g.attributes.position;
+            for (let i = 0; i < pos.count; i++) {
+              const wx = obb.cx + pos.getX(i);
+              const wy = obb.cy - pos.getZ(i);
+              pos.setY(i, riseAtWorld(wx, wy));
+            }
+            pos.needsUpdate = true;
+            g.computeVertexNormals();
+            const mesh = new THREE.Mesh(g, roofMat);
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData = { itemKind: 'canopy', itemId: cn.id };
+            visualSub.add(mesh);
+            this.canopyPickers.push(mesh);
+          } catch (_) {}
+        } else {
+          // Invisible raycast plane + solid louvre / pergola rafters that cast real sun shade shadows
+          const slatSpacing = cn.style === 'pergola' ? 0.85 : 0.45;
+          const slatWidth = cn.style === 'pergola' ? 0.14 : 0.22;
+          const slatHeight = cn.style === 'pergola' ? 0.18 : 0.06;
+          const nSlats = Math.max(3, Math.min(40, Math.floor(obb.w / slatSpacing)));
+          const slatGrp = new THREE.Group();
+          slatGrp.rotation.y = obb.rot || 0;
+          for (let i = 0; i <= nSlats; i++) {
+            const lu = -obb.w * 0.5 + obb.w * (i / nSlats);
+            const wx0 = obb.cx + lu * cRot - (-obb.d * 0.5) * sRot;
+            const wy0 = obb.cy + lu * sRot + (-obb.d * 0.5) * cRot;
+            const wx1 = obb.cx + lu * cRot - (obb.d * 0.5) * sRot;
+            const wy1 = obb.cy + lu * sRot + (obb.d * 0.5) * cRot;
+            const r0 = riseAtWorld(wx0, wy0);
+            const r1 = riseAtWorld(wx1, wy1);
+            const slopeLen = Math.hypot(obb.d, r1 - r0);
+            const sGeom = new THREE.BoxGeometry(slatWidth, slatHeight, slopeLen);
+            const sMesh = new THREE.Mesh(sGeom, roofMat);
+            sMesh.position.set(lu, (r0 + r1) * 0.5, 0);
+            sMesh.rotation.x = -Math.atan2(r1 - r0, Math.max(0.2, obb.d));
+            if (cn.style === 'louvre') sMesh.rotation.z = 0.28;
+            sMesh.castShadow = true;
+            sMesh.receiveShadow = true;
+            sMesh.userData = { itemKind: 'canopy', itemId: cn.id };
+            slatGrp.add(sMesh);
+            if (i === 0 || i === nSlats || i === Math.floor(nSlats / 2)) this.canopyPickers.push(sMesh);
+          }
+          // Cross purlins
+          const pGeom = new THREE.BoxGeometry(obb.w, 0.14, 0.14);
+          for (const lv of [-obb.d * 0.48, 0, obb.d * 0.48]) {
+            const wxM = obb.cx - lv * sRot, wyM = obb.cy + lv * cRot;
+            const pm = new THREE.Mesh(pGeom, frameMat);
+            pm.position.set(0, riseAtWorld(wxM, wyM) - 0.08, -lv);
+            pm.castShadow = true;
+            pm.userData = { itemKind: 'canopy', itemId: cn.id };
+            slatGrp.add(pm);
+            this.canopyPickers.push(pm);
+          }
+          visualSub.add(slatGrp);
+        }
+
+        // Perimeter fascia beam ring
+        const fasciaPts = [];
+        for (let i = 0; i < cn.pts.length; i++) {
+          const p = cn.pts[i];
+          fasciaPts.push(new THREE.Vector3(p.x - obb.cx, riseAtWorld(p.x, p.y), -(p.y - obb.cy)));
+        }
+        fasciaPts.push(fasciaPts[0].clone());
+        visualSub.add(new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(fasciaPts),
+          new THREE.LineBasicMaterial({ color: isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xc2b6a3 : 0x5c4f41), clippingPlanes: this.activeClipPlanes })
+        ));
+
+        // Slender structural perimeter posts dropping down to live terrain / pad / slab surface
+        if (cn.hasPosts !== false) {
+          for (const p of cn.pts) {
+            const topZ = info.zEave + riseAtWorld(p.x, p.y);
+            const supZ = eng.getSupportSurfaceZ
+              ? eng.getSupportSurfaceZ(p.x, p.y, { maxZ: topZ - 0.5 })
+              : eng.getGroundZ(p.x, p.y);
+            const hPost = topZ - supZ;
+            if (hPost > 0.3) {
+              const pGeom = new THREE.CylinderGeometry(0.09, 0.10, hPost, 8);
+              const pMesh = new THREE.Mesh(pGeom, frameMat);
+              pMesh.position.set(p.x - obb.cx, riseAtWorld(p.x, p.y) - hPost * 0.5, -(p.y - obb.cy));
+              pMesh.castShadow = true;
+              pMesh.userData = { itemKind: 'canopy', itemId: cn.id };
+              visualSub.add(pMesh);
+              this.canopyPickers.push(pMesh);
+            }
+          }
+        }
+
+        targetMap.set(cn.id, grp);
+      }
+
+      for (const [id, grp] of this.canopyGroups.entries()) {
+        if (!seenIds.has(id)) {
+          if (this.transform.object === grp) this.transform.detach();
+          this._disposeGroup(grp);
+          this.canopiesGroup.remove(grp);
+          this.canopyGroups.delete(id);
+        }
+      }
+      this._lastCanopyTargets = targetMap;
+      return targetMap;
+    }
+
     _rebuildPlacedTreeMeshes(state, isDark, opts = {}) {
       const list = state.placedTrees || [];
       const selId = state.selectedItem && state.selectedItem.kind === 'tree' ? state.selectedItem.id : '';
       const msT = (state.multiSelected && state.multiSelected.tree ? state.multiSelected.tree : []).join(',');
-      const isTransparent = state.layers.transparentBubbles !== false;
-      const sig = `${isDark}|${isTransparent ? 1 : 0}|${selId}|${msT}|${list.map(t => `${t.id}:${t.kind}:${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}:${t.radius}:${t.height}:${t.color}`).join(';')}`;
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
+      const sig = `${isDark}|${objOp.toFixed(2)}|${selId}|${msT}|${list.map(t => `${t.id}:${t.kind}:${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}:${t.radius}:${t.height}:${t.color}`).join(';')}`;
       if (this._treeSig === sig && !opts.skip3DTransformSync && this._lastTreeTargets) {
         return this._lastTreeTargets;
       }
@@ -3182,8 +3970,8 @@
         const crownMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(isSel ? '#a3d98c' : (tr.color || '#6c8a62')),
           roughness: 0.86,
-          transparent: isTransparent,
-          opacity: isTransparent ? 0.85 : 1.0,
+          transparent: !isFullOpaque,
+          opacity: isFullOpaque ? 1.0 : Math.min(0.95, objOp + 0.12),
           clippingPlanes: this.activeClipPlanes
         });
         const trunkMat = new THREE.MeshStandardMaterial({

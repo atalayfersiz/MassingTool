@@ -44,7 +44,7 @@
       customSpaces: [],
       selectedIds: [],
       selectedItem: null,
-      multiSelected: { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] },
+      multiSelected: { volumes: [], terrain: [], circulation: [], slab: [], canopy: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] },
       planes: [createDefaultPlane()],
       activePlaneId: 'sec-A',
       planRotationDeg: 0,
@@ -52,6 +52,8 @@
       annotations: [],
       terrainMods: [],
       circulations: [],
+      slabs: [],
+      canopies: [],
       placedTrees: [],
       waterways: [],
       waterNodes: [],
@@ -64,6 +66,8 @@
       rainConfig: { intensityMmHr: 50, durationHr: 1.0, annualMm: 1600 },
       sunConfig: { dayOfYear: 355, hour: 10.5, preset: 'winter' },
       googleEarthOpacity: 0.65,
+      objectOpacity: 0.72,
+      inputMode: 'auto',
       layerColors: {},
       layers: {
         googleEarth: true,
@@ -74,6 +78,8 @@
         buildings: true,
         plotBuildings: false,
         trees: true,
+        slabs: true,
+        canopies: true,
         cutFill: true,
         translucentTerrain: false,
         rectDims: true,
@@ -161,6 +167,8 @@
       roofAngle: roof.angle,
       roofDir: roof.dir,
       roofOverhang: roof.overhang,
+      foundationMode: v && v.foundationMode === 'posts' ? 'posts' : 'fill',
+      postSpacing: v && Number.isFinite(Number(v.postSpacing)) ? Math.max(1.8, Math.min(8, Number(v.postSpacing))) : 3.5,
       waterRoute: wr
     };
   }
@@ -200,11 +208,16 @@
   }
 
   function emptyMultiSelected() {
-    return { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] };
+    return { volumes: [], terrain: [], circulation: [], slab: [], canopy: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] };
   }
 
   function normalizeState(s) {
     const def = createDefaultState();
+    const layersMerged = { ...def.layers, ...(s.layers || {}) };
+    const rawOp = s && Number.isFinite(Number(s.objectOpacity))
+      ? Math.max(0.15, Math.min(1, Number(s.objectOpacity)))
+      : (layersMerged.transparentBubbles === false ? 1.0 : def.objectOpacity);
+    layersMerged.transparentBubbles = rawOp < 0.995;
     return {
       ...def,
       ...s,
@@ -213,7 +226,9 @@
       climateSubTab: s.climateSubTab === 'sun' ? 'sun' : 'water',
       planRotationDeg: Number.isFinite(Number(s.planRotationDeg)) ? Number(s.planRotationDeg) : 0,
       googleEarthOpacity: Number.isFinite(Number(s.googleEarthOpacity)) ? Math.max(0.05, Math.min(1, Number(s.googleEarthOpacity))) : 0.65,
-      layers: { ...def.layers, ...(s.layers || {}) },
+      objectOpacity: Math.round(rawOp * 100) / 100,
+      inputMode: ['auto', 'trackpad', 'mouse'].includes(s.inputMode) ? s.inputMode : 'auto',
+      layers: layersMerged,
       layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
       planes: Array.isArray(s.planes) && s.planes.length ? s.planes : def.planes,
@@ -226,6 +241,8 @@
       annotations: Array.isArray(s.annotations) ? s.annotations : [],
       terrainMods: Array.isArray(s.terrainMods) ? s.terrainMods.map(m => siteTools.normalizeTerrainMod(m)) : [],
       circulations: Array.isArray(s.circulations) ? s.circulations.map(c => siteTools.normalizeCirculation(c)) : [],
+      slabs: Array.isArray(s.slabs) ? s.slabs.map(sl => siteTools.normalizeSlab(sl)) : [],
+      canopies: Array.isArray(s.canopies) ? s.canopies.map(cn => siteTools.normalizeCanopy(cn)) : [],
       placedTrees: Array.isArray(s.placedTrees) ? s.placedTrees.map(t => siteTools.normalizePlacedTree(t)) : [],
       waterways: Array.isArray(s.waterways) ? s.waterways.map(w => siteTools.normalizeWaterway(w)) : [],
       waterNodes: Array.isArray(s.waterNodes) ? s.waterNodes.map(n => siteTools.normalizeWaterNode(n)) : [],
@@ -273,6 +290,8 @@
       annotations: state.annotations,
       terrainMods: state.terrainMods,
       circulations: state.circulations,
+      slabs: state.slabs,
+      canopies: state.canopies,
       placedTrees: state.placedTrees,
       waterways: state.waterways,
       waterNodes: state.waterNodes,
@@ -334,17 +353,53 @@
     return state.planes.find(p => p.id === state.activePlaneId) || state.planes[0] || null;
   }
 
+  function getGroupMembers(gid) {
+    if (!gid) return { volumes: [], terrain: [], circulation: [], slab: [], canopy: [] };
+    return {
+      volumes: (state.volumes || []).filter(v => v.groupId === gid),
+      terrain: (state.terrainMods || []).filter(m => m.groupId === gid),
+      circulation: (state.circulations || []).filter(c => c.groupId === gid),
+      slab: (state.slabs || []).filter(s => s.groupId === gid),
+      canopy: (state.canopies || []).filter(c => c.groupId === gid)
+    };
+  }
+
+  function getGroupMemberCount(gid) {
+    const gm = getGroupMembers(gid);
+    return gm.volumes.length + gm.terrain.length + gm.circulation.length + gm.slab.length + gm.canopy.length;
+  }
+
+  function selectGroup(gid, leadVolId = null) {
+    if (!gid) return;
+    const gm = getGroupMembers(gid);
+    const vIds = gm.volumes.map(v => v.id);
+    if (leadVolId && vIds.includes(leadVolId)) {
+      vIds.splice(vIds.indexOf(leadVolId), 1);
+      vIds.unshift(leadVolId);
+    }
+    const next = emptyMultiSelected();
+    next.volumes = vIds;
+    next.terrain = gm.terrain.map(m => m.id);
+    next.circulation = gm.circulation.map(c => c.id);
+    next.slab = gm.slab.map(s => s.id);
+    next.canopy = gm.canopy.map(c => c.id);
+    state.multiSelected = next;
+    state.selectedIds = vIds.slice();
+    state.selectedItem = null;
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+  }
+
   function selectVolume(id, expandGroup = true) {
     const vol = getVolume(id);
     if (!vol) return;
-    state.selectedItem = null;
-    if (expandGroup && vol.groupId) {
-      const others = state.volumes.filter(v => v.groupId === vol.groupId && v.id !== id).map(v => v.id);
-      state.selectedIds = [id, ...others];
-    } else {
-      state.selectedIds = [id];
+    if (expandGroup && vol.groupId && getGroupMemberCount(vol.groupId) > 1) {
+      selectGroup(vol.groupId, id);
+      return;
     }
-    state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
+    state.selectedItem = null;
+    state.selectedIds = [id];
+    state.multiSelected = { ...emptyMultiSelected(), volumes: [id] };
     refreshAll({ forceSidebar: true });
   }
 
@@ -357,6 +412,19 @@
     refreshAll({ forceSidebar: true });
   }
 
+  function toggleSelectItem(kind, id) {
+    if (!kind || !id) return;
+    const mapKey = kind === 'line' || kind === 'text' ? 'annotation' : (kind === 'volume' ? 'volumes' : kind);
+    const cur = { ...emptyMultiSelected(), ...(state.multiSelected || {}) };
+    if (!Array.isArray(cur[mapKey])) return;
+    const arr = cur[mapKey].slice();
+    const idx = arr.indexOf(id);
+    if (idx >= 0) arr.splice(idx, 1);
+    else arr.push(id);
+    cur[mapKey] = arr;
+    setMultiSelection(cur, false);
+  }
+
   function setSelection(ids) {
     state.selectedItem = null;
     state.selectedIds = ids.slice();
@@ -364,7 +432,18 @@
     refreshAll({ forceSidebar: true });
   }
 
-  function selectItem(kind, id) {
+  function selectItem(kind, id, expandGroup = true) {
+    if (expandGroup && id) {
+      let gid = null;
+      if (kind === 'terrain') gid = ((state.terrainMods || []).find(m => m.id === id) || {}).groupId;
+      else if (kind === 'circulation') gid = ((state.circulations || []).find(c => c.id === id) || {}).groupId;
+      else if (kind === 'slab') gid = ((state.slabs || []).find(s => s.id === id) || {}).groupId;
+      else if (kind === 'canopy') gid = ((state.canopies || []).find(c => c.id === id) || {}).groupId;
+      if (gid && getGroupMemberCount(gid) > 1) {
+        selectGroup(gid);
+        return;
+      }
+    }
     state.selectedIds = [];
     state.selectedItem = kind && id ? { kind, id } : null;
     const m = emptyMultiSelected();
@@ -433,6 +512,8 @@
     const dropV = new Set(ms.volumes || []);
     const dropT = new Set(ms.terrain || []);
     const dropC = new Set(ms.circulation || []);
+    const dropSl = new Set(ms.slab || []);
+    const dropCn = new Set(ms.canopy || []);
     const dropTr = new Set(ms.tree || []);
     const dropWw = new Set(ms.waterway || []);
     const dropWn = new Set(ms.waternode || []);
@@ -441,6 +522,8 @@
     state.volumes = state.volumes.filter(v => !dropV.has(v.id));
     state.terrainMods = (state.terrainMods || []).filter(m => !dropT.has(m.id));
     state.circulations = (state.circulations || []).filter(c => !dropC.has(c.id));
+    state.slabs = (state.slabs || []).filter(s => !dropSl.has(s.id));
+    state.canopies = (state.canopies || []).filter(c => !dropCn.has(c.id));
     state.placedTrees = (state.placedTrees || []).filter(t => !dropTr.has(t.id));
     state.waterways = (state.waterways || []).filter(w => !dropWw.has(w.id));
     state.waterNodes = (state.waterNodes || []).filter(n => !dropWn.has(n.id));
@@ -664,35 +747,253 @@
     refreshAll({ forceSidebar: true });
   }
 
+  function _getSelectedArchItems() {
+    const ms = state.multiSelected || emptyMultiSelected();
+    const vIds = new Set([...(state.selectedIds || []), ...(ms.volumes || [])]);
+    const tIds = new Set(ms.terrain || []);
+    const cIds = new Set(ms.circulation || []);
+    const slIds = new Set(ms.slab || []);
+    const cnIds = new Set(ms.canopy || []);
+    if (state.selectedItem && state.selectedItem.id) {
+      if (state.selectedItem.kind === 'terrain') tIds.add(state.selectedItem.id);
+      else if (state.selectedItem.kind === 'circulation') cIds.add(state.selectedItem.id);
+      else if (state.selectedItem.kind === 'slab') slIds.add(state.selectedItem.id);
+      else if (state.selectedItem.kind === 'canopy') cnIds.add(state.selectedItem.id);
+    }
+    return {
+      volumes: (state.volumes || []).filter(v => vIds.has(v.id)),
+      terrain: (state.terrainMods || []).filter(m => tIds.has(m.id)),
+      circulation: (state.circulations || []).filter(c => cIds.has(c.id)),
+      slab: (state.slabs || []).filter(s => slIds.has(s.id)),
+      canopy: (state.canopies || []).filter(c => cnIds.has(c.id))
+    };
+  }
+
   function groupSelected() {
-    if (state.selectedIds.length < 2) {
-      toast('Select 2 or more spaces (Shift+click or box drag) to group');
+    const sel = _getSelectedArchItems();
+    const total = sel.volumes.length + sel.terrain.length + sel.circulation.length + sel.slab.length + sel.canopy.length;
+    if (total < 2) {
+      toast('Select 2+ objects (masses, pads, ramps, stairs, slabs, canopies) via Box Select or Shift+click to group');
       return;
     }
     pushUndo();
     const gid = 'G' + state.nextGroupNum++;
-    for (const id of state.selectedIds) {
-      const v = getVolume(id);
-      if (v) v.groupId = gid;
-    }
-    refreshAll();
-    toast(`Grouped ${state.selectedIds.length} spaces (${gid})`);
+    for (const v of sel.volumes) v.groupId = gid;
+    for (const m of sel.terrain) m.groupId = gid;
+    for (const c of sel.circulation) c.groupId = gid;
+    for (const s of sel.slab) s.groupId = gid;
+    for (const cn of sel.canopy) cn.groupId = gid;
+    selectGroup(gid, sel.volumes[0] ? sel.volumes[0].id : null);
+    toast(`Grouped ${total} objects (${gid})`);
   }
 
   function ungroupSelected() {
-    if (!state.selectedIds.length) return;
-    pushUndo();
+    const sel = _getSelectedArchItems();
     const gids = new Set();
-    for (const id of state.selectedIds) {
-      const v = getVolume(id);
-      if (v && v.groupId) gids.add(v.groupId);
-      if (v) v.groupId = null;
+    const allSel = [...sel.volumes, ...sel.terrain, ...sel.circulation, ...sel.slab, ...sel.canopy];
+    if (!allSel.length) return;
+    pushUndo();
+    for (const item of allSel) {
+      if (item.groupId) gids.add(item.groupId);
+      item.groupId = null;
     }
-    for (const v of state.volumes) {
-      if (v.groupId && gids.has(v.groupId)) v.groupId = null;
+    for (const arr of [state.volumes, state.terrainMods, state.circulations, state.slabs, state.canopies]) {
+      for (const item of (arr || [])) {
+        if (item.groupId && gids.has(item.groupId)) item.groupId = null;
+      }
     }
-    refreshAll();
+    refreshAll({ forceSidebar: true });
     toast('Ungrouped selection');
+  }
+
+  function captureGroupTransformOrigin(extraInclude = null) {
+    const sel = _getSelectedArchItems();
+    if (extraInclude && extraInclude.kind && extraInclude.id) {
+      const k = extraInclude.kind === 'volume' ? 'volumes' : extraInclude.kind;
+      const arrMap = {
+        volumes: state.volumes || [],
+        terrain: state.terrainMods || [],
+        circulation: state.circulations || [],
+        slab: state.slabs || [],
+        canopy: state.canopies || []
+      };
+      if (arrMap[k] && !sel[k].some(x => x.id === extraInclude.id)) {
+        const found = arrMap[k].find(x => x.id === extraInclude.id);
+        if (found) sel[k].push(found);
+      }
+    }
+    const ptsForCenter = [];
+    for (const v of sel.volumes) ptsForCenter.push({ x: v.x, y: v.y });
+    for (const m of sel.terrain) {
+      const st = siteTools.getPolygonStats(m.pts);
+      ptsForCenter.push({ x: st.cx, y: st.cy });
+    }
+    for (const c of sel.circulation) ptsForCenter.push({ x: c.x, y: c.y });
+    for (const s of sel.slab) {
+      const st = siteTools.getPolygonStats(s.pts);
+      ptsForCenter.push({ x: st.cx, y: st.cy });
+    }
+    for (const cn of sel.canopy) {
+      const st = siteTools.getPolygonStats(cn.pts);
+      ptsForCenter.push({ x: st.cx, y: st.cy });
+    }
+    if (!ptsForCenter.length) return null;
+    let ax = 0, ay = 0;
+    for (const p of ptsForCenter) { ax += p.x; ay += p.y; }
+    ax /= ptsForCenter.length;
+    ay /= ptsForCenter.length;
+    const origAnchorGroundZ = eng.getOriginalGroundZ(ax, ay);
+
+    return {
+      anchorX: ax,
+      anchorY: ay,
+      origAnchorGroundZ,
+      totalCount: sel.volumes.length + sel.terrain.length + sel.circulation.length + sel.slab.length + sel.canopy.length,
+      volumes: sel.volumes.map(v => ({
+        id: v.id, x: v.x, y: v.y, zBase: v.zBase, rot: v.rot || 0,
+        origGradedZ: eng.getGroundZ(v.x, v.y)
+      })),
+      terrain: sel.terrain.map(m => {
+        const st = siteTools.getPolygonStats(m.pts);
+        return {
+          id: m.id,
+          pts: m.pts.map(p => ({ x: p.x, y: p.y })),
+          rotDeg: m.rotDeg || 0,
+          mode: m.mode,
+          targetZ: m.targetZ,
+          deltaZ: m.deltaZ || 0,
+          origCx: st.cx,
+          origCy: st.cy,
+          origAvgOrigZ: st.avgOrigZ
+        };
+      }),
+      circulation: sel.circulation.map(c => ({
+        id: c.id, x: c.x, y: c.y, rot: c.rot || 0,
+        autoTerrainZ: c.autoTerrainZ !== false,
+        zStart: c.zStart, zEnd: c.zEnd,
+        startLift: c.startLift || 0, endLift: c.endLift || 0
+      })),
+      slab: sel.slab.map(s => ({
+        id: s.id,
+        pts: s.pts.map(p => ({ x: p.x, y: p.y })),
+        rotDeg: s.rotDeg || 0,
+        zTop: s.zTop
+      })),
+      canopy: sel.canopy.map(cn => ({
+        id: cn.id,
+        pts: cn.pts.map(p => ({ x: p.x, y: p.y })),
+        rotDeg: cn.rotDeg || 0,
+        autoHeight: cn.autoHeight !== false,
+        zEave: cn.zEave,
+        clearHeight: cn.clearHeight || 3.2
+      }))
+    };
+  }
+
+  function applyGroupTransform(origin, dx = 0, dy = 0, dRot = 0, extraDz = 0, opts = {}) {
+    if (!origin) return;
+    if (!opts.silentUndo) pushUndo();
+    const newAx = origin.anchorX + dx;
+    const newAy = origin.anchorY + dy;
+    const c = Math.cos(dRot);
+    const s = Math.sin(dRot);
+    const rotPt = (px, py) => {
+      const ux = px - origin.anchorX;
+      const uy = py - origin.anchorY;
+      return {
+        x: Math.round((newAx + ux * c - uy * s) * 100) / 100,
+        y: Math.round((newAy + ux * s + uy * c) * 100) / 100
+      };
+    };
+
+    // Adapt assembly elevation to Kotagiri hill slope when moving across terrain (in-place rotation keeps Z steady)
+    let dzHill = 0;
+    if (opts.adaptToHill !== false && (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4)) {
+      if (origin.terrain.length > 0) {
+        // Use primary pad's hill elevation change so masses snapped onto pads remain strictly flush
+        const p0 = origin.terrain[0];
+        const newPts0 = p0.pts.map(pt => rotPt(pt.x, pt.y));
+        const newStats0 = siteTools.getPolygonStats(newPts0);
+        dzHill = newStats0.avgOrigZ - p0.origAvgOrigZ;
+      } else {
+        dzHill = eng.getOriginalGroundZ(newAx, newAy) - origin.origAnchorGroundZ;
+      }
+    }
+    const dzTotal = dzHill + (extraDz || 0);
+    const dDeg = (dRot * 180) / Math.PI;
+
+    // 1. Update Pads first (so heightfield adapts before circulation re-evaluates)
+    for (const om of origin.terrain) {
+      const idx = (state.terrainMods || []).findIndex(m => m.id === om.id);
+      if (idx < 0) continue;
+      const newPts = om.pts.map(pt => rotPt(pt.x, pt.y));
+      const patch = { pts: newPts, rotDeg: om.rotDeg + dDeg };
+      if (om.mode !== 'offset') {
+        patch.targetZ = Math.round((om.targetZ + dzTotal) * 100) / 100;
+      } else if (Math.abs(extraDz || 0) > 1e-4) {
+        patch.deltaZ = Math.round((om.deltaZ + extraDz) * 100) / 100;
+      }
+      state.terrainMods[idx] = siteTools.normalizeTerrainMod({ ...state.terrainMods[idx], ...patch, id: om.id });
+    }
+
+    // 2. Update Cantilever / Lifted Slabs
+    for (const os of origin.slab) {
+      const idx = (state.slabs || []).findIndex(sl => sl.id === os.id);
+      if (idx < 0) continue;
+      const newPts = os.pts.map(pt => rotPt(pt.x, pt.y));
+      state.slabs[idx] = siteTools.normalizeSlab({
+        ...state.slabs[idx],
+        pts: newPts,
+        rotDeg: os.rotDeg + dDeg,
+        zTop: Math.round((os.zTop + dzTotal) * 100) / 100,
+        id: os.id
+      });
+    }
+
+    // 3. Update Volumes (Masses) — preserve exact vertical relationship to grouped pads/slabs/other masses
+    for (const ov of origin.volumes) {
+      const v = getVolume(ov.id);
+      if (!v) continue;
+      const np = rotPt(ov.x, ov.y);
+      v.x = np.x;
+      v.y = np.y;
+      v.rot = ov.rot + dRot;
+      v.zBase = Math.round((ov.zBase + dzTotal) * 100) / 100;
+      syncCustomTemplateFromVolume(v);
+    }
+
+    // 4. Update Shade Canopies
+    for (const ocn of origin.canopy) {
+      const idx = (state.canopies || []).findIndex(cn => cn.id === ocn.id);
+      if (idx < 0) continue;
+      const newPts = ocn.pts.map(pt => rotPt(pt.x, pt.y));
+      const patch = { pts: newPts, rotDeg: ocn.rotDeg + dDeg };
+      if (!ocn.autoHeight) {
+        patch.zEave = Math.round((ocn.zEave + dzTotal) * 100) / 100;
+      }
+      state.canopies[idx] = siteTools.normalizeCanopy({ ...state.canopies[idx], ...patch, id: ocn.id });
+    }
+
+    // 5. Update Ramps & Stairs (autoTerrainZ automatically adapts to newly moved hill/pads/slabs/masses!)
+    for (const oc of origin.circulation) {
+      const idx = (state.circulations || []).findIndex(c => c.id === oc.id);
+      if (idx < 0) continue;
+      const np = rotPt(oc.x, oc.y);
+      const patch = { x: np.x, y: np.y, rot: oc.rot + dRot };
+      if (!oc.autoTerrainZ) {
+        patch.zStart = Math.round((oc.zStart + dzTotal) * 100) / 100;
+        patch.zEnd = Math.round((oc.zEnd + dzTotal) * 100) / 100;
+      }
+      state.circulations[idx] = siteTools.normalizeCirculation({ ...state.circulations[idx], ...patch, id: oc.id });
+    }
+
+    refreshAll(opts);
+  }
+
+  function rotateSelectedGroup(deltaDeg) {
+    const origin = captureGroupTransformOrigin();
+    if (!origin) return;
+    applyGroupTransform(origin, 0, 0, (deltaDeg * Math.PI) / 180, 0, { forceSidebar: true });
   }
 
   function findNearestOtherVolume(vol) {
@@ -875,6 +1176,37 @@
     updateVolumesBatch(updates, { forceSidebar: true });
     toast(`Aligned ${selVols.length} masses (${mode})`);
     return true;
+  }
+
+  function addSectionPlane(raw = {}) {
+    pushUndo();
+    const used = new Set((state.planes || []).map(p => String(p.name || '').toUpperCase()));
+    let code = 'A';
+    for (let i = 0; i < 26; i++) {
+      const ch = String.fromCharCode(65 + i);
+      if (!used.has(ch)) { code = ch; break; }
+    }
+    if (used.has(code)) code = 'S' + (state.planes.length + 1);
+    const id = 'sec-' + Date.now() + '-' + Math.random().toString(36).slice(2, 4);
+    const plane = {
+      id,
+      name: (raw && raw.name) || code,
+      cx: raw && Number.isFinite(Number(raw.cx)) ? Math.round(Number(raw.cx) * 100) / 100 : 0,
+      cy: raw && Number.isFinite(Number(raw.cy)) ? Math.round(Number(raw.cy) * 100) / 100 : 0,
+      angleDeg: raw && Number.isFinite(Number(raw.angleDeg)) ? Math.round(Number(raw.angleDeg) * 10) / 10 : 22,
+      flipped: !!(raw && raw.flipped),
+      enabled: raw && raw.enabled !== undefined ? !!raw.enabled : true,
+      projDepth: raw && Number.isFinite(Number(raw.projDepth)) ? Number(raw.projDepth) : 18
+    };
+    state.planes.push(plane);
+    state.activePlaneId = plane.id;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'section', id: plane.id };
+    state.multiSelected = emptyMultiSelected();
+    refreshAll({ forceSidebar: true });
+    sectionView.fitSection();
+    toast(`Created Section ${plane.name}–${plane.name}'`);
+    return plane;
   }
 
   function updateActivePlane(patch, opts = {}) {
@@ -1108,6 +1440,108 @@
     }
     refreshAll({ forceSidebar: true });
     toast('Deleted tree');
+  }
+
+  function addSlab(raw) {
+    pushUndo();
+    const sl = siteTools.normalizeSlab({
+      ...raw,
+      name: raw && raw.name ? raw.name : `Slab ${(state.slabs || []).length + 1}`
+    });
+    if (!state.slabs) state.slabs = [];
+    state.slabs.push(sl);
+    state.layers.slabs = true;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'slab', id: sl.id };
+    state.multiSelected = { ...emptyMultiSelected(), slab: [sl.id] };
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+    toast(`Created ${sl.name}`);
+    return sl;
+  }
+
+  function updateSlab(id, patch, opts = {}) {
+    const idx = (state.slabs || []).findIndex(s => s.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const next = siteTools.normalizeSlab({ ...state.slabs[idx], ...patch, id });
+    state.slabs[idx] = next;
+    refreshAll(opts);
+  }
+
+  function deleteSlab(id) {
+    pushUndo();
+    state.slabs = (state.slabs || []).filter(s => s.id !== id);
+    if (state.selectedItem && state.selectedItem.kind === 'slab' && state.selectedItem.id === id) {
+      state.selectedItem = null;
+    }
+    if (state.multiSelected && state.multiSelected.slab) {
+      state.multiSelected.slab = state.multiSelected.slab.filter(x => x !== id);
+    }
+    refreshAll({ forceSidebar: true });
+    toast('Deleted slab terrace');
+  }
+
+  function addCanopy(raw) {
+    pushUndo();
+    const cn = siteTools.normalizeCanopy({
+      ...raw,
+      name: raw && raw.name ? raw.name : `Canopy ${(state.canopies || []).length + 1}`
+    });
+    if (!state.canopies) state.canopies = [];
+    state.canopies.push(cn);
+    state.layers.canopies = true;
+    state.selectedIds = [];
+    state.selectedItem = { kind: 'canopy', id: cn.id };
+    state.multiSelected = { ...emptyMultiSelected(), canopy: [cn.id] };
+    state.sidebarTab = 'selected';
+    refreshAll({ forceSidebar: true });
+    toast(`Created ${cn.name}`);
+    return cn;
+  }
+
+  function updateCanopy(id, patch, opts = {}) {
+    const idx = (state.canopies || []).findIndex(c => c.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const next = siteTools.normalizeCanopy({ ...state.canopies[idx], ...patch, id });
+    state.canopies[idx] = next;
+    refreshAll(opts);
+  }
+
+  function deleteCanopy(id) {
+    pushUndo();
+    state.canopies = (state.canopies || []).filter(c => c.id !== id);
+    if (state.selectedItem && state.selectedItem.kind === 'canopy' && state.selectedItem.id === id) {
+      state.selectedItem = null;
+    }
+    if (state.multiSelected && state.multiSelected.canopy) {
+      state.multiSelected.canopy = state.multiSelected.canopy.filter(x => x !== id);
+    }
+    refreshAll({ forceSidebar: true });
+    toast('Deleted shade canopy');
+  }
+
+  function setObjectOpacity(val, opts = {}) {
+    const clamped = Math.round(Math.max(0.15, Math.min(1.0, Number(val) || 0.72)) * 100) / 100;
+    state.objectOpacity = clamped;
+    state.layers.transparentBubbles = clamped < 0.995;
+    const rng = document.getElementById('rngObjectOpacity');
+    const lbl = document.getElementById('lblObjectOpacity');
+    const rngS = document.getElementById('rngSideObjectOpacity');
+    const lblS = document.getElementById('lblSideObjectOpacity');
+    const pct = `${Math.round(clamped * 100)}%`;
+    if (rng) rng.value = clamped.toFixed(2);
+    if (lbl) lbl.textContent = pct;
+    if (rngS) rngS.value = clamped.toFixed(2);
+    if (lblS) lblS.textContent = pct;
+    refreshAll(opts);
+  }
+
+  function setInputMode(mode) {
+    state.inputMode = ['auto', 'trackpad', 'mouse'].includes(mode) ? mode : 'auto';
+    refreshAll({ forceSidebar: true });
+    toast(`Input Mode: ${state.inputMode === 'trackpad' ? 'Trackpad' : (state.inputMode === 'mouse' ? 'Mouse' : 'Auto')}`);
   }
 
   function setPlanRotation(deg) {
@@ -1353,6 +1787,8 @@
     state.annotations = [];
     state.terrainMods = [];
     state.circulations = [];
+    state.slabs = [];
+    state.canopies = [];
     state.placedTrees = [];
     state.waterways = [];
     state.waterNodes = [];
@@ -1375,16 +1811,28 @@
     placeSpaceAt,
     selectVolume,
     toggleSelect,
+    toggleSelectItem,
     setSelection,
     selectItem,
+    selectGroup,
+    getGroupMembers,
+    getGroupMemberCount,
+    captureGroupTransformOrigin,
+    applyGroupTransform,
+    rotateSelectedGroup,
+    groupSelected,
+    ungroupSelected,
     setMultiSelection,
     isItemMultiSelected,
     filterMultiSelection,
     deleteMultiSelection,
     clearSelection,
     setPlanRotation,
+    setObjectOpacity,
+    setInputMode,
     updateVolume,
     updateVolumesBatch,
+    addSectionPlane,
     updateActivePlane,
     addDimension,
     addSectionDimension,
@@ -1399,6 +1847,12 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addSlab,
+    updateSlab,
+    deleteSlab,
+    addCanopy,
+    updateCanopy,
+    deleteCanopy,
     addPlacedTree,
     updatePlacedTree,
     deletePlacedTree,
@@ -1440,6 +1894,8 @@
     _isLiveDragFrame = !!opts.silentUndo;
     try {
       eng.setTerrainMods(state.terrainMods || []);
+      eng.setSlabs(state.slabs || []);
+      eng.setSceneVolumes(state.volumes || [], state.useGross);
       const cutouts = [];
       for (const c of (state.circulations || [])) {
         if (c.cutSoil === false) continue;
@@ -1566,7 +2022,7 @@
       b.classList.toggle('active', b.dataset.sort === state.dockSort);
     });
     document.getElementById('btnGross').classList.toggle('active', state.useGross);
-    document.getElementById('btnGross').textContent = state.useGross ? 'Gross +32%' : 'Net Area';
+    document.getElementById('btnGross').textContent = state.useGross ? 'Gross +32%' : 'Net';
 
     const vpArea = document.getElementById('viewportsArea');
     vpArea.className = `viewports-area mode-${state.layout}`;
@@ -1580,8 +2036,13 @@
     document.getElementById('btn3dClipToggle').classList.toggle('active', !!(activePlane && activePlane.enabled));
     const clipCapBtn = document.getElementById('btn3dClipCapToggle');
     if (clipCapBtn) clipCapBtn.classList.toggle('active', state.layers.clipFillCap !== false);
+    const objOp = Number.isFinite(Number(state.objectOpacity)) ? Number(state.objectOpacity) : (state.layers.transparentBubbles === false ? 1.0 : 0.72);
     const opaqueBtn = document.getElementById('btn3dOpaqueToggle');
-    if (opaqueBtn) opaqueBtn.classList.toggle('active', state.layers.transparentBubbles === false);
+    if (opaqueBtn) opaqueBtn.classList.toggle('active', objOp >= 0.995 || state.layers.transparentBubbles === false);
+    const rngObjOp = document.getElementById('rngObjectOpacity');
+    const lblObjOp = document.getElementById('lblObjectOpacity');
+    if (rngObjOp && document.activeElement !== rngObjOp) rngObjOp.value = objOp.toFixed(2);
+    if (lblObjOp) lblObjOp.textContent = `${Math.round(objOp * 100)}%`;
     const labels3dBtn = document.getElementById('btn3dLabelsToggle');
     if (labels3dBtn) labels3dBtn.classList.toggle('active', state.layers.labels3d !== false);
     document.getElementById('btn3dTranslucent').classList.toggle('active', !!state.layers.translucentTerrain);
@@ -1607,11 +2068,11 @@
 
     const drawBar = document.getElementById('planDrawBar');
     if (drawBar) {
-      const isDraw = state.tool === 'terrain' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
+      const isDraw = state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
       drawBar.style.display = isDraw ? 'inline-flex' : 'none';
       const shapeSw = document.getElementById('terrainShapeSwitch');
       if (shapeSw) {
-        shapeSw.style.display = state.tool === 'terrain' ? 'inline-flex' : 'none';
+        shapeSw.style.display = (state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') ? 'inline-flex' : 'none';
         shapeSw.querySelectorAll('.seg-btn').forEach(b => {
           b.classList.toggle('active', b.dataset.shape === state.terrainDrawShape);
         });
@@ -2865,11 +3326,203 @@
     document.getElementById('btnTreeDel').addEventListener('click', () => deletePlacedTree(tree.id));
   }
 
+  function renderSelectedSlab(body, slab) {
+    const stats = siteTools.getPolygonStats(slab.pts);
+    const slabCols = ['#c4bcb0', '#b5aa99', '#9e978b', '#8c8070', '#a89f91', '#d6cfc2'];
+    const p = document.createElement('div');
+    p.className = 'panel-section';
+    p.innerHTML = `
+      <div class="panel-title">
+        <span>Cantilever / Lifted Slab</span>
+        <span>${stats.padArea.toFixed(0)} m²${slab.groupId ? ' · ' + slab.groupId : ''}</span>
+      </div>
+      <div class="field">
+        <label>Name</label>
+        <input type="text" id="inSlabName" value="${escapeHtml(slab.name)}" />
+      </div>
+      <div class="field">
+        <label>Support Structure</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${slab.supportMode === 'cantilever' ? 'active' : ''}" data-slmode="cantilever" style="flex:1;">Cantilever</button>
+          <button type="button" class="seg-btn ${slab.supportMode === 'columns' ? 'active' : ''}" data-slmode="columns" style="flex:1;">Columns</button>
+          <button type="button" class="seg-btn ${slab.supportMode === 'wall-core' ? 'active' : ''}" data-slmode="wall-core" style="flex:1;">Wall Core</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>Deck Top Elevation (m MSL)</label>
+        <input type="range" id="rngSlabZ" min="${(stats.minOrigZ - 2).toFixed(1)}" max="${(stats.maxOrigZ + 10).toFixed(1)}" step="0.1" value="${slab.zTop.toFixed(2)}" />
+        <div class="row-between" style="margin-top:3px;">
+          <input type="number" id="inSlabZ" step="0.1" value="${slab.zTop.toFixed(2)}" style="width:74px;" />
+          <button type="button" class="btn subtle" id="btnSlabZDn">-0.5</button>
+          <button type="button" class="btn subtle" id="btnSlabZTop">Uphill</button>
+          <button type="button" class="btn subtle" id="btnSlabZUp">+0.5</button>
+        </div>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label>Thickness (m)</label>
+          <input type="number" id="inSlabThick" step="0.05" min="0.15" max="1.5" value="${slab.thickness.toFixed(2)}" />
+        </div>
+        <div class="field">
+          <label>Rotation (°)</label>
+          <input type="number" id="inSlabRot" step="5" min="-180" max="180" value="${Math.round(slab.rotDeg || 0)}" />
+        </div>
+      </div>
+      <label class="kw-check-row" style="border:1px solid var(--border);border-radius:4px;padding:3px 6px;background:var(--surface);">
+        <span class="kw-check-left">
+          <input type="checkbox" id="chkSlabRailing" ${slab.railing !== false ? 'checked' : ''} />
+          <span>Perimeter Guardrail on Exposed Edges</span>
+        </span>
+      </label>
+      <div class="field">
+        <label>Deck Color</label>
+        <div class="row-between">
+          <div class="swatch-row">
+            ${slabCols.map(c => `<button type="button" class="swatch-btn ${slab.color.toLowerCase() === c ? 'active' : ''}" data-slcol="${c}" style="background:${c};"></button>`).join('')}
+          </div>
+          <input type="color" id="inSlabCol" value="${slab.color}" class="layer-color-swatch" />
+        </div>
+      </div>
+      <div class="note-box">Masses (soil or lifted on posts), ramps, stairs, canopies &amp; trees placed on this slab automatically snap &amp; rest cleanly on Z=${slab.zTop.toFixed(2)} m without soil fill below.</div>
+      <div class="row-between">
+        <button class="btn" id="btnSlabDone" style="flex:1">Done</button>
+        <button class="btn danger" id="btnSlabDel">Delete</button>
+      </div>
+    `;
+    body.appendChild(p);
+    document.getElementById('inSlabName').addEventListener('change', (e) => updateSlab(slab.id, { name: e.target.value }, { forceSidebar: true }));
+    body.querySelectorAll('[data-slmode]').forEach(b => b.addEventListener('click', () => updateSlab(slab.id, { supportMode: b.dataset.slmode }, { forceSidebar: true })));
+    let slUndo = false;
+    document.getElementById('rngSlabZ').addEventListener('input', (e) => {
+      if (!slUndo) { pushUndo(); slUndo = true; }
+      const v = parseFloat(e.target.value) || slab.zTop;
+      document.getElementById('inSlabZ').value = v.toFixed(2);
+      updateSlab(slab.id, { zTop: v }, { silentUndo: true });
+    });
+    document.getElementById('rngSlabZ').addEventListener('change', () => { slUndo = false; refreshAll({ forceSidebar: true }); });
+    document.getElementById('inSlabZ').addEventListener('change', (e) => updateSlab(slab.id, { zTop: parseFloat(e.target.value) || slab.zTop }, { forceSidebar: true }));
+    document.getElementById('btnSlabZDn').addEventListener('click', () => updateSlab(slab.id, { zTop: Math.round((slab.zTop - 0.5) * 100) / 100 }, { forceSidebar: true }));
+    document.getElementById('btnSlabZTop').addEventListener('click', () => updateSlab(slab.id, { zTop: Math.round((stats.maxOrigZ + 0.35) * 100) / 100 }, { forceSidebar: true }));
+    document.getElementById('btnSlabZUp').addEventListener('click', () => updateSlab(slab.id, { zTop: Math.round((slab.zTop + 0.5) * 100) / 100 }, { forceSidebar: true }));
+    document.getElementById('inSlabThick').addEventListener('change', (e) => updateSlab(slab.id, { thickness: parseFloat(e.target.value) || 0.35 }, { forceSidebar: true }));
+    document.getElementById('inSlabRot').addEventListener('change', (e) => {
+      const targetDeg = parseFloat(e.target.value) || 0;
+      const dRad = ((targetDeg - (slab.rotDeg || 0)) * Math.PI) / 180;
+      const c = Math.cos(dRad), s = Math.sin(dRad);
+      const pts = slab.pts.map(pt => ({ x: stats.cx + (pt.x - stats.cx) * c - (pt.y - stats.cy) * s, y: stats.cy + (pt.x - stats.cx) * s + (pt.y - stats.cy) * c }));
+      updateSlab(slab.id, { pts, rotDeg: targetDeg }, { forceSidebar: true });
+    });
+    document.getElementById('chkSlabRailing').addEventListener('change', (e) => updateSlab(slab.id, { railing: e.target.checked }, { forceSidebar: true }));
+    document.getElementById('inSlabCol').addEventListener('change', (e) => updateSlab(slab.id, { color: e.target.value }, { forceSidebar: true }));
+    body.querySelectorAll('[data-slcol]').forEach(b => b.addEventListener('click', () => updateSlab(slab.id, { color: b.dataset.slcol }, { forceSidebar: true })));
+    document.getElementById('btnSlabDone').addEventListener('click', clearSelection);
+    document.getElementById('btnSlabDel').addEventListener('click', () => deleteSlab(slab.id));
+  }
+
+  function renderSelectedCanopy(body, canopy) {
+    const stats = siteTools.getPolygonStats(canopy.pts);
+    const info = siteTools.computeCanopyElevation(canopy);
+    const cnCols = ['#9b8266', '#b89f7d', '#73685c', '#5e7060', '#a86b4c', '#d4cdc0'];
+    const p = document.createElement('div');
+    p.className = 'panel-section';
+    p.innerHTML = `
+      <div class="panel-title">
+        <span>Semi-Open Shade Canopy</span>
+        <span>${stats.padArea.toFixed(0)} m²${canopy.groupId ? ' · ' + canopy.groupId : ''}</span>
+      </div>
+      <div class="field">
+        <label>Name</label>
+        <input type="text" id="inCanopyName" value="${escapeHtml(canopy.name)}" />
+      </div>
+      <div class="field">
+        <label>Canopy Style</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${canopy.style === 'louvre' ? 'active' : ''}" data-cnstyle="louvre" style="flex:1;">Louvre</button>
+          <button type="button" class="seg-btn ${canopy.style === 'pergola' ? 'active' : ''}" data-cnstyle="pergola" style="flex:1;">Pergola</button>
+          <button type="button" class="seg-btn ${canopy.style === 'solid' ? 'active' : ''}" data-cnstyle="solid" style="flex:1;">Solid Roof</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>Roof Form</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${canopy.roofType === 'flat' ? 'active' : ''}" data-cnroof="flat" style="flex:1;">Flat</button>
+          <button type="button" class="seg-btn ${canopy.roofType === 'skillion' ? 'active' : ''}" data-cnroof="skillion" style="flex:1;">Skillion</button>
+          <button type="button" class="seg-btn ${canopy.roofType === 'gable' ? 'active' : ''}" data-cnroof="gable" style="flex:1;">Gable</button>
+        </div>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label>Clear Height (m)</label>
+          <input type="number" id="inCnClearH" step="0.2" min="1.8" max="10" value="${(canopy.clearHeight || 3.2).toFixed(1)}" />
+        </div>
+        <div class="field">
+          <label>Pitch (°)</label>
+          <input type="number" id="inCnPitch" step="1" min="0" max="35" value="${Math.round(canopy.pitchDeg || 0)}" />
+        </div>
+        <div class="field">
+          <label>Eave Z (m MSL)</label>
+          <input type="number" id="inCnZEave" step="0.1" value="${info.zEave.toFixed(2)}" ${canopy.autoHeight ? 'disabled' : ''} />
+        </div>
+        <div class="field">
+          <label>Rotation (°)</label>
+          <input type="number" id="inCnRot" step="5" min="-180" max="180" value="${Math.round(canopy.rotDeg || 0)}" />
+        </div>
+      </div>
+      <label class="kw-check-row" style="border:1px solid var(--border);border-radius:4px;padding:3px 6px;background:var(--surface);">
+        <span class="kw-check-left">
+          <input type="checkbox" id="chkCnAutoH" ${canopy.autoHeight !== false ? 'checked' : ''} />
+          <span>Auto Clear Height Above Slope / Pad / Slab</span>
+        </span>
+      </label>
+      <label class="kw-check-row" style="border:1px solid var(--border);border-radius:4px;padding:3px 6px;background:var(--surface);">
+        <span class="kw-check-left">
+          <input type="checkbox" id="chkCnPosts" ${canopy.hasPosts !== false ? 'checked' : ''} />
+          <span>Structural Support Posts to Ground/Slab</span>
+        </span>
+      </label>
+      <div class="field">
+        <label>Canopy Color</label>
+        <div class="row-between">
+          <div class="swatch-row">
+            ${cnCols.map(c => `<button type="button" class="swatch-btn ${canopy.color.toLowerCase() === c ? 'active' : ''}" data-cncol="${c}" style="background:${c};"></button>`).join('')}
+          </div>
+          <input type="color" id="inCnCol" value="${canopy.color}" class="layer-color-swatch" />
+        </div>
+      </div>
+      <div class="row-between">
+        <button class="btn" id="btnCnDone" style="flex:1">Done</button>
+        <button class="btn danger" id="btnCnDel">Delete</button>
+      </div>
+    `;
+    body.appendChild(p);
+    document.getElementById('inCanopyName').addEventListener('change', (e) => updateCanopy(canopy.id, { name: e.target.value }, { forceSidebar: true }));
+    body.querySelectorAll('[data-cnstyle]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { style: b.dataset.cnstyle }, { forceSidebar: true })));
+    body.querySelectorAll('[data-cnroof]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { roofType: b.dataset.cnroof }, { forceSidebar: true })));
+    document.getElementById('inCnClearH').addEventListener('change', (e) => updateCanopy(canopy.id, { clearHeight: parseFloat(e.target.value) || 3.2 }, { forceSidebar: true }));
+    document.getElementById('inCnPitch').addEventListener('change', (e) => updateCanopy(canopy.id, { pitchDeg: parseFloat(e.target.value) || 0 }, { forceSidebar: true }));
+    document.getElementById('inCnZEave').addEventListener('change', (e) => updateCanopy(canopy.id, { autoHeight: false, zEave: parseFloat(e.target.value) || info.zEave }, { forceSidebar: true }));
+    document.getElementById('chkCnAutoH').addEventListener('change', (e) => updateCanopy(canopy.id, { autoHeight: e.target.checked, zEave: info.zEave }, { forceSidebar: true }));
+    document.getElementById('chkCnPosts').addEventListener('change', (e) => updateCanopy(canopy.id, { hasPosts: e.target.checked }, { forceSidebar: true }));
+    document.getElementById('inCnRot').addEventListener('change', (e) => {
+      const targetDeg = parseFloat(e.target.value) || 0;
+      const dRad = ((targetDeg - (canopy.rotDeg || 0)) * Math.PI) / 180;
+      const c = Math.cos(dRad), s = Math.sin(dRad);
+      const pts = canopy.pts.map(pt => ({ x: stats.cx + (pt.x - stats.cx) * c - (pt.y - stats.cy) * s, y: stats.cy + (pt.x - stats.cx) * s + (pt.y - stats.cy) * c }));
+      updateCanopy(canopy.id, { pts, rotDeg: targetDeg }, { forceSidebar: true });
+    });
+    document.getElementById('inCnCol').addEventListener('change', (e) => updateCanopy(canopy.id, { color: e.target.value }, { forceSidebar: true }));
+    body.querySelectorAll('[data-cncol]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { color: b.dataset.cncol }, { forceSidebar: true })));
+    document.getElementById('btnCnDone').addEventListener('click', clearSelection);
+    document.getElementById('btnCnDel').addEventListener('click', () => deleteCanopy(canopy.id));
+  }
+
   function renderSelectionFilterPanel(body) {
     const ms = state.multiSelected || emptyMultiSelected();
     const defs = [
       ['volumes', 'Masses / Spaces'],
       ['terrain', 'Grading Pads'],
+      ['slab', 'Cantilever Slabs'],
+      ['canopy', 'Shade Canopies'],
       ['circulation', 'Ramps & Stairs'],
       ['tree', 'Placed Trees'],
       ['waterway', 'Waterways / Swales'],
@@ -2880,15 +3533,18 @@
     const nonEmpty = defs.filter(([k]) => Array.isArray(ms[k]) && ms[k].length > 0);
     const total = nonEmpty.reduce((s, [k]) => s + ms[k].length, 0);
     if (total === 0) return false;
-    // Show Selection Filter whenever multiple items or mixed categories are selected
     if (total <= 1 && nonEmpty.length <= 1 && ms.volumes.length <= 1) return false;
+
+    const archSel = _getSelectedArchItems();
+    const archCount = archSel.volumes.length + archSel.terrain.length + archSel.circulation.length + archSel.slab.length + archSel.canopy.length;
+    const gids = [...new Set([...archSel.volumes, ...archSel.terrain, ...archSel.circulation, ...archSel.slab, ...archSel.canopy].map(x => x.groupId).filter(Boolean))];
 
     const p = document.createElement('div');
     p.className = 'panel-section sel-filter-panel';
     p.innerHTML = `
       <div class="panel-title">
         <span>Selection Filter (Revit-style)</span>
-        <span>${total} selected</span>
+        <span>${total} selected${gids.length === 1 ? ' · ' + gids[0] : ''}</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:2px;">
         ${nonEmpty.map(([k, lbl]) => `
@@ -2901,6 +3557,18 @@
           </label>
         `).join('')}
       </div>
+      ${archCount >= 2 ? `
+        <div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:4px;">
+          <div class="row-between">
+            <button type="button" class="btn" id="btnFilterGroup" style="flex:1;">Group Assembly</button>
+            <button type="button" class="btn subtle" id="btnFilterUngroup" style="flex:1;">Ungroup</button>
+          </div>
+          <div class="row-between">
+            <button type="button" class="btn subtle" id="btnFilterRotL" style="flex:1;">Rotate -15°</button>
+            <button type="button" class="btn subtle" id="btnFilterRotR" style="flex:1;">Rotate +15°</button>
+          </div>
+        </div>
+      ` : ''}
       <div class="bar-group" style="justify-content:space-between;margin-top:4px;">
         <button type="button" class="btn subtle" id="btnFilterCheckAll">All</button>
         <button type="button" class="btn subtle" id="btnFilterCheckNone">None</button>
@@ -2909,6 +3577,14 @@
       </div>
     `;
     body.appendChild(p);
+    const btnFG = p.querySelector('#btnFilterGroup');
+    if (btnFG) btnFG.addEventListener('click', groupSelected);
+    const btnFU = p.querySelector('#btnFilterUngroup');
+    if (btnFU) btnFU.addEventListener('click', ungroupSelected);
+    const btnFRL = p.querySelector('#btnFilterRotL');
+    if (btnFRL) btnFRL.addEventListener('click', () => rotateSelectedGroup(-15));
+    const btnFRR = p.querySelector('#btnFilterRotR');
+    if (btnFRR) btnFRR.addEventListener('click', () => rotateSelectedGroup(15));
     p.querySelector('#btnFilterCheckAll').addEventListener('click', () => {
       p.querySelectorAll('.chk-sel-filter').forEach(cb => { cb.checked = true; });
     });
@@ -2948,6 +3624,14 @@
       } else if (state.selectedItem.kind === 'circulation') {
         const circ = (state.circulations || []).find(c => c.id === state.selectedItem.id);
         if (circ) { renderSelectedCirculation(body, circ); return; }
+        state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'slab') {
+        const sl = (state.slabs || []).find(s => s.id === state.selectedItem.id);
+        if (sl) { renderSelectedSlab(body, sl); return; }
+        state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'canopy') {
+        const cn = (state.canopies || []).find(c => c.id === state.selectedItem.id);
+        if (cn) { renderSelectedCanopy(body, cn); return; }
         state.selectedItem = null;
       } else if (state.selectedItem.kind === 'tree') {
         const tr = (state.placedTrees || []).find(t => t.id === state.selectedItem.id);
@@ -3289,12 +3973,32 @@
       });
     }
 
-    // Earthwork Panel
+    // Foundation / Earthwork Panel (Soil Fill vs Lifted on Structural Posts)
+    const isLiftedPosts = vol.foundationMode === 'posts';
     const ewPanel = document.createElement('div');
     ewPanel.className = 'panel-section';
     const warnWall = ew.maxCutDepth > 2.0 || ew.maxFillHeight > 2.0;
     ewPanel.innerHTML = `
-      <div class="panel-title">Slope Contact &amp; Earthwork</div>
+      <div class="panel-title">
+        <span>Foundation &amp; Earthwork</span>
+        <span>${isLiftedPosts ? 'Lifted Structure' : 'Soil Fill'}</span>
+      </div>
+      <div class="field">
+        <label>Below-Floor Support</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${!isLiftedPosts ? 'active' : ''}" data-fmode="fill" style="flex:1;">Soil Fill</button>
+          <button type="button" class="seg-btn ${isLiftedPosts ? 'active' : ''}" data-fmode="posts" style="flex:1;">Lifted (Structure)</button>
+        </div>
+      </div>
+      ${isLiftedPosts ? `
+        <div class="row-between">
+          <div class="field" style="flex:1;">
+            <label>Post Grid Spacing (m)</label>
+            <input type="number" id="inVolPostSpacing" step="0.5" min="1.8" max="8" value="${(vol.postSpacing || 3.5).toFixed(1)}" />
+          </div>
+          <button type="button" class="btn" id="btnLiftClearSlope" style="align-self:flex-end;" title="Lift mass clear above slope/pad/slab on structural posts">Lift Clear</button>
+        </div>
+      ` : ''}
       <div class="earth-box">
         <div class="earth-stat"><div class="k">Cut Soil</div><div class="v m-cut" id="liveVolCut">${ew.cutVol.toFixed(1)} m³</div></div>
         <div class="earth-stat"><div class="k">Fill Soil</div><div class="v m-fill" id="liveVolFill">${ew.fillVol.toFixed(1)} m³</div></div>
@@ -3304,6 +4008,25 @@
       ${warnWall ? '<div class="warn-line">Brief note: cut/fill exceeds ~2.0 m single wall limit — consider stepping, lifting on posts, or moving along contour.</div>' : ''}
     `;
     body.appendChild(ewPanel);
+    ewPanel.querySelectorAll('[data-fmode]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        updateVolume(vol.id, { foundationMode: btn.dataset.fmode }, { forceSidebar: true });
+      });
+    });
+    const inPS = document.getElementById('inVolPostSpacing');
+    if (inPS) {
+      inPS.addEventListener('change', (e) => {
+        updateVolume(vol.id, { postSpacing: Math.max(1.8, Math.min(8, parseFloat(e.target.value) || 3.5)) }, { forceSidebar: true });
+      });
+    }
+    const btnLiftClr = document.getElementById('btnLiftClearSlope');
+    if (btnLiftClr) {
+      btnLiftClr.addEventListener('click', () => {
+        const supMax = Math.max(ew.maxGZ, eng.getSupportSurfaceZ(vol.x, vol.y));
+        updateVolume(vol.id, { foundationMode: 'posts', zBase: Math.round((supMax + 0.8) * 100) / 100 }, { forceSidebar: true });
+        toast('Lifted mass clear above slope/pad/slab on structural posts');
+      });
+    }
 
     // Water Collection & Routing Panel for this Space Bubble
     if (vol.ref !== 'D1' && vol.ref !== 'D10') {
@@ -3659,6 +4382,8 @@
       ['buildings', 'Context Buildings', 'buildings'],
       ['plotBuildings', 'Existing Buildings Inside Plot', null],
       ['trees', 'Site Vegetation (Trees)', 'trees'],
+      ['slabs', 'Cantilever / Lifted Slabs', null],
+      ['canopies', 'Semi-Open Shade Canopies', null],
       ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
       ['transparentBubbles', 'Transparent Masses & Circulation', null],
       ['labels3d', '3D Space Names', null],
@@ -3691,6 +4416,21 @@
         </div>
       `).join('') +
       `<div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:3px;">` +
+      `<div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Object Opacity (100% Solid)</span>
+        <div style="display:flex;align-items:center;gap:5px;">
+          <input type="range" id="rngSideObjectOpacity" min="0.15" max="1" step="0.05" value="${(Number(state.objectOpacity) || 0.72).toFixed(2)}" style="width:74px;" title="Adjust object opacity up to 100% solid opaque" />
+          <span id="lblSideObjectOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.objectOpacity) || 0.72) * 100)}%</span>
+        </div>
+      </div>` +
+      `<div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Navigation Input</span>
+        <div class="segmented" id="inputModeSwitch" style="padding:1px;">
+          <button type="button" class="seg-btn ${state.inputMode === 'auto' ? 'active' : ''}" data-imode="auto" style="padding:1px 5px;font-size:10px;">Auto</button>
+          <button type="button" class="seg-btn ${state.inputMode === 'trackpad' ? 'active' : ''}" data-imode="trackpad" style="padding:1px 5px;font-size:10px;">Touchpad</button>
+          <button type="button" class="seg-btn ${state.inputMode === 'mouse' ? 'active' : ''}" data-imode="mouse" style="padding:1px 5px;font-size:10px;">Mouse</button>
+        </div>
+      </div>` +
       `<div class="layer-row-color">
         <span style="font-size:11px;color:var(--ink-muted);">Google Earth Opacity</span>
         <div style="display:flex;align-items:center;gap:5px;">
@@ -3776,9 +4516,21 @@
     });
     layerPanel.querySelectorAll('input[data-layer]').forEach(cb => {
       cb.addEventListener('change', () => {
+        if (cb.dataset.layer === 'transparentBubbles') {
+          setObjectOpacity(cb.checked ? 0.65 : 1.0);
+          return;
+        }
         state.layers[cb.dataset.layer] = cb.checked;
         refreshAll();
       });
+    });
+    const rngSideOp = document.getElementById('rngSideObjectOpacity');
+    if (rngSideOp) {
+      rngSideOp.addEventListener('input', () => setObjectOpacity(parseFloat(rngSideOp.value), { silentUndo: true }));
+      rngSideOp.addEventListener('change', () => persistAutoNow());
+    }
+    layerPanel.querySelectorAll('#inputModeSwitch [data-imode]').forEach(btn => {
+      btn.addEventListener('click', () => setInputMode(btn.dataset.imode));
     });
     const rngGe = document.getElementById('rngGoogleEarthOpacity');
     if (rngGe) {
@@ -3907,6 +4659,8 @@
           state.annotations = JSON.parse(JSON.stringify(it.annotations || []));
           state.terrainMods = JSON.parse(JSON.stringify(it.terrainMods || [])).map(m => siteTools.normalizeTerrainMod(m));
           state.circulations = JSON.parse(JSON.stringify(it.circulations || [])).map(c => siteTools.normalizeCirculation(c));
+          state.slabs = JSON.parse(JSON.stringify(it.slabs || [])).map(s => siteTools.normalizeSlab(s));
+          state.canopies = JSON.parse(JSON.stringify(it.canopies || [])).map(c => siteTools.normalizeCanopy(c));
           state.placedTrees = JSON.parse(JSON.stringify(it.placedTrees || [])).map(t => siteTools.normalizePlacedTree(t));
           state.waterways = JSON.parse(JSON.stringify(it.waterways || [])).map(w => siteTools.normalizeWaterway(w));
           state.waterNodes = JSON.parse(JSON.stringify(it.waterNodes || [])).map(n => siteTools.normalizeWaterNode(n));
@@ -4003,6 +4757,8 @@
       annotations: JSON.parse(JSON.stringify(state.annotations)),
       terrainMods: JSON.parse(JSON.stringify(state.terrainMods || [])),
       circulations: JSON.parse(JSON.stringify(state.circulations || [])),
+      slabs: JSON.parse(JSON.stringify(state.slabs || [])),
+      canopies: JSON.parse(JSON.stringify(state.canopies || [])),
       placedTrees: JSON.parse(JSON.stringify(state.placedTrees || [])),
       waterways: JSON.parse(JSON.stringify(state.waterways || [])),
       waterNodes: JSON.parse(JSON.stringify(state.waterNodes || [])),
@@ -4200,10 +4956,15 @@
   const opaqueBtnEl = document.getElementById('btn3dOpaqueToggle');
   if (opaqueBtnEl) {
     opaqueBtnEl.addEventListener('click', () => {
-      state.layers.transparentBubbles = state.layers.transparentBubbles === false;
-      refreshAll({ forceSidebar: true });
-      toast(state.layers.transparentBubbles ? 'Masses & Circulation Transparent' : 'Masses & Circulation Solid Opaque');
+      const goOpaque = (Number(state.objectOpacity) || 0.72) < 0.995;
+      setObjectOpacity(goOpaque ? 1.0 : 0.60, { forceSidebar: true });
+      toast(goOpaque ? 'Objects 100% Solid Opaque' : 'Objects Translucent (60%)');
     });
+  }
+  const rngHudOp = document.getElementById('rngObjectOpacity');
+  if (rngHudOp) {
+    rngHudOp.addEventListener('input', () => setObjectOpacity(parseFloat(rngHudOp.value), { silentUndo: true }));
+    rngHudOp.addEventListener('change', () => persistAutoNow());
   }
   const labels3dBtnEl = document.getElementById('btn3dLabelsToggle');
   if (labels3dBtnEl) {
@@ -4520,13 +5281,16 @@
     const names = {
       select: 'Select tool (V)',
       terrain: 'Terrain Pad / Retaining Wall tool (P)',
+      slab: 'Cantilever / Lifted Slab Terrace tool (Shift+P)',
+      canopy: 'Semi-Open Shade Canopy tool (Y)',
       ramp: 'Parametric Ramp tool (K)',
       stair: 'Parametric Stair tool (J)',
+      tree: 'Tree Placer tool (T)',
       water: 'Waterways & Water Nodes tool (H)',
       dimension: 'Dimension tool (D)',
       line: 'Line / Arrow tool (L)',
       text: 'Text Annotation tool (A)',
-      section: 'Section Plane tool (C)'
+      section: 'Create New Section Plane tool (C)'
     };
     toast(names[toolName] || toolName);
   }
@@ -4574,7 +5338,9 @@
     if (hasMod) return;
 
     if (k === 'v') { setTool('select'); }
+    else if (k === 'p' && e.shiftKey) { setTool('slab'); }
     else if (k === 'p') { setTool('terrain'); }
+    else if (k === 'y') { setTool('canopy'); }
     else if (k === 'k') { setTool('ramp'); }
     else if (k === 'j') { setTool('stair'); }
     else if (k === 't') { setTool('tree'); }
@@ -4645,10 +5411,9 @@
       const sel = state.selectedIds.map(getVolume).filter(Boolean);
       updateVolumesBatch(sel.map(v => ({ id: v.id, zBase: Math.round(eng.getGroundZ(v.x, v.y) * 100) / 100 })));
       toast('Snapped Z to slope');
-    } else if ((k === 'q' || k === 'e') && state.selectedIds.length) {
-      const delta = (k === 'q' ? 15 : -15) * Math.PI / 180;
-      const sel = state.selectedIds.map(getVolume).filter(Boolean);
-      updateVolumesBatch(sel.map(v => ({ id: v.id, rot: (v.rot || 0) + delta })));
+    } else if ((k === 'q' || k === 'e') && (state.selectedIds.length || getMultiSelectCount() > 0)) {
+      const deg = k === 'q' ? 15 : -15;
+      rotateSelectedGroup(deg);
     } else if ((e.key === '[' || e.key === ']') && state.selectedIds.length) {
       const dh = e.key === ']' ? 0.2 : -0.2;
       const sel = state.selectedIds.map(getVolume).filter(Boolean);
@@ -4669,6 +5434,8 @@
         else if (state.selectedItem.kind === 'line' || state.selectedItem.kind === 'text') deleteAnnotation(state.selectedItem.id);
         else if (state.selectedItem.kind === 'terrain') deleteTerrainMod(state.selectedItem.id);
         else if (state.selectedItem.kind === 'circulation') deleteCirculation(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'slab') deleteSlab(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'canopy') deleteCanopy(state.selectedItem.id);
         else if (state.selectedItem.kind === 'tree') deletePlacedTree(state.selectedItem.id);
         else if (state.selectedItem.kind === 'waterway') deleteWaterway(state.selectedItem.id);
         else if (state.selectedItem.kind === 'waternode') deleteWaterNode(state.selectedItem.id);
@@ -4695,6 +5462,11 @@
   window.__GROUNDWORK_APP__ = {
     getState: () => state,
     placeStarterProgram,
+    placeSpaceAt,
+    getVolume,
+    updateVolume,
+    selectVolume,
+    updateActivePlane,
     clearBoard,
     alignSelectedVolumes,
     snapVolumeToNearest,
@@ -4705,9 +5477,23 @@
     addCirculation,
     updateCirculation,
     deleteCirculation,
+    addSlab,
+    updateSlab,
+    deleteSlab,
+    addCanopy,
+    updateCanopy,
+    deleteCanopy,
     addPlacedTree,
     updatePlacedTree,
     deletePlacedTree,
+    addSectionPlane,
+    groupSelected,
+    ungroupSelected,
+    captureGroupTransformOrigin,
+    applyGroupTransform,
+    rotateSelectedGroup,
+    setObjectOpacity,
+    setInputMode,
     setMultiSelection,
     filterMultiSelection,
     deleteMultiSelection,

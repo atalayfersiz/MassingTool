@@ -24,10 +24,13 @@
       this.lastPadSlices = [];
       this.padEdgeHandles = [];
       this.lastCircSlices = [];
+      this.lastSlabSlices = [];
+      this.lastCanopySlices = [];
       this.lastTreeBoxes = [];
       this.lastWaterwayBoxes = [];
       this.lastWaterNodeBoxes = [];
       this.snapGuides = [];
+      this._touchNav = null;
 
       this._bindEvents();
     }
@@ -98,6 +101,30 @@
       this.canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
         const pos = this._getPointerPos(e);
+        const state = this.api.getState();
+        const imode = (state && state.inputMode) || 'auto';
+        if (e.ctrlKey) {
+          const before = this.screenToSec(pos.x, pos.y);
+          const dy = Math.max(-80, Math.min(80, e.deltaY));
+          const factor = Math.exp(-dy * 0.0085);
+          this.cam.pxPerM = Math.max(1.8, Math.min(48, this.cam.pxPerM * factor));
+          const after = this.screenToSec(pos.x, pos.y);
+          this.cam.cs += before.s - after.s;
+          this.cam.cz += before.z - after.z;
+          this.render();
+          return;
+        }
+        const isTrackpadPan = imode === 'trackpad' || (
+          imode === 'auto' &&
+          e.deltaMode === 0 &&
+          (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48))
+        );
+        if (isTrackpadPan) {
+          this.cam.cs += e.deltaX / this.cam.pxPerM;
+          this.cam.cz -= e.deltaY / this.cam.pxPerM;
+          this.render();
+          return;
+        }
         const before = this.screenToSec(pos.x, pos.y);
         const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
         this.cam.pxPerM = Math.max(1.8, Math.min(48, this.cam.pxPerM * factor));
@@ -106,6 +133,42 @@
         this.cam.cz += before.z - after.z;
         this.render();
       }, { passive: false });
+
+      this.canvas.addEventListener('touchstart', (e) => {
+        if (e.touches && e.touches.length === 2) {
+          e.preventDefault();
+          const r = this.canvas.getBoundingClientRect();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          this._touchNav = {
+            dist: Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)),
+            mx: ((t0.clientX + t1.clientX) * 0.5) - r.left,
+            my: ((t0.clientY + t1.clientY) * 0.5) - r.top
+          };
+        }
+      }, { passive: false });
+
+      this.canvas.addEventListener('touchmove', (e) => {
+        if (this._touchNav && e.touches && e.touches.length === 2) {
+          e.preventDefault();
+          const r = this.canvas.getBoundingClientRect();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+          const mx = ((t0.clientX + t1.clientX) * 0.5) - r.left;
+          const my = ((t0.clientY + t1.clientY) * 0.5) - r.top;
+          const before = this.screenToSec(mx, my);
+          const scale = dist / this._touchNav.dist;
+          this.cam.pxPerM = Math.max(1.8, Math.min(48, this.cam.pxPerM * scale));
+          const after = this.screenToSec(mx, my);
+          this.cam.cs += (before.s - after.s) - (mx - this._touchNav.mx) / this.cam.pxPerM;
+          this.cam.cz += (before.z - after.z) + (my - this._touchNav.my) / this.cam.pxPerM;
+          this._touchNav.dist = dist;
+          this._touchNav.mx = mx;
+          this._touchNav.my = my;
+          this.render();
+        }
+      }, { passive: false });
+
+      this.canvas.addEventListener('touchend', () => { this._touchNav = null; });
 
       this.canvas.addEventListener('dblclick', (e) => {
         const pos = this._getPointerPos(e);
@@ -204,11 +267,11 @@
           return;
         }
 
-        // Section Terrain Pad draw tool (creates level pad along active section cut)
-        if (state.tool === 'terrain') {
+        // Section Terrain Pad or Cantilever Slab draw tool
+        if (state.tool === 'terrain' || state.tool === 'slab') {
           const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
           this.dragState = {
-            type: 'tmod-sec-draw',
+            type: state.tool === 'slab' ? 'slab-sec-draw' : 'tmod-sec-draw',
             startPos: pos,
             currPos: pos,
             startSec: sec,
@@ -226,7 +289,9 @@
           const eng = window.GROUNDWORK_ENGINE;
           const basis = eng.getPlaneBasis(plane);
           const wp = eng.planeToWorld(sec.s, 0, basis);
-          const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y);
+          const gz = eng.getSupportSurfaceZ
+            ? eng.getSupportSurfaceZ(wp.x, wp.y)
+            : (eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y));
           const rawTree = {
             kind: state.treeDrawKind || 'canopy',
             radius: state.treeDrawRadius || 3.4,
@@ -234,7 +299,7 @@
             y: Math.round(wp.y * 100) / 100
           };
           if (Math.abs(sec.z - gz) >= 1.2) {
-            rawTree.zBase = Math.round(sec.z * 100) / 100;
+            rawTree.z = Math.round(sec.z * 100) / 100;
           }
           this.api.addPlacedTree(rawTree);
           this.render();
@@ -330,23 +395,35 @@
               startZ: sec.z
             };
           } else {
-            const origins = {};
-            for (const id of this.api.getState().selectedIds) {
-              const v = this.api.getVolume(id);
-              if (v) origins[id] = { x: v.x, y: v.y, zBase: v.zBase };
+            const stNow = this.api.getState();
+            const msNow = stNow.multiSelected || {};
+            const hasMixed = ((msNow.terrain || []).length + (msNow.circulation || []).length + (msNow.slab || []).length + (msNow.canopy || []).length) > 0;
+            if (hasMixed && this.api.captureGroupTransformOrigin) {
+              const groupOrigin = this.api.captureGroupTransformOrigin({ kind: 'volume', id: vol.id });
+              this.dragState = {
+                type: 'group-move',
+                startSec: sec,
+                groupOrigin
+              };
+            } else {
+              const origins = {};
+              for (const id of stNow.selectedIds) {
+                const v = this.api.getVolume(id);
+                if (v) origins[id] = { x: v.x, y: v.y, zBase: v.zBase };
+              }
+              this.dragState = {
+                type: 'move',
+                id: vol.id,
+                startSec: sec,
+                origSlice: {
+                  sMin: hit.slice.sMin,
+                  sMax: hit.slice.sMax,
+                  zBase: hit.slice.zBase,
+                  zTop: hit.slice.zTop
+                },
+                origins
+              };
             }
-            this.dragState = {
-              type: 'move',
-              id: vol.id,
-              startSec: sec,
-              origSlice: {
-                sMin: hit.slice.sMin,
-                sMax: hit.slice.sMax,
-                zBase: hit.slice.zBase,
-                zTop: hit.slice.zTop
-              },
-              origins
-            };
           }
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
@@ -403,6 +480,11 @@
         // 5b. Terrain pad push/pull click & drag in Section
         const padHit = this._hitTestTerrainModSlice(sec);
         if (padHit) {
+          if (e.shiftKey && this.api.toggleSelectItem) {
+            this.api.toggleSelectItem('terrain', padHit.mod.id);
+            this.render();
+            return;
+          }
           this.api.selectItem('terrain', padHit.mod.id);
           this.api.pushUndo();
           const sp0 = padHit.spans[0];
@@ -421,10 +503,54 @@
           return;
         }
 
+        // 5b-2. Cantilever Slab click & vertical Z push/pull in Section
+        const slabHit = this._hitTestSlabSlice(sec);
+        if (slabHit) {
+          if (e.shiftKey && this.api.toggleSelectItem) {
+            this.api.toggleSelectItem('slab', slabHit.slab.id);
+            this.render();
+            return;
+          }
+          this.api.selectItem('slab', slabHit.slab.id);
+          this.api.pushUndo();
+          this.dragState = {
+            type: 'slab-z',
+            slabId: slabHit.slab.id,
+            startZ: sec.z,
+            origZTop: slabHit.slab.zTop,
+            midS: (slabHit.sMin + slabHit.sMax) * 0.5
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
+        // 5b-3. Shade Canopy click & vertical Z drag in Section
+        const canopyHit = this._hitTestCanopySlice(sec);
+        if (canopyHit) {
+          if (e.shiftKey && this.api.toggleSelectItem) {
+            this.api.toggleSelectItem('canopy', canopyHit.canopy.id);
+            this.render();
+            return;
+          }
+          this.api.selectItem('canopy', canopyHit.canopy.id);
+          this.api.pushUndo();
+          this.dragState = {
+            type: 'canopy-z',
+            canopyId: canopyHit.canopy.id,
+            startZ: sec.z,
+            origZEave: canopyHit.zEave
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
         // 5c. Ramp / Stair body click in Section
         const circHit = this._hitTestCircSlice(sec);
         if (circHit) {
-          this.api.selectItem('circulation', circHit.circ.id);
+          if (e.shiftKey && this.api.toggleSelectItem) this.api.toggleSelectItem('circulation', circHit.circ.id);
+          else this.api.selectItem('circulation', circHit.circ.id);
           this.render();
           return;
         }
@@ -494,7 +620,7 @@
           else if (state.tool === 'text') this.canvas.style.cursor = 'text';
           else if (state.tool === 'dimension' || state.tool === 'line') this.canvas.style.cursor = 'crosshair';
           else if (this._hitTestSelectedDimEndpoint(pos.x, pos.y) || this._hitTestSelectedLineEndpoint(pos.x, pos.y) || this._hitTestDimTextBox(pos.x, pos.y)) this.canvas.style.cursor = 'pointer';
-          else if (this._hitTestCircLiftHandle(pos.x, pos.y) || this._hitTestTerrainModSlice(sec)) this.canvas.style.cursor = 'ns-resize';
+          else if (this._hitTestCircLiftHandle(pos.x, pos.y) || this._hitTestTerrainModSlice(sec) || this._hitTestSlabSlice(sec) || this._hitTestCanopySlice(sec)) this.canvas.style.cursor = 'ns-resize';
           else if (state.layers.annotations && this._hitTestAnnotations(pos.x, pos.y)) this.canvas.style.cursor = 'move';
           else if (hit && hit.mode === 'height') this.canvas.style.cursor = 'ns-resize';
           else if (hit) this.canvas.style.cursor = 'move';
@@ -647,10 +773,42 @@
           return;
         }
 
-        if (this.dragState.type === 'tmod-sec-draw') {
+        if (this.dragState.type === 'group-move' && this.api.applyGroupTransform) {
+          const ds = sec.s - this.dragState.startSec.s;
+          const dz = sec.z - this.dragState.startSec.z;
+          const activePlane = this.api.getActivePlane();
+          const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(activePlane);
+          this.api.applyGroupTransform(this.dragState.groupOrigin, ds * basis.tx, ds * basis.ty, 0, dz, {
+            silentUndo: true,
+            sourceView: 'section',
+            adaptToHill: Math.abs(dz) < 0.05
+          });
+          return;
+        }
+
+        if (this.dragState.type === 'tmod-sec-draw' || this.dragState.type === 'slab-sec-draw') {
           this.dragState.currPos = pos;
           this.dragState.currSec = sec;
           this.render();
+          return;
+        }
+
+        if (this.dragState.type === 'slab-z') {
+          let rawZ = this.dragState.origZTop + (sec.z - this.dragState.startZ);
+          if (state.layers.snap !== false && !e.altKey) {
+            const sp = this._computeSecPadSnap(this.dragState.slabId, this.dragState.midS, rawZ);
+            rawZ = sp.z;
+            this.snapGuides = sp.guides || [];
+          } else {
+            this.snapGuides = [];
+          }
+          this.api.updateSlab(this.dragState.slabId, { zTop: Math.round(rawZ * 100) / 100 }, { silentUndo: true, sourceView: 'section' });
+          return;
+        }
+
+        if (this.dragState.type === 'canopy-z') {
+          const newZEave = Math.round((this.dragState.origZEave + (sec.z - this.dragState.startZ)) * 100) / 100;
+          this.api.updateCanopy(this.dragState.canopyId, { autoHeight: false, zEave: newZEave }, { silentUndo: true, sourceView: 'section' });
           return;
         }
 
@@ -714,7 +872,7 @@
       this.canvas.addEventListener('pointerup', (e) => {
         if (!this.dragState) return;
         this.snapGuides = [];
-        if (this.dragState.type === 'tmod-sec-draw') {
+        if (this.dragState.type === 'tmod-sec-draw' || this.dragState.type === 'slab-sec-draw') {
           const d = this.dragState;
           const s1 = d.startSec.s, s2 = d.currSec.s;
           let sMin = Math.min(s1, s2), sMax = Math.max(s1, s2);
@@ -730,13 +888,24 @@
             eng.planeToWorld(sMax, 4, d.basis),
             eng.planeToWorld(sMin, 4, d.basis)
           ].map(p => ({ x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 }));
-          this.api.addTerrainMod({
-            shape: 'poly',
-            pts,
-            mode: 'level',
-            targetZ: Math.round(d.currSec.z * 100) / 100,
-            rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10
-          });
+          if (d.type === 'slab-sec-draw') {
+            this.api.addSlab({
+              shape: 'poly',
+              pts,
+              zTop: Math.round(d.currSec.z * 100) / 100,
+              thickness: 0.35,
+              supportMode: 'cantilever',
+              rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10
+            });
+          } else {
+            this.api.addTerrainMod({
+              shape: 'poly',
+              pts,
+              mode: 'level',
+              targetZ: Math.round(d.currSec.z * 100) / 100,
+              rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10
+            });
+          }
         }
         if (this.dragState.type === 'marquee') {
           const a = this.screenToSec(this.dragState.startPos.x, this.dragState.startPos.y);
@@ -747,7 +916,7 @@
           if (Math.hypot(this.dragState.currPos.x - this.dragState.startPos.x, this.dragState.currPos.y - this.dragState.startPos.y) > 6) {
             const st = this.api.getState();
             const pl = this.api.getActivePlane();
-            const hits = { volumes: [], terrain: [], circulation: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] };
+            const hits = { volumes: [], terrain: [], circulation: [], slab: [], canopy: [], tree: [], waterway: [], waternode: [], annotation: [], dim: [] };
             const matchBox = (s0, s1, z0, z1) => {
               const loS = Math.min(s0, s1), hiS = Math.max(s0, s1);
               const loZ = Math.min(z0, z1), hiZ = Math.max(z0, z1);
@@ -768,6 +937,12 @@
             }
             for (const cs of (this.lastCircSlices || [])) {
               if (matchBox(cs.sMin, cs.sMax, cs.zMin, cs.zMax)) hits.circulation.push(cs.circ.id);
+            }
+            for (const sls of (this.lastSlabSlices || [])) {
+              if (matchBox(sls.sMin, sls.sMax, sls.zBot, sls.zTop)) hits.slab.push(sls.slab.id);
+            }
+            for (const cns of (this.lastCanopySlices || [])) {
+              if (matchBox(cns.sMin, cns.sMax, cns.zEave - 0.5, cns.zPeak + 0.5)) hits.canopy.push(cns.canopy.id);
             }
             for (const tb of (this.lastTreeBoxes || [])) {
               if (matchBox(tb.sMin, tb.sMax, tb.zMin, tb.zMax)) hits.tree.push(tb.tree.id);
@@ -939,6 +1114,13 @@
         this.canvas.height = Math.round(h * dpr);
       }
       this.render();
+    }
+
+    _getObjOpacity(state) {
+      if (state && Number.isFinite(Number(state.objectOpacity))) {
+        return Math.max(0.15, Math.min(1.0, Number(state.objectOpacity)));
+      }
+      return (state && state.layers && state.layers.transparentBubbles === false) ? 1.0 : 0.72;
     }
 
     _palette() {
@@ -1172,9 +1354,10 @@
         ctx.restore();
       }
 
-      // 3. Draw site boundary intersections + original dashed grade + Terrain Pad Cut/Fill & Retaining Walls + Water System
+      // 3. Draw site boundary intersections + Terrain Pads + Slabs + Circulations + Water System + Trees
       this._drawSiteBoundaryTicks(ctx, basis, h, pal);
       this._drawTerrainModSlices(ctx, state, plane, basis, pal);
+      this._drawSlabSlices(ctx, state, plane, basis, pal);
       this._drawCirculationSlices(ctx, state, plane, pal);
       this._drawWaterSystemSlices(ctx, state, plane, basis, pal);
       this._drawPlacedTreeSlices(ctx, state, plane, basis, pal);
@@ -1198,7 +1381,9 @@
         }
       }
 
-      // 5. Draw cut space volumes ON TOP
+      // 5. Draw cut space volumes ON TOP (plus structural support posts for lifted masses)
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
       for (const sl of slices) {
         if (sl.kind !== 'cut') continue;
         const p1 = this.secToScreen(sl.sMin, sl.zTop);
@@ -1212,6 +1397,31 @@
           : [{ s: sl.sMin, z: sl.zTop }, { s: sl.sMax, z: sl.zTop }];
 
         ctx.save();
+        // Structural columns & bearer beam beneath lifted mass (foundationMode === 'posts')
+        if (sl.vol.foundationMode === 'posts') {
+          const spanS = Math.max(0.5, sl.sMax - sl.sMin);
+          const sp = Math.max(1.8, Math.min(8.0, Number(sl.vol.postSpacing) || 3.5));
+          const nCols = Math.max(2, Math.round(spanS / sp) + 1);
+          const b0L = this.secToScreen(sl.sMin, sl.zBase);
+          const b1R = this.secToScreen(sl.sMax, sl.zBase - 0.24);
+          ctx.fillStyle = state.theme === 'dark' ? '#7a7368' : '#575148';
+          ctx.fillRect(b0L.x, b0L.y, Math.max(4, b1R.x - b0L.x), Math.max(3, b1R.y - b0L.y));
+          for (let ci = 0; ci < nCols; ci++) {
+            const sv = sl.sMin + 0.35 + Math.max(0, spanS - 0.7) * (nCols > 1 ? ci / (nCols - 1) : 0.5);
+            const wp = eng.planeToWorld(sv, 0, basis);
+            const supZ = eng.getSupportSurfaceZ
+              ? eng.getSupportSurfaceZ(wp.x, wp.y, { maxZ: sl.zBase + 0.05 })
+              : eng.getGroundZ(wp.x, wp.y);
+            if (sl.zBase - supZ > 0.2) {
+              const ptT = this.secToScreen(sv, sl.zBase - 0.22);
+              const ptB = this.secToScreen(sv, supZ);
+              const colW = Math.max(3.2, 0.28 * this.cam.pxPerM);
+              ctx.fillRect(ptT.x - colW * 0.5, ptT.y, colW, Math.max(2, ptB.y - ptT.y));
+              ctx.fillRect(ptB.x - colW * 1.0, ptB.y - 2.5, colW * 2.0, 3.5);
+            }
+          }
+        }
+
         // Closed polygonal volume + pitched roof profile
         ctx.beginPath();
         const b0 = this.secToScreen(sl.sMin, sl.zBase);
@@ -1223,8 +1433,8 @@
           ctx.lineTo(sp.x, sp.y);
         }
         ctx.closePath();
-        const isOpaque = state.layers.transparentBubbles === false;
-        ctx.fillStyle = this._rgba(cat.color, isOpaque ? (isSel ? 0.92 : 0.82) : (isSel ? 0.36 : 0.24));
+        const fillAlpha = isFullOpaque ? 1.0 : Math.min(0.95, Math.max(0.12, isSel ? objOp * 0.82 : objOp * 0.68));
+        ctx.fillStyle = this._rgba(cat.color, fillAlpha);
         ctx.fill();
 
         // Floor dividers when multi-floor
@@ -1299,7 +1509,7 @@
         ctx.textBaseline = 'middle';
         let labelInk = pal.ink;
         let labelSub = pal.inkSub;
-        if (state.layers.transparentBubbles === false && bw >= 54 && bh >= 28) {
+        if (fillAlpha >= 0.62 && bw >= 54 && bh >= 28) {
           const hm = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(cat.color || '');
           if (hm) {
             const yiq = (parseInt(hm[1], 16) * 299 + parseInt(hm[2], 16) * 587 + parseInt(hm[3], 16) * 114) / 1000;
@@ -1344,6 +1554,9 @@
         ctx.restore();
       }
 
+      // 5b. Shade Canopies drawn above volumes
+      this._drawCanopySlices(ctx, state, plane, basis, pal);
+
       // Magnetic Snap Guides in Section
       if (this.snapGuides && this.snapGuides.length > 0) {
         this._drawSnapGuides(ctx, pal, state.theme === 'dark');
@@ -1379,22 +1592,25 @@
         ctx.restore();
       }
 
-      // Section Terrain Pad creation preview
-      if (this.dragState && this.dragState.type === 'tmod-sec-draw') {
+      // Section Terrain Pad / Cantilever Slab creation preview
+      if (this.dragState && (this.dragState.type === 'tmod-sec-draw' || this.dragState.type === 'slab-sec-draw')) {
+        const isSlab = this.dragState.type === 'slab-sec-draw';
         const s = this.dragState.startPos;
         const c = this.dragState.currPos;
         const rx = Math.min(s.x, c.x), ry = Math.min(s.y, c.y);
         const rw = Math.max(8, Math.abs(c.x - s.x)), rh = Math.max(4, Math.abs(c.y - s.y));
-        const col = state.theme === 'dark' ? '#c28b5a' : '#8c5a2b';
+        const col = isSlab ? (state.theme === 'dark' ? '#b8b0a2' : '#575249') : (state.theme === 'dark' ? '#c28b5a' : '#8c5a2b');
         ctx.save();
-        ctx.fillStyle = state.theme === 'dark' ? 'rgba(194,139,90,0.16)' : 'rgba(140,90,43,0.14)';
+        ctx.fillStyle = isSlab
+          ? (state.theme === 'dark' ? 'rgba(184,176,162,0.22)' : 'rgba(87,82,73,0.16)')
+          : (state.theme === 'dark' ? 'rgba(194,139,90,0.16)' : 'rgba(140,90,43,0.14)');
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.6;
         ctx.setLineDash([5, 4]);
         ctx.fillRect(rx, ry, rw, rh);
         ctx.strokeRect(rx, ry, rw, rh);
         ctx.setLineDash([]);
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = isSlab ? 3.2 : 2.2;
         ctx.beginPath();
         ctx.moveTo(rx, c.y);
         ctx.lineTo(rx + rw, c.y);
@@ -1403,7 +1619,7 @@
         ctx.fillStyle = col;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'bottom';
-        ctx.fillText(`Pad Z=${this.dragState.currSec.z.toFixed(2)}m · W=${Math.abs(this.dragState.currSec.s - this.dragState.startSec.s).toFixed(1)}m`, rx + 2, c.y - 4);
+        ctx.fillText(`${isSlab ? 'Slab' : 'Pad'} Z=${this.dragState.currSec.z.toFixed(2)}m · W=${Math.abs(this.dragState.currSec.s - this.dragState.startSec.s).toFixed(1)}m`, rx + 2, c.y - 4);
         ctx.restore();
       }
 
@@ -2010,6 +2226,19 @@
           }
         }
       }
+      for (const sls of (this.lastSlabSlices || [])) {
+        const err = Math.abs(rawZBase - sls.zTop);
+        if (err < zTol && (!bestZ || err < bestZ.err)) {
+          bestZ = {
+            err,
+            newDz: sls.zTop - os.zBase,
+            lineZ: sls.zTop,
+            sMin: Math.min(rawSMin, sls.sMin) - 3,
+            sMax: Math.max(rawSMax, sls.sMax) + 3,
+            label: `Slab Z (${sls.slab.name})`
+          };
+        }
+      }
 
       const guides = [];
       const outDs = bestS ? bestS.newDs : ds;
@@ -2087,6 +2316,10 @@
         if (!cs || !cs.profile) continue;
         tryZ(cs.profile.zStart, cs.sMin, cs.sMax, `Start Z (${cs.circ.name})`);
         tryZ(cs.profile.zEnd, cs.sMin, cs.sMax, `End Z (${cs.circ.name})`);
+      }
+      for (const sls of (this.lastSlabSlices || [])) {
+        if (!sls || sls.slab.id === modId) continue;
+        tryZ(sls.zTop, sls.sMin, sls.sMax, `Slab Z (${sls.slab.name})`);
       }
       if (!best) return { z: rawZ, guides: [] };
       const sz = Math.round(best.z * 100) / 100;
@@ -2297,7 +2530,8 @@
         const isSel = !!(state.selectedItem && state.selectedItem.kind === 'circulation' && state.selectedItem.id === circ.id) ||
           !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('circulation', circ.id));
         const col = circ.kind === 'stair' ? (isDark ? '#8fa8b8' : '#4f6d82') : (isDark ? '#c9a66b' : '#8c6b32');
-        const isOpaque = state.layers && state.layers.transparentBubbles === false;
+        const objOp = this._getObjOpacity(state);
+        const isFullOpaque = objOp >= 0.995;
         ctx.save();
         if (sl.kind === 'projected') ctx.setLineDash([4, 3]);
         ctx.beginPath();
@@ -2311,9 +2545,8 @@
           ctx.lineTo(sp.x, sp.y);
         }
         ctx.closePath();
-        ctx.fillStyle = isOpaque
-          ? (isDark ? 'rgba(130,145,155,0.88)' : 'rgba(155,165,172,0.86)')
-          : (isDark ? 'rgba(200,190,170,0.22)' : 'rgba(90,85,75,0.20)');
+        const cFillAlpha = isFullOpaque ? 1.0 : Math.min(0.95, objOp * 0.72);
+        ctx.fillStyle = this._rgba(isDark ? '#86959e' : '#a8b2b8', cFillAlpha);
         ctx.strokeStyle = isSel ? pal.ink : col;
         ctx.lineWidth = isSel ? 2.0 : 1.4;
         ctx.fill();
@@ -2489,7 +2722,8 @@
       if (trees.length === 0) return;
       const eng = window.GROUNDWORK_ENGINE;
       const projDepth = plane.projDepth || 18;
-      const isOpaque = state.layers && state.layers.transparentBubbles === false;
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
 
       ctx.save();
       for (const tree of trees) {
@@ -2497,7 +2731,9 @@
         if (Math.abs(lp.depth) > projDepth) continue;
         const zBase = Number.isFinite(Number(tree.zBase))
           ? Number(tree.zBase)
-          : (eng.getPadGroundZ ? eng.getPadGroundZ(tree.x, tree.y) : eng.getGroundZ(tree.x, tree.y));
+          : (Number.isFinite(Number(tree.z))
+            ? Number(tree.z)
+            : (eng.getSupportSurfaceZ ? eng.getSupportSurfaceZ(tree.x, tree.y) : eng.getGroundZ(tree.x, tree.y)));
         const h = Math.max(1.5, Number(tree.height) || 8.5);
         const r = Math.max(0.5, Number(tree.radius) || 3.4);
         const zTop = zBase + h;
@@ -2520,7 +2756,7 @@
         const isSel = !!(state.selectedItem && state.selectedItem.kind === 'tree' && state.selectedItem.id === tree.id) ||
           !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('tree', tree.id));
         const col = tree.color || '#4a7a42';
-        ctx.globalAlpha = Math.abs(lp.depth) <= 2.2 ? (isOpaque ? 0.92 : 0.68) : (isOpaque ? 0.56 : 0.36);
+        ctx.globalAlpha = Math.abs(lp.depth) <= 2.2 ? (isFullOpaque ? 1.0 : Math.max(0.45, objOp)) : (isFullOpaque ? 0.72 : 0.38);
 
         // Trunk
         ctx.strokeStyle = isSel ? pal.ink : (state.theme === 'dark' ? '#a68b6b' : '#6e563b');
@@ -2531,7 +2767,7 @@
         ctx.stroke();
 
         // Canopy silhouette by kind
-        ctx.fillStyle = this._rgba(col, isOpaque ? 0.85 : 0.42);
+        ctx.fillStyle = this._rgba(col, isFullOpaque ? 1.0 : Math.max(0.28, objOp * 0.72));
         ctx.strokeStyle = isSel ? pal.ink : col;
         ctx.lineWidth = isSel ? 2.0 : 1.3;
         ctx.beginPath();
@@ -2563,6 +2799,183 @@
         }
         ctx.fill();
         ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    _hitTestSlabSlice(sec) {
+      const tolZ = Math.max(0.65, 10 / Math.max(1, this.cam.pxPerM));
+      for (const sls of (this.lastSlabSlices || [])) {
+        for (const sp of sls.spans) {
+          if (sec.s >= sp.sMin - 0.4 && sec.s <= sp.sMax + 0.4 && sec.z >= sls.zBot - tolZ && sec.z <= sls.zTop + tolZ) {
+            return sls;
+          }
+        }
+      }
+      return null;
+    }
+
+    _hitTestCanopySlice(sec) {
+      const tolZ = Math.max(0.65, 10 / Math.max(1, this.cam.pxPerM));
+      for (const cns of (this.lastCanopySlices || [])) {
+        for (const sp of cns.spans) {
+          if (sec.s >= sp.sMin - 0.4 && sec.s <= sp.sMax + 0.4 && sec.z >= cns.zEave - tolZ && sec.z <= cns.zPeak + tolZ) {
+            return cns;
+          }
+        }
+      }
+      return null;
+    }
+
+    _drawSlabSlices(ctx, state, plane, basis, pal) {
+      this.lastSlabSlices = [];
+      if (state.layers.slabs === false) return;
+      const list = state.slabs || [];
+      if (!list.length) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const isDark = state.theme === 'dark';
+      const objOp = this._getObjOpacity(state);
+      const isFullOpaque = objOp >= 0.995;
+
+      ctx.save();
+      for (const slab of list) {
+        const sl = siteTools.sliceSlabWithPlane ? siteTools.sliceSlabWithPlane(slab, plane, plane.projDepth || 18) : null;
+        if (!sl) continue;
+        this.lastSlabSlices.push(sl);
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'slab' && state.selectedItem.id === slab.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('slab', slab.id));
+        const fillCol = slab.color || '#c4bcb0';
+        const alpha = sl.kind === 'projected' ? (isFullOpaque ? 0.55 : 0.25) : (isFullOpaque ? 1.0 : Math.min(0.95, objOp * 0.85));
+
+        for (const sp of sl.spans) {
+          const pTL = this.secToScreen(sp.sMin, sl.zTop);
+          const pBR = this.secToScreen(sp.sMax, sl.zBot);
+          const rw = Math.max(4, pBR.x - pTL.x);
+          const rh = Math.max(4, pBR.y - pTL.y);
+
+          // Structural support columns / core beneath slab
+          ctx.fillStyle = isDark ? '#706a60' : '#7b7468';
+          if (slab.supportMode === 'columns') {
+            const spanS = Math.max(0.5, sp.sMax - sp.sMin);
+            const nC = Math.max(2, Math.round(spanS / 4.2) + 1);
+            for (let i = 0; i < nC; i++) {
+              const sv = sp.sMin + 0.35 + Math.max(0, spanS - 0.7) * (nC > 1 ? i / (nC - 1) : 0.5);
+              const wp = eng.planeToWorld(sv, 0, basis);
+              const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y);
+              if (sl.zBot - gz > 0.15) {
+                const ptA = this.secToScreen(sv, sl.zBot);
+                const ptB = this.secToScreen(sv, gz);
+                const cw = Math.max(3.5, 0.32 * this.cam.pxPerM);
+                ctx.fillRect(ptA.x - cw * 0.5, ptA.y, cw, Math.max(2, ptB.y - ptA.y));
+              }
+            }
+          } else {
+            const midS = (sp.sMin + sp.sMax) * 0.5;
+            const wp = eng.planeToWorld(midS, 0, basis);
+            const gz = eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y);
+            if (sl.zBot - gz > 0.15) {
+              const coreHalfS = Math.max(0.4, (sp.sMax - sp.sMin) * (slab.supportMode === 'wall-core' ? 0.25 : 0.16));
+              const cL = this.secToScreen(midS - coreHalfS, sl.zBot);
+              const cR = this.secToScreen(midS + coreHalfS, gz);
+              ctx.fillRect(cL.x, cL.y, Math.max(6, cR.x - cL.x), Math.max(3, cR.y - cL.y));
+            }
+          }
+
+          // Slab deck plate
+          if (sl.kind === 'projected') ctx.setLineDash([4, 3]);
+          ctx.fillStyle = this._rgba(fillCol, alpha);
+          ctx.strokeStyle = isSel ? pal.ink : (isDark ? '#b5ada0' : '#4a453c');
+          ctx.lineWidth = isSel ? 2.1 : 1.4;
+          ctx.fillRect(pTL.x, pTL.y, rw, rh);
+          ctx.strokeRect(pTL.x, pTL.y, rw, rh);
+          ctx.setLineDash([]);
+
+          // Guardrail 1.05m above deck
+          if (slab.railing !== false) {
+            const pRL = this.secToScreen(sp.sMin, sl.zTop + 1.05);
+            const pRR = this.secToScreen(sp.sMax, sl.zTop + 1.05);
+            ctx.strokeStyle = isSel ? pal.ink : (isDark ? '#9e978b' : '#635d52');
+            ctx.lineWidth = 1.0;
+            ctx.beginPath();
+            ctx.moveTo(pTL.x, pTL.y); ctx.lineTo(pRL.x, pRL.y);
+            ctx.lineTo(pRR.x, pRR.y); ctx.lineTo(pBR.x, pTL.y);
+            ctx.stroke();
+          }
+
+          // Vertical push/pull grip
+          const midX = (pTL.x + pBR.x) * 0.5;
+          ctx.fillStyle = isSel ? pal.ink : pal.gripFill;
+          ctx.strokeStyle = pal.ink;
+          ctx.lineWidth = 1.2;
+          ctx.fillRect(midX - 4.5, pTL.y - 4.5, 9, 9);
+          ctx.strokeRect(midX - 4.5, pTL.y - 4.5, 9, 9);
+        }
+      }
+      ctx.restore();
+    }
+
+    _drawCanopySlices(ctx, state, plane, basis, pal) {
+      this.lastCanopySlices = [];
+      if (state.layers.canopies === false) return;
+      const list = state.canopies || [];
+      if (!list.length) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      const isDark = state.theme === 'dark';
+
+      ctx.save();
+      for (const cn of list) {
+        const sl = siteTools.sliceCanopyWithPlane ? siteTools.sliceCanopyWithPlane(cn, plane, plane.projDepth || 18) : null;
+        if (!sl) continue;
+        this.lastCanopySlices.push(sl);
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'canopy' && state.selectedItem.id === cn.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('canopy', cn.id));
+        const col = cn.color || '#9b8266';
+
+        for (const sp of sl.spans) {
+          const pL = this.secToScreen(sp.sMin, sl.zEave);
+          const pR = this.secToScreen(sp.sMax, cn.roofType === 'skillion' ? sl.zPeak : sl.zEave);
+          const pMid = this.secToScreen((sp.sMin + sp.sMax) * 0.5, sl.zPeak);
+
+          // Slender support posts dropping to live terrain / pad / slab
+          if (cn.hasPosts !== false) {
+            ctx.strokeStyle = isSel ? pal.ink : (isDark ? '#9e9588' : '#5c5246');
+            ctx.lineWidth = 1.6;
+            for (const endPair of [{ s: sp.sMin, topZ: sl.zEave }, { s: sp.sMax, topZ: cn.roofType === 'skillion' ? sl.zPeak : sl.zEave }]) {
+              const wp = eng.planeToWorld(endPair.s, 0, basis);
+              const supZ = eng.getSupportSurfaceZ
+                ? eng.getSupportSurfaceZ(wp.x, wp.y, { maxZ: endPair.topZ - 0.5 })
+                : eng.getGroundZ(wp.x, wp.y);
+              if (endPair.topZ - supZ > 0.3) {
+                const ptT = this.secToScreen(endPair.s, endPair.topZ);
+                const ptB = this.secToScreen(endPair.s, supZ);
+                ctx.beginPath();
+                ctx.moveTo(ptT.x, ptT.y);
+                ctx.lineTo(ptB.x, ptB.y);
+                ctx.stroke();
+              }
+            }
+          }
+
+          // Roof line (solid / dashed louvre / pergola)
+          if (sl.kind === 'projected') ctx.setLineDash([4, 3]);
+          else if (cn.style === 'louvre') ctx.setLineDash([6, 3]);
+          else if (cn.style === 'pergola') ctx.setLineDash([3, 4]);
+          ctx.strokeStyle = isSel ? pal.ink : col;
+          ctx.lineWidth = isSel ? 3.4 : 2.8;
+          ctx.beginPath();
+          if (cn.roofType === 'gable') {
+            ctx.moveTo(pL.x, pL.y);
+            ctx.lineTo(pMid.x, pMid.y);
+            ctx.lineTo(pR.x, pR.y);
+          } else {
+            ctx.moveTo(pL.x, pL.y);
+            ctx.lineTo(pR.x, pR.y);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
       ctx.restore();
     }

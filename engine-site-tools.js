@@ -194,7 +194,8 @@
       parapetHeight: (raw && raw.parapetHeight !== undefined && raw.parapetHeight !== '' && Number.isFinite(Number(raw.parapetHeight))) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
       batterSlope: raw && Number.isFinite(Number(raw.batterSlope)) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : 0,
       planted: !!(raw && raw.planted),
-      plantStyle: (raw && ['terrace', 'meadow', 'orchard'].includes(raw.plantStyle)) ? raw.plantStyle : 'terrace'
+      plantStyle: (raw && ['terrace', 'meadow', 'orchard'].includes(raw.plantStyle)) ? raw.plantStyle : 'terrace',
+      groupId: (raw && raw.groupId) ? String(raw.groupId) : null
     };
   }
 
@@ -642,7 +643,8 @@
       maxRunBeforeLanding: raw && Number.isFinite(Number(raw.maxRunBeforeLanding)) ? Math.max(0, Math.min(30, Number(raw.maxRunBeforeLanding))) : 9.0,
       slabThickness: raw && Number.isFinite(Number(raw.slabThickness)) ? Math.max(0.12, Math.min(0.8, Number(raw.slabThickness))) : 0.25,
       railing: raw && raw.railing !== undefined ? !!raw.railing : true,
-      sideWalls: raw && raw.sideWalls !== undefined ? !!raw.sideWalls : true
+      sideWalls: raw && raw.sideWalls !== undefined ? !!raw.sideWalls : true,
+      groupId: (raw && raw.groupId) ? String(raw.groupId) : null
     };
   }
 
@@ -667,8 +669,9 @@
     return Math.abs(u) <= circ.length * 0.5 && Math.abs(v) <= circ.width * 0.5;
   }
 
-  function findAdjacentSupportZ(x, y, volumes, useGross) {
+  function findAdjacentSupportZ(x, y, volumes, useGross, slabs) {
     const e = eng();
+    const slabList = Array.isArray(slabs) ? slabs : (e && e.getActiveSlabs ? e.getActiveSlabs() : []);
     let bestZ = null;
     let bestDist = 1.25;
     for (const v of (volumes || [])) {
@@ -680,6 +683,17 @@
       if (d < bestDist) {
         bestDist = d;
         bestZ = v.zBase;
+      }
+    }
+    for (const sl of slabList) {
+      if (!sl || !sl.pts || sl.pts.length < 3) continue;
+      if (e.pointInPolygon(x, y, sl.pts)) {
+        return sl.zTop;
+      }
+      const d = e.distPointToPolygonEdge(x, y, sl.pts);
+      if (d < bestDist) {
+        bestDist = d;
+        bestZ = sl.zTop;
       }
     }
     return bestZ;
@@ -2078,7 +2092,7 @@
     const x = Number(raw && raw.x) || 0;
     const y = Number(raw && raw.y) || 0;
     const e = eng();
-    const gz = (e && e.getPadGroundZ) ? e.getPadGroundZ(x, y) : (e ? e.getGroundZ(x, y) : 1975);
+    const gz = (e && e.getSupportSurfaceZ) ? e.getSupportSurfaceZ(x, y) : ((e && e.getPadGroundZ) ? e.getPadGroundZ(x, y) : (e ? e.getGroundZ(x, y) : 1975));
     return {
       id: (raw && raw.id) || ('tree-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
       name: (raw && raw.name) || (kind === 'shrub' ? 'Shrub Cluster' : 'Tree'),
@@ -2089,6 +2103,177 @@
       radius: raw && Number.isFinite(Number(raw.radius)) ? Math.max(0.5, Math.min(12, Number(raw.radius))) : defR,
       height: raw && Number.isFinite(Number(raw.height)) ? Math.max(0.8, Math.min(28, Number(raw.height))) : defH,
       color: (raw && raw.color) || defCol
+    };
+  }
+
+  // ==================== CANTILEVER / LIFTED SLAB TERRACES ====================
+  function normalizeSlab(raw) {
+    const pts = Array.isArray(raw && raw.pts) ? raw.pts.map(p => ({ x: Number(_ptXY(p).x) || 0, y: Number(_ptXY(p).y) || 0 })) : [];
+    const e = eng();
+    let maxGZ = -Infinity;
+    let avgGZ = 0;
+    let cnt = 0;
+    for (const p of pts) {
+      const gz = e && e.getPadGroundZ ? e.getPadGroundZ(p.x, p.y) : 1975;
+      if (gz > maxGZ) maxGZ = gz;
+      avgGZ += gz;
+      cnt++;
+    }
+    if (!cnt) { maxGZ = 1975; avgGZ = 1975; }
+    else avgGZ /= cnt;
+    const defZTop = Math.round((maxGZ + 0.35) * 100) / 100;
+    let rotDeg = 0;
+    if (raw && Number.isFinite(Number(raw.rotDeg))) {
+      rotDeg = _normDeg180(Number(raw.rotDeg));
+    } else if ((!raw || raw.shape !== 'poly') && pts.length === 4) {
+      rotDeg = _normDeg180(Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180 / Math.PI);
+    }
+    const validModes = ['cantilever', 'columns', 'wall-core'];
+    return {
+      id: (raw && raw.id) || ('slab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      name: (raw && raw.name) || 'Cantilever Slab',
+      shape: raw && raw.shape === 'poly' ? 'poly' : 'rect',
+      pts,
+      rotDeg,
+      zTop: raw && Number.isFinite(Number(raw.zTop)) ? Math.round(Number(raw.zTop) * 100) / 100 : defZTop,
+      thickness: raw && Number.isFinite(Number(raw.thickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.thickness))) : 0.35,
+      supportMode: (raw && validModes.includes(raw.supportMode)) ? raw.supportMode : 'cantilever',
+      railing: raw && raw.railing !== undefined ? !!raw.railing : true,
+      color: (raw && raw.color) || '#c4bcb0',
+      groupId: (raw && raw.groupId) ? String(raw.groupId) : null
+    };
+  }
+
+  function _slicePolySpansWithPlane(pts, plane, projDepth = 18) {
+    if (!pts || pts.length < 3 || !plane) return null;
+    const e = eng();
+    const basis = e.getPlaneBasis(plane);
+    const local = pts.map(p => e.worldToPlane(p.x, p.y, basis));
+    const cutS = [];
+    let minD = Infinity, maxD = -Infinity, minSAll = Infinity, maxSAll = -Infinity;
+    for (let i = 0; i < local.length; i++) {
+      const a = local[i], b = local[(i + 1) % local.length];
+      if (a.depth < minD) minD = a.depth;
+      if (a.depth > maxD) maxD = a.depth;
+      if (a.s < minSAll) minSAll = a.s;
+      if (a.s > maxSAll) maxSAll = a.s;
+      if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
+        const den = a.depth - b.depth;
+        if (Math.abs(den) < 1e-9) {
+          if (Math.abs(a.depth) < 1e-6) cutS.push(a.s, b.s);
+        } else {
+          const t = a.depth / den;
+          if (t >= -1e-6 && t <= 1 + 1e-6) cutS.push(a.s + t * (b.s - a.s));
+        }
+      }
+    }
+    cutS.sort((a, b) => a - b);
+    const spans = [];
+    for (let i = 0; i + 1 < cutS.length; i += 2) {
+      if (cutS[i + 1] - cutS[i] > 0.08) spans.push({ sMin: cutS[i], sMax: cutS[i + 1] });
+    }
+    if (spans.length > 0) {
+      return { kind: 'cut', spans, sMin: spans[0].sMin, sMax: spans[spans.length - 1].sMax, basis };
+    }
+    if (maxD > 0 && minD <= projDepth) {
+      return { kind: 'projected', spans: [{ sMin: minSAll, sMax: maxSAll }], sMin: minSAll, sMax: maxSAll, basis };
+    }
+    return null;
+  }
+
+  function sliceSlabWithPlane(slab, plane, projDepth = 18) {
+    const sl = _slicePolySpansWithPlane(slab && slab.pts, plane, projDepth);
+    if (!sl) return null;
+    const zTop = Number(slab.zTop) || 1975;
+    const thick = Number(slab.thickness) || 0.35;
+    return {
+      slab,
+      kind: sl.kind,
+      spans: sl.spans,
+      sMin: sl.sMin,
+      sMax: sl.sMax,
+      zTop,
+      zBot: zTop - thick
+    };
+  }
+
+  // ==================== SEMI-OPEN SHADED CANOPIES ====================
+  function normalizeCanopy(raw) {
+    const pts = Array.isArray(raw && raw.pts) ? raw.pts.map(p => ({ x: Number(_ptXY(p).x) || 0, y: Number(_ptXY(p).y) || 0 })) : [];
+    let rotDeg = 0;
+    if (raw && Number.isFinite(Number(raw.rotDeg))) {
+      rotDeg = _normDeg180(Number(raw.rotDeg));
+    } else if ((!raw || raw.shape !== 'poly') && pts.length === 4) {
+      rotDeg = _normDeg180(Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180 / Math.PI);
+    }
+    const validRoofs = ['flat', 'skillion', 'gable'];
+    const validStyles = ['solid', 'louvre', 'pergola'];
+    const clearHeight = raw && Number.isFinite(Number(raw.clearHeight)) ? Math.max(1.8, Math.min(10, Number(raw.clearHeight))) : 3.2;
+    const autoHeight = raw && raw.autoHeight !== undefined ? !!raw.autoHeight : true;
+    const e = eng();
+    const stats = getPolygonStats(pts);
+    let maxSup = e && e.getSupportSurfaceZ ? e.getSupportSurfaceZ(stats.cx, stats.cy) : stats.maxOrigZ;
+    for (const p of pts) {
+      const sz = e && e.getSupportSurfaceZ ? e.getSupportSurfaceZ(p.x, p.y) : stats.maxOrigZ;
+      if (sz > maxSup) maxSup = sz;
+    }
+    const zEave = raw && Number.isFinite(Number(raw.zEave))
+      ? Math.round(Number(raw.zEave) * 100) / 100
+      : Math.round((maxSup + clearHeight) * 100) / 100;
+    return {
+      id: (raw && raw.id) || ('canopy-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      name: (raw && raw.name) || 'Shade Canopy',
+      shape: raw && raw.shape === 'poly' ? 'poly' : 'rect',
+      pts,
+      rotDeg,
+      clearHeight,
+      autoHeight,
+      zEave,
+      roofType: (raw && validRoofs.includes(raw.roofType)) ? raw.roofType : 'skillion',
+      pitchDeg: raw && Number.isFinite(Number(raw.pitchDeg)) ? Math.max(0, Math.min(35, Number(raw.pitchDeg))) : 10,
+      dirDeg: raw && Number.isFinite(Number(raw.dirDeg)) ? Number(raw.dirDeg) : 0,
+      style: (raw && validStyles.includes(raw.style)) ? raw.style : 'louvre',
+      hasPosts: raw && raw.hasPosts !== undefined ? !!raw.hasPosts : true,
+      color: (raw && raw.color) || '#9b8266',
+      groupId: (raw && raw.groupId) ? String(raw.groupId) : null
+    };
+  }
+
+  function computeCanopyElevation(canopy) {
+    const e = eng();
+    const obb = getTerrainModOBB(canopy);
+    let maxSup = -Infinity;
+    let minSup = Infinity;
+    for (const p of (canopy.pts || [])) {
+      const sz = e && e.getSupportSurfaceZ ? e.getSupportSurfaceZ(p.x, p.y) : 1975;
+      if (sz > maxSup) maxSup = sz;
+      if (sz < minSup) minSup = sz;
+    }
+    const cSz = e && e.getSupportSurfaceZ ? e.getSupportSurfaceZ(obb.cx, obb.cy) : 1975;
+    if (cSz > maxSup) maxSup = cSz;
+    if (cSz < minSup) minSup = cSz;
+    if (!Number.isFinite(maxSup)) { maxSup = 1975; minSup = 1975; }
+    const zEave = canopy.autoHeight !== false ? (maxSup + (canopy.clearHeight || 3.2)) : (Number(canopy.zEave) || (maxSup + 3.2));
+    const t = Math.tan(((canopy.pitchDeg || 0) * Math.PI) / 180);
+    const span = (canopy.dirDeg === 90 || canopy.dirDeg === 270) ? obb.w : obb.d;
+    const rise = canopy.roofType === 'flat' ? 0 : (canopy.roofType === 'gable' ? span * 0.5 * t : span * t);
+    return { baseZ: maxSup, minSupportZ: minSup, zEave, zPeak: zEave + rise, rise, obb };
+  }
+
+  function sliceCanopyWithPlane(canopy, plane, projDepth = 18) {
+    const sl = _slicePolySpansWithPlane(canopy && canopy.pts, plane, projDepth);
+    if (!sl) return null;
+    const info = computeCanopyElevation(canopy);
+    return {
+      canopy,
+      kind: sl.kind,
+      spans: sl.spans,
+      sMin: sl.sMin,
+      sMax: sl.sMax,
+      zEave: info.zEave,
+      zPeak: info.zPeak,
+      rise: info.rise,
+      obb: info.obb
     };
   }
 
@@ -2122,6 +2307,11 @@
     formatHourIST,
     computeSolarPosition,
     computeSunAnalysis,
-    normalizePlacedTree
+    normalizePlacedTree,
+    normalizeSlab,
+    sliceSlabWithPlane,
+    normalizeCanopy,
+    computeCanopyElevation,
+    sliceCanopyWithPlane
   };
 })();

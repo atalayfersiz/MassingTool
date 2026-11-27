@@ -2,11 +2,17 @@
 (function () {
   let _activeTerrainMods = [];
   let _activeCircCutouts = [];
+  let _sceneVolumes = [];
+  let _sceneUseGross = false;
+  let _activeSlabs = [];
   let _padGradedZ = null;
   let _gradedZ = null;
   let _terrainVersion = 0;
+  let _earthworkContextVersion = 0;
   let _lastTerrainModSig = null;
   let _lastCircCutoutSig = null;
+  let _lastSceneVolSig = null;
+  let _lastSlabSig = null;
   const _contourCache = {};
   const _earthworkCache = new Map();
 
@@ -307,6 +313,85 @@
     return _activeCircCutouts;
   }
 
+  function setSceneVolumes(volumes, useGross) {
+    const list = Array.isArray(volumes) ? volumes : [];
+    const ug = !!useGross;
+    const sig = `${ug ? 1 : 0}|` + list.map(v =>
+      `${v.id}:${(Number(v.x) || 0).toFixed(2)},${(Number(v.y) || 0).toFixed(2)},${(Number(v.w) || 0).toFixed(2)},${(Number(v.d) || 0).toFixed(2)},${(Number(v.rot) || 0).toFixed(3)},${(Number(v.zBase) || 0).toFixed(2)},${v.floors || 1},${v.foundationMode || 'fill'}`
+    ).join(';');
+    if (_lastSceneVolSig !== null && sig === _lastSceneVolSig) return false;
+    _lastSceneVolSig = sig;
+    _sceneVolumes = list;
+    _sceneUseGross = ug;
+    _earthworkContextVersion++;
+    _earthworkCache.clear();
+    return true;
+  }
+
+  function setSlabs(slabs) {
+    const list = Array.isArray(slabs) ? slabs : [];
+    const sig = list.map(s =>
+      `${s.id}:${(Number(s.zTop) || 0).toFixed(2)},${(Number(s.thickness) || 0.35).toFixed(2)}:${(s.pts || []).map(p => `${(Number(p.x) || 0).toFixed(2)},${(Number(p.y) || 0).toFixed(2)}`).join(',')}`
+    ).join(';');
+    if (_lastSlabSig !== null && sig === _lastSlabSig) return false;
+    _lastSlabSig = sig;
+    _activeSlabs = list;
+    _earthworkContextVersion++;
+    _earthworkCache.clear();
+    return true;
+  }
+
+  function getActiveSlabs() {
+    return _activeSlabs;
+  }
+
+  function getEarthworkContextVersion() {
+    return _earthworkContextVersion;
+  }
+
+  function getSupportSurfaceZ(wx, wy, opts = {}) {
+    let best = getPadGroundZ(wx, wy);
+    const maxZ = Number.isFinite(opts.maxZ) ? opts.maxZ : Infinity;
+    for (const slab of _activeSlabs) {
+      if (!slab || !slab.pts || slab.pts.length < 3) continue;
+      if (slab.zTop <= maxZ + 0.08 && slab.zTop > best && pointInPolygon(wx, wy, slab.pts)) {
+        best = slab.zTop;
+      }
+    }
+    if (opts.includeMassTops) {
+      for (const v of _sceneVolumes) {
+        if (opts.excludeVolId && v.id === opts.excludeVolId) continue;
+        if (!pointInFootprint(wx, wy, v, _sceneUseGross)) continue;
+        const dims = getEffectiveDims(v, _sceneUseGross);
+        const topZ = v.zBase + dims.totalHeight;
+        if (topZ <= maxZ + 0.08 && topZ > best) best = topZ;
+      }
+    }
+    return best;
+  }
+
+  function getEarthworkMaskAt(wx, wy, vol) {
+    // Returns 0 = normal Cut & Fill, 1 = skip Fill (lifted posts or resting on slab), 2 = skip Cut & Fill (overlapping another mass below)
+    if (!vol) return 0;
+    const volIdx = _sceneVolumes.findIndex(v => v.id === vol.id);
+    for (let i = 0; i < _sceneVolumes.length; i++) {
+      const other = _sceneVolumes[i];
+      if (!other || other.id === vol.id) continue;
+      const oDims = getEffectiveDims(other, _sceneUseGross);
+      const maxR = Math.hypot(oDims.w, oDims.d) * 0.5 + 0.1;
+      if (Math.abs(wx - other.x) > maxR || Math.abs(wy - other.y) > maxR) continue;
+      if (!pointInFootprint(wx, wy, other, _sceneUseGross)) continue;
+      if (other.zBase < vol.zBase - 0.01) return 2;
+      if (Math.abs(other.zBase - vol.zBase) <= 0.01 && volIdx >= 0 && i < volIdx) return 2;
+    }
+    if (vol.foundationMode === 'posts') return 1;
+    for (const slab of _activeSlabs) {
+      if (!slab || !slab.pts || slab.pts.length < 3) continue;
+      if (slab.zTop <= vol.zBase + 0.15 && pointInPolygon(wx, wy, slab.pts)) return 1;
+    }
+    return 0;
+  }
+
   function getGradedHeightfieldZ() {
     const site = getSite();
     return _gradedZ || (site && site.heightfield ? site.heightfield.z : null);
@@ -412,7 +497,7 @@
   }
 
   function computeEarthwork(vol, useGross, maxSamples = 20) {
-    const cacheKey = `${_terrainVersion}|${useGross ? 1 : 0}|${maxSamples}|${vol.ref || ''}|${(Number(vol.x) || 0).toFixed(3)}|${(Number(vol.y) || 0).toFixed(3)}|${(Number(vol.w) || 0).toFixed(3)}|${(Number(vol.d) || 0).toFixed(3)}|${(Number(vol.rot) || 0).toFixed(4)}|${(Number(vol.zBase) || 0).toFixed(3)}|${vol.floors || 1}`;
+    const cacheKey = `${_terrainVersion}|${_earthworkContextVersion}|${useGross ? 1 : 0}|${maxSamples}|${vol.id || ''}|${vol.ref || ''}|${vol.foundationMode || 'fill'}|${(Number(vol.x) || 0).toFixed(3)}|${(Number(vol.y) || 0).toFixed(3)}|${(Number(vol.w) || 0).toFixed(3)}|${(Number(vol.d) || 0).toFixed(3)}|${(Number(vol.rot) || 0).toFixed(4)}|${(Number(vol.zBase) || 0).toFixed(3)}|${vol.floors || 1}`;
     const cached = _earthworkCache.get(cacheKey);
     if (cached) return cached;
 
@@ -432,6 +517,7 @@
     const cornerX = new Float64Array((nx + 1) * (ny + 1));
     const cornerY = new Float64Array((nx + 1) * (ny + 1));
     const cornerGZ = new Float64Array((nx + 1) * (ny + 1));
+    const cellMask = new Uint8Array(nx * ny);
 
     let minGZ = Infinity;
     let maxGZ = -Infinity;
@@ -467,12 +553,15 @@
         const lx = -w * 0.5 + (ix + 0.5) * dx;
         const wx = vol.x + lx * c - ly * s;
         const wy = vol.y + lx * s + ly * c;
+        const mask = getEarthworkMaskAt(wx, wy, vol);
+        cellMask[iy * nx + ix] = mask;
+        if (mask === 2) continue; // Overlapped by mass below -> exclude from Cut & Fill
         const gz = getGroundZ(wx, wy);
         const diff = gz - vol.zBase;
         if (diff > 0) {
           cutVol += diff * dA;
           if (diff > maxCutDepth) maxCutDepth = diff;
-        } else if (diff < 0) {
+        } else if (diff < 0 && mask === 0) {
           const fh = -diff;
           fillVol += fh * dA;
           if (fh > maxFillHeight) maxFillHeight = fh;
@@ -496,7 +585,8 @@
       zBase: vol.zBase,
       cornerX,
       cornerY,
-      cornerGZ
+      cornerGZ,
+      cellMask
     };
     if (_earthworkCache.size > 450) _earthworkCache.clear();
     _earthworkCache.set(cacheKey, res);
@@ -831,10 +921,10 @@
       const s = sMin + segLen * (i / steps);
       const wx = basis.cx + s * basis.tx;
       const wy = basis.cy + s * basis.ty;
-      samples.push({ s, gz: getGroundZ(wx, wy) });
+      samples.push({ s, gz: getGroundZ(wx, wy), mask: getEarthworkMaskAt(wx, wy, vol) });
     }
 
-    // Build exact 2D polygons where terrain > zBase (Cut) and terrain < zBase (Fill)
+    // Build exact 2D polygons where terrain > zBase (Cut) and terrain < zBase (Fill), respecting overlap/post/slab masks
     const cutPolys = extractVerticalDiffPolys(samples, zBase, +1);
     const fillPolys = extractVerticalDiffPolys(samples, zBase, -1);
 
@@ -865,14 +955,21 @@
     const polys = [];
     let current = null;
 
+    const isMasked = (pt) => {
+      if (!pt || !pt.mask) return false;
+      if (pt.mask === 2) return true;
+      return sign === -1 && pt.mask === 1;
+    };
+
     for (let i = 0; i < samples.length; i++) {
       const a = samples[i];
-      const da = (a.gz - zBase) * sign;
+      const maskedA = isMasked(a);
+      const da = maskedA ? -1 : (a.gz - zBase) * sign;
 
       if (da > 1e-4) {
         if (!current) {
           current = [];
-          if (i > 0) {
+          if (i > 0 && !isMasked(samples[i - 1])) {
             const prev = samples[i - 1];
             const dp = (prev.gz - zBase) * sign;
             const denom = Math.abs(dp) + da;
@@ -885,10 +982,14 @@
         current.push({ s: a.s, z: a.gz });
       } else if (current) {
         const prev = samples[i - 1];
-        const dp = (prev.gz - zBase) * sign;
-        const denom = dp + Math.abs(da);
-        const sZero = denom > 1e-9 ? prev.s + (a.s - prev.s) * (dp / denom) : a.s;
-        current.push({ s: sZero, z: zBase });
+        if (maskedA) {
+          current.push({ s: prev.s, z: zBase });
+        } else {
+          const dp = (prev.gz - zBase) * sign;
+          const denom = dp + Math.abs(da);
+          const sZero = denom > 1e-9 ? prev.s + (a.s - prev.s) * (dp / denom) : a.s;
+          current.push({ s: sZero, z: zBase });
+        }
         if (current.length >= 3) polys.push(current);
         current = null;
       }
@@ -1035,6 +1136,12 @@
     getOriginalGroundZ,
     setTerrainMods,
     setCircCutouts,
+    setSceneVolumes,
+    setSlabs,
+    getActiveSlabs,
+    getSupportSurfaceZ,
+    getEarthworkMaskAt,
+    getEarthworkContextVersion,
     getTerrainVersion,
     getPadHeightfieldZ,
     getActiveCircCutouts,

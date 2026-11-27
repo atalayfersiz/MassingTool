@@ -28,6 +28,8 @@
       this.polyDraft = [];
       this.waterDraft = [];
       this.northArrowBox = null;
+      this._groupRotHandle = null;
+      this._touchNav = null;
       this._googleEarthImg = null;
       this._googleEarthReady = false;
       if (window.GROUNDWORK_GOOGLE_EARTH && window.GROUNDWORK_GOOGLE_EARTH.src) {
@@ -109,7 +111,7 @@
           this.spaceHeld = true;
         }
         const st = this.api.getState();
-        if (e.key === 'Enter' && st.tool === 'terrain' && st.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
+        if (e.key === 'Enter' && (st.tool === 'terrain' || st.tool === 'slab' || st.tool === 'canopy') && st.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
           this._commitPolyTerrainMod();
         }
         if (e.key === 'Enter' && st.tool === 'water' && st.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
@@ -122,11 +124,33 @@
 
       this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+      // Touchpad-friendly wheel: Pinch (ctrlKey) zooms smoothly, 2-finger swipe pans, mouse wheel zooms
       this.canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
+        const st = this.api.getState();
+        const imode = (st && st.inputMode) || 'auto';
+        const isPinch = !!e.ctrlKey;
+        const isTrackpadPan = !isPinch && (
+          imode === 'trackpad' ||
+          (imode === 'auto' && e.deltaMode === 0 && (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48)))
+        );
+        if (isTrackpadPan) {
+          const drx = -e.deltaX / this.cam.pxPerM;
+          const dry = e.deltaY / this.cam.pxPerM;
+          const r = this._planRotRad();
+          const c = Math.cos(r), s = Math.sin(r);
+          this.cam.cx -= (drx * c + dry * s);
+          this.cam.cy -= (-drx * s + dry * c);
+          this.render();
+          return;
+        }
         const pos = this._getPointerPos(e);
         const before = this.screenToWorld(pos.x, pos.y);
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const factor = isPinch
+          ? Math.max(0.75, Math.min(1.35, Math.exp(-e.deltaY * 0.012)))
+          : (e.deltaMode === 0 && Math.abs(e.deltaY) < 90
+            ? Math.max(0.82, Math.min(1.22, Math.exp(-e.deltaY * 0.0025)))
+            : (e.deltaY < 0 ? 1.12 : 1 / 1.12));
         this.cam.pxPerM = Math.max(1.2, Math.min(38, this.cam.pxPerM * factor));
         const after = this.screenToWorld(pos.x, pos.y);
         this.cam.cx += before.x - after.x;
@@ -134,10 +158,50 @@
         this.render();
       }, { passive: false });
 
+      // Multi-touch 2-finger Pan & Pinch-Zoom for touchscreens
+      this.canvas.addEventListener('touchstart', (e) => {
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          const rect = this.canvas.getBoundingClientRect();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          this._touchNav = {
+            midX: (t0.clientX + t1.clientX) * 0.5 - rect.left,
+            midY: (t0.clientY + t1.clientY) * 0.5 - rect.top,
+            dist: Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY)),
+            origCx: this.cam.cx,
+            origCy: this.cam.cy,
+            origPx: this.cam.pxPerM
+          };
+        }
+      }, { passive: false });
+      this.canvas.addEventListener('touchmove', (e) => {
+        if (e.touches.length === 2 && this._touchNav) {
+          e.preventDefault();
+          const rect = this.canvas.getBoundingClientRect();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const midX = (t0.clientX + t1.clientX) * 0.5 - rect.left;
+          const midY = (t0.clientY + t1.clientY) * 0.5 - rect.top;
+          const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+          const before = this.screenToWorld(this._touchNav.midX, this._touchNav.midY);
+          this.cam.pxPerM = Math.max(1.2, Math.min(38, this._touchNav.origPx * (dist / this._touchNav.dist)));
+          const after = this.screenToWorld(midX, midY);
+          this.cam.cx += before.x - after.x;
+          this.cam.cy += before.y - after.y;
+          this._touchNav.midX = midX;
+          this._touchNav.midY = midY;
+          this._touchNav.dist = dist;
+          this._touchNav.origPx = this.cam.pxPerM;
+          this.render();
+        }
+      }, { passive: false });
+      this.canvas.addEventListener('touchend', (e) => {
+        if (e.touches.length < 2) this._touchNav = null;
+      });
+
       this.canvas.addEventListener('dblclick', (e) => {
         const pos = this._getPointerPos(e);
         const state = this.api.getState();
-        if (state.tool === 'terrain' && state.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
+        if ((state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') && state.terrainDrawShape === 'poly' && this.polyDraft.length >= 3) {
           this._commitPolyTerrainMod();
           return;
         }
@@ -290,8 +354,8 @@
           return;
         }
 
-        // Terrain Grading Pad tool (Rectangular or Polygonal)
-        if (state.tool === 'terrain') {
+        // Terrain Grading Pad / Cantilever Slab / Shade Canopy tool (Rectangular or Polygonal)
+        if (state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') {
           const snapRes = (state.layers.snap !== false && !e.altKey)
             ? this._snapPointToSiteEdges(world, state, { orthoRefs: this.polyDraft.slice(-1) })
             : { x: world.x, y: world.y, guides: [] };
@@ -310,6 +374,7 @@
           } else {
             this.dragState = {
               type: 'tmod-draw-rect',
+              toolKind: state.tool,
               startWorld: { x: snapRes.x, y: snapRes.y },
               currWorld: { x: snapRes.x, y: snapRes.y }
             };
@@ -364,21 +429,11 @@
           return;
         }
 
-        // Section plane tool: active handle drag or draw new line
+        // Section plane tool: ALWAYS draw a NEW section clipping plane (use Select tool to move existing sections)
         if (state.tool === 'section') {
-          const secHandle = this._hitTestSectionHandles(pos.x, pos.y, true);
-          if (secHandle) {
-            this.dragState = {
-              type: secHandle === 'center' || secHandle === 'body' ? 'sec-move' : 'sec-rotate',
-              handle: secHandle,
-              startWorld: world,
-              origPlane: { ...this.api.getActivePlane() }
-            };
-            this.canvas.setPointerCapture(e.pointerId);
-            return;
-          }
-          this.dragState = { type: 'sec-draw', p1: world };
+          this.dragState = { type: 'sec-draw', p1: world, p2: world };
           this.canvas.setPointerCapture(e.pointerId);
+          this.render();
           return;
         }
 
@@ -424,9 +479,27 @@
           }
         }
 
-        // 4. Resize/rotate handles on currently selected space / circulation / terrain pad vertex, polyline edge & rotate
-        if (state.selectedItem && state.selectedItem.kind === 'terrain') {
-          const tHit = this._hitTestTerrainModHandles(pos.x, pos.y);
+        // 4-0. Mixed-group rigid rotate knob when multiple/mixed architectural items are selected
+        if (this._groupRotHandle && Math.hypot(pos.x - this._groupRotHandle.x, pos.y - this._groupRotHandle.y) <= 10) {
+          const gOrigin = this.api.captureGroupTransformOrigin();
+          if (gOrigin && gOrigin.totalCount >= 2) {
+            this.api.pushUndo();
+            this.dragState = {
+              type: 'group-rotate',
+              groupOrigin: gOrigin,
+              startPtrAng: Math.atan2(world.y - gOrigin.anchorY, world.x - gOrigin.anchorX)
+            };
+            this.canvas.setPointerCapture(e.pointerId);
+            return;
+          }
+        }
+
+        // 4. Resize/rotate handles on currently selected space / circulation / terrain pad / slab / canopy
+        if (state.selectedItem && (state.selectedItem.kind === 'terrain' || state.selectedItem.kind === 'slab' || state.selectedItem.kind === 'canopy')) {
+          const polyKind = state.selectedItem.kind;
+          const tHit = polyKind === 'terrain'
+            ? this._hitTestTerrainModHandles(pos.x, pos.y)
+            : this._hitTestPolyItemHandles(pos.x, pos.y, polyKind);
           if (tHit) {
             const mod = tHit.mod;
             const obb = window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(mod);
@@ -434,6 +507,7 @@
             if (tHit.kind === 'rotate') {
               this.dragState = {
                 type: 'tmod-rotate',
+                itemKind: polyKind,
                 modId: mod.id,
                 origPts: mod.pts.map(p => ({ x: p.x, y: p.y })),
                 origCenter: { x: obb.cx, y: obb.cy },
@@ -445,6 +519,7 @@
             } else if (tHit.kind === 'vertex') {
               this.dragState = {
                 type: 'tmod-vertex',
+                itemKind: polyKind,
                 modId: mod.id,
                 idx: tHit.idx
               };
@@ -453,6 +528,7 @@
               const pB = mod.pts[tHit.bIdx];
               this.dragState = {
                 type: 'tmod-edge-stretch',
+                itemKind: polyKind,
                 modId: mod.id,
                 origPts: mod.pts.map(p => ({ x: p.x, y: p.y })),
                 shape: mod.shape,
@@ -591,7 +667,7 @@
           return;
         }
 
-        // 8. Space bubble hit (topmost zOrder first)
+        // 8. Space mass hit (topmost zOrder first)
         const hitVol = this._hitTestVolume(world.x, world.y);
         if (hitVol) {
           const alreadySelected = state.selectedIds.includes(hitVol.id);
@@ -600,32 +676,77 @@
           } else if (!alreadySelected) {
             this.api.selectVolume(hitVol.id, e.detail < 2);
           } else if (state.selectedIds[0] !== hitVol.id) {
-            this.api.setSelection([hitVol.id, ...state.selectedIds.filter(id => id !== hitVol.id)]);
-          }
-          const dragIds = this.api.getState().selectedIds.slice();
-          const origins = {};
-          for (const id of dragIds) {
-            const v = this.api.getVolume(id);
-            if (v) {
-              origins[id] = {
-                x: v.x,
-                y: v.y,
-                zBase: v.zBase,
-                rot: v.rot || 0,
-                gz: window.GROUNDWORK_ENGINE.getGroundZ(v.x, v.y)
-              };
+            const curSt = this.api.getState();
+            if (!this._hasMixedSelection(curSt)) {
+              this.api.setSelection([hitVol.id, ...state.selectedIds.filter(id => id !== hitVol.id)]);
             }
           }
+          const stNow = this.api.getState();
           this.api.pushUndo();
-          this.dragState = {
-            type: 'move',
-            startWorld: world,
-            primaryId: hitVol.id,
-            origins,
-            moved: false,
-            wasAlreadySelected: alreadySelected,
-            shiftKey: !!e.shiftKey
-          };
+          if (this._hasMixedSelection(stNow)) {
+            this.dragState = {
+              type: 'group-move',
+              startWorld: world,
+              groupOrigin: this.api.captureGroupTransformOrigin(),
+              primaryId: hitVol.id,
+              moved: false,
+              wasAlreadySelected: alreadySelected,
+              shiftKey: !!e.shiftKey
+            };
+          } else {
+            const dragIds = stNow.selectedIds.slice();
+            const origins = {};
+            for (const id of dragIds) {
+              const v = this.api.getVolume(id);
+              if (v) {
+                origins[id] = {
+                  x: v.x,
+                  y: v.y,
+                  zBase: v.zBase,
+                  rot: v.rot || 0,
+                  gz: window.GROUNDWORK_ENGINE.getGroundZ(v.x, v.y)
+                };
+              }
+            }
+            this.dragState = {
+              type: 'move',
+              startWorld: world,
+              primaryId: hitVol.id,
+              origins,
+              moved: false,
+              wasAlreadySelected: alreadySelected,
+              shiftKey: !!e.shiftKey
+            };
+          }
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
+        // 8a-canopy. Shade Canopy body hit -> select & drag (Shift+click multi-selects for grouping)
+        const hitCanopy = this._hitTestPolyItemBody(world.x, world.y, 'canopy');
+        if (hitCanopy) {
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('canopy', hitCanopy.id);
+            this.render();
+            return;
+          }
+          const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('canopy', hitCanopy.id);
+          if (!alreadyInSel) this.api.selectItem('canopy', hitCanopy.id, e.detail < 2);
+          const stNow = this.api.getState();
+          this.api.pushUndo();
+          if (this._hasMixedSelection(stNow)) {
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+          } else {
+            this.dragState = {
+              type: 'tmod-move',
+              itemKind: 'canopy',
+              modId: hitCanopy.id,
+              startWorld: world,
+              origPts: hitCanopy.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitCanopy)
+            };
+          }
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
@@ -634,14 +755,54 @@
         // 8b. Ramp / Stair body hit -> select & drag
         const hitCirc = this._hitTestCirculationBody(world.x, world.y);
         if (hitCirc) {
-          this.api.selectItem('circulation', hitCirc.id);
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('circulation', hitCirc.id);
+            this.render();
+            return;
+          }
+          const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('circulation', hitCirc.id);
+          if (!alreadyInSel) this.api.selectItem('circulation', hitCirc.id, e.detail < 2);
+          const stNow = this.api.getState();
           this.api.pushUndo();
-          this.dragState = {
-            type: 'circ-move',
-            circId: hitCirc.id,
-            startWorld: world,
-            orig: { x: hitCirc.x, y: hitCirc.y, rot: hitCirc.rot || 0, length: hitCirc.length, width: hitCirc.width }
-          };
+          if (this._hasMixedSelection(stNow)) {
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+          } else {
+            this.dragState = {
+              type: 'circ-move',
+              circId: hitCirc.id,
+              startWorld: world,
+              orig: { x: hitCirc.x, y: hitCirc.y, rot: hitCirc.rot || 0, length: hitCirc.length, width: hitCirc.width }
+            };
+          }
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
+        // 8b2. Cantilever / Lifted Slab body hit -> select & drag
+        const hitSlab = this._hitTestPolyItemBody(world.x, world.y, 'slab');
+        if (hitSlab) {
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('slab', hitSlab.id);
+            this.render();
+            return;
+          }
+          const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('slab', hitSlab.id);
+          if (!alreadyInSel) this.api.selectItem('slab', hitSlab.id, e.detail < 2);
+          const stNow = this.api.getState();
+          this.api.pushUndo();
+          if (this._hasMixedSelection(stNow)) {
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+          } else {
+            this.dragState = {
+              type: 'tmod-move',
+              itemKind: 'slab',
+              modId: hitSlab.id,
+              startWorld: world,
+              origPts: hitSlab.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitSlab)
+            };
+          }
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
@@ -650,15 +811,27 @@
         // 8c. Terrain Grading Pad body hit -> select & drag
         const hitMod = this._hitTestTerrainModBody(world.x, world.y);
         if (hitMod) {
-          this.api.selectItem('terrain', hitMod.id);
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('terrain', hitMod.id);
+            this.render();
+            return;
+          }
+          const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('terrain', hitMod.id);
+          if (!alreadyInSel) this.api.selectItem('terrain', hitMod.id, e.detail < 2);
+          const stNow = this.api.getState();
           this.api.pushUndo();
-          this.dragState = {
-            type: 'tmod-move',
-            modId: hitMod.id,
-            startWorld: world,
-            origPts: hitMod.pts.map(p => ({ x: p.x, y: p.y })),
-            origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitMod)
-          };
+          if (this._hasMixedSelection(stNow)) {
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+          } else {
+            this.dragState = {
+              type: 'tmod-move',
+              itemKind: 'terrain',
+              modId: hitMod.id,
+              startWorld: world,
+              origPts: hitMod.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitMod)
+            };
+          }
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
@@ -710,7 +883,7 @@
         const state = this.api.getState();
 
         if (!this.dragState) {
-          if (state.tool === 'terrain' && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
+          if ((state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
             this.render();
             return;
           }
@@ -812,6 +985,28 @@
               p2: { x: this.dragState.orig.p2.x + dx, y: this.dragState.orig.p2.y + dy }
             }, { silentUndo: true });
           }
+          return;
+        }
+
+        if (this.dragState.type === 'group-move') {
+          let dx = world.x - this.dragState.startWorld.x;
+          let dy = world.y - this.dragState.startWorld.y;
+          if (Math.hypot(dx, dy) > 0.02) this.dragState.moved = true;
+          this.snapGuides = [];
+          this.api.applyGroupTransform(this.dragState.groupOrigin, dx, dy, 0, 0, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'group-rotate') {
+          const d = this.dragState;
+          const curAng = Math.atan2(world.y - d.groupOrigin.anchorY, world.x - d.groupOrigin.anchorX);
+          let dRot = Math.atan2(Math.sin(curAng - d.startPtrAng), Math.cos(curAng - d.startPtrAng));
+          if (e.shiftKey) {
+            const step = Math.PI / 12;
+            dRot = Math.round(dRot / step) * step;
+          }
+          this.snapGuides = [];
+          this.api.applyGroupTransform(d.groupOrigin, 0, 0, dRot, 0, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -1002,7 +1197,9 @@
         }
 
         if (this.dragState.type === 'tmod-vertex') {
-          const mod = (state.terrainMods || []).find(m => m.id === this.dragState.modId);
+          const k = this.dragState.itemKind || 'terrain';
+          const list = k === 'slab' ? (state.slabs || []) : (k === 'canopy' ? (state.canopies || []) : (state.terrainMods || []));
+          const mod = list.find(m => m.id === this.dragState.modId);
           if (!mod) return;
           const n = mod.pts.length;
           const orthoRefs = [mod.pts[(this.dragState.idx - 1 + n) % n], mod.pts[(this.dragState.idx + 1) % n]];
@@ -1011,12 +1208,15 @@
             : { x: world.x, y: world.y, guides: [] };
           this.snapGuides = snapRes.guides || [];
           const pts = mod.pts.map((p, i) => i === this.dragState.idx ? { x: snapRes.x, y: snapRes.y } : { x: p.x, y: p.y });
-          this.api.updateTerrainMod(mod.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: 'plan' });
+          if (k === 'slab') this.api.updateSlab(mod.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: 'plan' });
+          else if (k === 'canopy') this.api.updateCanopy(mod.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: 'plan' });
+          else this.api.updateTerrainMod(mod.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
         if (this.dragState.type === 'tmod-rotate') {
           const d = this.dragState;
+          const k = d.itemKind || 'terrain';
           const curAng = Math.atan2(world.y - d.origCenter.y, world.x - d.origCenter.x);
           const deltaPtr = Math.atan2(Math.sin(curAng - d.startPtrAng), Math.cos(curAng - d.startPtrAng));
           let targetRot = d.origRotRad + deltaPtr;
@@ -1040,12 +1240,16 @@
           let deg = (targetRot * 180) / Math.PI;
           while (deg > 180) deg -= 360;
           while (deg < -180) deg += 360;
-          this.api.updateTerrainMod(d.modId, { pts, rotDeg: Math.round(deg * 100) / 100 }, { silentUndo: true, sourceView: 'plan' });
+          const patch = { pts, rotDeg: Math.round(deg * 100) / 100 };
+          if (k === 'slab') this.api.updateSlab(d.modId, patch, { silentUndo: true, sourceView: 'plan' });
+          else if (k === 'canopy') this.api.updateCanopy(d.modId, patch, { silentUndo: true, sourceView: 'plan' });
+          else this.api.updateTerrainMod(d.modId, patch, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
         if (this.dragState.type === 'tmod-edge-stretch') {
           const d = this.dragState;
+          const k = d.itemKind || 'terrain';
           let shiftN = (world.x - d.startWorld.x) * d.nx + (world.y - d.startWorld.y) * d.ny;
           const symmetric = !!(e.altKey || d.altStart) && d.origPts.length === 4;
           if (state.layers.snap !== false && !e.altKey) {
@@ -1067,12 +1271,15 @@
             return { x: p.x, y: p.y };
           });
           if (window.GROUNDWORK_SITE_TOOLS.getPolygonStats(nextPts).padArea >= 0.5) {
-            this.api.updateTerrainMod(d.modId, { pts: nextPts }, { silentUndo: true, sourceView: 'plan' });
+            if (k === 'slab') this.api.updateSlab(d.modId, { pts: nextPts }, { silentUndo: true, sourceView: 'plan' });
+            else if (k === 'canopy') this.api.updateCanopy(d.modId, { pts: nextPts }, { silentUndo: true, sourceView: 'plan' });
+            else this.api.updateTerrainMod(d.modId, { pts: nextPts }, { silentUndo: true, sourceView: 'plan' });
           }
           return;
         }
 
         if (this.dragState.type === 'tmod-move') {
+          const k = this.dragState.itemKind || 'terrain';
           let dx = world.x - this.dragState.startWorld.x;
           let dy = world.y - this.dragState.startWorld.y;
           if (state.layers.snap !== false && !e.altKey) {
@@ -1084,7 +1291,9 @@
             this.snapGuides = [];
           }
           const pts = this.dragState.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
-          this.api.updateTerrainMod(this.dragState.modId, { pts }, { silentUndo: true, sourceView: 'plan' });
+          if (k === 'slab') this.api.updateSlab(this.dragState.modId, { pts }, { silentUndo: true, sourceView: 'plan' });
+          else if (k === 'canopy') this.api.updateCanopy(this.dragState.modId, { pts }, { silentUndo: true, sourceView: 'plan' });
+          else this.api.updateTerrainMod(this.dragState.modId, { pts }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -1189,14 +1398,8 @@
         }
 
         if (this.dragState.type === 'sec-draw') {
-          const p1 = this.dragState.p1;
-          const dist = Math.hypot(world.x - p1.x, world.y - p1.y);
-          if (dist > 2) {
-            const cx = (p1.x + world.x) * 0.5;
-            const cy = (p1.y + world.y) * 0.5;
-            const angleDeg = Math.atan2(world.y - p1.y, world.x - p1.x) * 180 / Math.PI;
-            this.api.updateActivePlane({ cx, cy, angleDeg, enabled: true });
-          }
+          this.dragState.p2 = this._snapAnglePoint(this.dragState.p1, world, e.shiftKey);
+          this.render();
           return;
         }
 
@@ -1227,18 +1430,33 @@
             this.lineDraft = null;
           }
         }
+        if (this.dragState.type === 'sec-draw') {
+          const p1 = this.dragState.p1;
+          const p2 = this.dragState.p2 || p1;
+          const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+          if (dist > 2) {
+            const cx = (p1.x + p2.x) * 0.5;
+            const cy = (p1.y + p2.y) * 0.5;
+            const angleDeg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
+            this.api.addSectionPlane({ cx, cy, angleDeg, enabled: true });
+            this.api.setTool('select');
+          }
+        }
         if (this.dragState.type === 'tmod-draw-rect') {
           const a = this.dragState.startWorld;
           const b = this.dragState.currWorld;
           const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
           const minY = Math.min(a.y, b.y), maxY = Math.max(a.y, b.y);
           if (maxX - minX > 0.6 && maxY - minY > 0.6) {
-            this.api.addTerrainMod({
-              shape: 'rect',
-              pts: [{ x: minX, y: minY }, { x: maxX, y: minY }, { x: maxX, y: maxY }, { x: minX, y: maxY }],
-              mode: 'flatten',
-              retainingWalls: true
-            });
+            const pts = [{ x: minX, y: minY }, { x: maxX, y: minY }, { x: maxX, y: maxY }, { x: minX, y: maxY }];
+            const tk = this.dragState.toolKind || 'terrain';
+            if (tk === 'slab') {
+              this.api.addSlab({ shape: 'rect', pts });
+            } else if (tk === 'canopy') {
+              this.api.addCanopy({ shape: 'rect', pts });
+            } else {
+              this.api.addTerrainMod({ shape: 'rect', pts, mode: 'flatten', retainingWalls: true });
+            }
             this.api.setTool('select');
           }
         }
@@ -1292,6 +1510,8 @@
             const hits = {
               volumes: st.volumes.filter(v => matchPts(eng.getFootprintCorners(v, st.useGross))).map(v => v.id),
               terrain: (st.terrainMods || []).filter(m => matchPts(m.pts)).map(m => m.id),
+              slab: (st.slabs || []).filter(s => matchPts(s.pts)).map(s => s.id),
+              canopy: (st.canopies || []).filter(cn => matchPts(cn.pts)).map(cn => cn.id),
               circulation: (st.circulations || []).filter(cItem => matchPts(siteTools.getCirculationCorners(cItem))).map(cItem => cItem.id),
               tree: (st.placedTrees || []).filter(t => {
                 const sp = this.worldToScreen(t.x, t.y);
@@ -1827,6 +2047,7 @@
         this._drawSunGroundShadows(ctx, state, pal);
       }
       this._drawTerrainMods(ctx, state, pal);
+      this._drawSlabs(ctx, state, pal);
       this._drawCirculations(ctx, state, pal);
 
       // Unselected section lines draw behind bubbles so labels stay uncluttered (draw ALL defined section lines!)
@@ -1982,10 +2203,12 @@
       }
 
       // Selection handles
-      if (state.selectedIds.length >= 1) {
+      if (state.selectedIds.length >= 1 && !this._hasMixedSelection(state)) {
         const sel = this.api.getVolume(state.selectedIds[0]);
         if (sel) this._drawHandles(ctx, sel, state.useGross, pal);
       }
+      this._drawCanopies(ctx, state, pal);
+      this._drawGroupRotateHandle(ctx, state, pal);
 
       // Clipping Planes: always draw active badges (and front line/handles when selected)
       if (secActive) {
@@ -2105,30 +2328,57 @@
       ctx.translate(center.x, center.y);
       ctx.rotate(theta);
 
-      // Compute fill & relevance-graded outline saturation + transparency mode
-      const isTransparent = state.layers.transparentBubbles !== false;
-      let fillAlpha = isTransparent ? 0.28 : 0.90;
+      // Compute fill & relevance-graded outline saturation + continuous opacity up to true 100% solid opaque
+      const op = this._getObjOpacity(state);
+      const isFullOpaque = op >= 0.995;
+      let fillAlpha = isFullOpaque ? 1.0 : Math.max(0.10, op * 0.44);
       let strokeColor = cat.color;
       let lineWidth = 1.4;
 
       if (isSelected || isFocus) {
-        fillAlpha = isTransparent ? 0.42 : 0.96;
+        fillAlpha = isFullOpaque ? 1.0 : Math.min(0.95, Math.max(0.18, op * 0.62));
         strokeColor = pal.ink;
         lineWidth = 2.2;
       } else if (rel) {
         const s = rel.score; // 0..1
         strokeColor = this._mixColor(pal.neutralMix, cat.color, Math.pow(s, 0.7));
         lineWidth = 0.9 + s * 2.4;
-        fillAlpha = isTransparent ? (0.14 + s * 0.26) : (0.78 + s * 0.16);
+        fillAlpha = isFullOpaque ? 1.0 : Math.min(0.95, Math.max(0.08, op * (0.24 + s * 0.36)));
       }
 
       const rgb = this._hexToRgb(cat.color);
-      ctx.fillStyle = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha.toFixed(2)})`;
+      ctx.fillStyle = isFullOpaque
+        ? `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`
+        : `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${fillAlpha.toFixed(2)})`;
       ctx.fillRect(-pw * 0.5, -pd * 0.5, pw, pd);
 
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = lineWidth;
       ctx.strokeRect(-pw * 0.5, -pd * 0.5, pw, pd);
+
+      // Lifted on structural posts indicator in Plan
+      if (vol.foundationMode === 'posts') {
+        ctx.save();
+        ctx.fillStyle = pal.ink;
+        const inset = Math.min(4, pw * 0.12, pd * 0.12);
+        const ps = Math.max(2.5, Math.min(4.5, this.cam.pxPerM * 0.35));
+        for (const [cxp, cyp] of [
+          [-pw * 0.5 + inset, -pd * 0.5 + inset],
+          [pw * 0.5 - inset, -pd * 0.5 + inset],
+          [pw * 0.5 - inset, pd * 0.5 - inset],
+          [-pw * 0.5 + inset, pd * 0.5 - inset]
+        ]) {
+          ctx.fillRect(cxp - ps * 0.5, cyp - ps * 0.5, ps, ps);
+        }
+        if (pw >= 44 && pd >= 22) {
+          ctx.font = '700 7.5px ui-monospace, monospace';
+          ctx.fillStyle = isFullOpaque ? '#ffffff' : pal.inkSub;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('POSTS', pw * 0.5 - 3, pd * 0.5 - 2);
+        }
+        ctx.restore();
+      }
 
       // Subtle inner floor indicator when multi-floor
       if (dims.floors > 1) {
@@ -2204,8 +2454,9 @@
         : `${dims.totalArea.toFixed(0)} m²`;
 
       const yiq = (rgb.r * 299 + rgb.g * 587 + rgb.b * 114) / 1000;
-      const textMain = !isTransparent ? (yiq < 138 ? '#fcfbf8' : '#1b1916') : pal.ink;
-      const textSub = !isTransparent ? (yiq < 138 ? 'rgba(252,251,248,0.85)' : 'rgba(27,25,22,0.82)') : pal.inkSub;
+      const useContrast = isFullOpaque || op >= 0.80;
+      const textMain = useContrast ? (yiq < 138 ? '#fcfbf8' : '#1b1916') : pal.ink;
+      const textSub = useContrast ? (yiq < 138 ? 'rgba(252,251,248,0.85)' : 'rgba(27,25,22,0.82)') : pal.inkSub;
       ctx.fillStyle = textMain;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -2811,7 +3062,8 @@
       }
 
       const activeKws = this.api.getActiveKeywordSet();
-      const bubbleOpacity = state.layers.transparentBubbles === false ? '0.90' : '0.30';
+      const svgObjOp = this._getObjOpacity(state);
+      const bubbleOpacity = svgObjOp >= 0.995 ? '1.0' : (svgObjOp * 0.65).toFixed(2);
       const showKws = state.layers.planKeywords !== false;
       const vols = [...state.volumes].sort((a, b) => (a.zOrder || 0) - (b.zOrder || 0));
       for (const vol of vols) {
@@ -3304,12 +3556,19 @@
       }
       this.polyDraft = [];
       if (pts.length < 3) return;
-      this.api.addTerrainMod({
-        shape: 'poly',
-        pts,
-        mode: 'flatten',
-        retainingWalls: true
-      });
+      const tool = this.api.getState().tool;
+      if (tool === 'slab') {
+        this.api.addSlab({ shape: 'poly', pts });
+      } else if (tool === 'canopy') {
+        this.api.addCanopy({ shape: 'poly', pts });
+      } else {
+        this.api.addTerrainMod({
+          shape: 'poly',
+          pts,
+          mode: 'flatten',
+          retainingWalls: true
+        });
+      }
       this.api.setTool('select');
     }
 
@@ -3343,6 +3602,14 @@
       for (const m of (state.terrainMods || [])) {
         if (m.id === opts.excludeModId || !m.pts || m.pts.length < 3) continue;
         checkPoly(m.pts);
+      }
+      for (const s of (state.slabs || [])) {
+        if (s.id === opts.excludeModId || !s.pts || s.pts.length < 3) continue;
+        checkPoly(s.pts);
+      }
+      for (const cn of (state.canopies || [])) {
+        if (cn.id === opts.excludeModId || !cn.pts || cn.pts.length < 3) continue;
+        checkPoly(cn.pts);
       }
       for (const c of (state.circulations || [])) checkPoly(siteTools.getCirculationCorners(c));
 
@@ -3798,11 +4065,13 @@
         ctx.translate(center.x, center.y);
         ctx.rotate(-((circ.rot || 0) + this._planRotRad()));
 
-        const isOpaque = state.layers.transparentBubbles === false;
+        const op = this._getObjOpacity(state);
         const col = circ.kind === 'stair' ? (isDark ? '#8fa8b8' : '#4f6d82') : (isDark ? '#c9a66b' : '#8c6b32');
-        ctx.fillStyle = isOpaque
-          ? (this._rgba ? this._rgba(col, 0.86) : col)
-          : (isDark ? 'rgba(236,232,223,0.12)' : 'rgba(34,32,29,0.08)');
+        ctx.fillStyle = op >= 0.995
+          ? col
+          : (op > 0.78
+            ? (this._rgba ? this._rgba(col, op) : col)
+            : (isDark ? `rgba(236,232,223,${(op * 0.24).toFixed(2)})` : `rgba(34,32,29,${(op * 0.16).toFixed(2)})`));
         ctx.strokeStyle = isSel ? pal.ink : col;
         ctx.lineWidth = isSel ? 2.0 : 1.4;
         ctx.fillRect(-pw * 0.5, -pd * 0.5, pw, pd);
@@ -3972,14 +4241,42 @@
     }
 
     _drawDrafts(ctx, state, pal) {
+      if (this.dragState && this.dragState.type === 'sec-draw' && this.dragState.p1 && this.dragState.p2) {
+        const s1 = this.worldToScreen(this.dragState.p1.x, this.dragState.p1.y);
+        const s2 = this.worldToScreen(this.dragState.p2.x, this.dragState.p2.y);
+        ctx.save();
+        ctx.strokeStyle = pal.sectionLine || '#22201d';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([7, 4]);
+        ctx.beginPath();
+        ctx.moveTo(s1.x, s1.y);
+        ctx.lineTo(s2.x, s2.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (const sp of [s1, s2]) {
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = pal.sectionLine || pal.ink;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.font = '700 10px ui-monospace, monospace';
+        ctx.fillStyle = pal.ink;
+        ctx.fillText('NEW SECTION', (s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5 - 8);
+        ctx.restore();
+      }
       if (this.dragState && this.dragState.type === 'tmod-draw-rect') {
+        const tk = this.dragState.toolKind || 'terrain';
+        const col = tk === 'slab' ? '#6d7b8c' : (tk === 'canopy' ? '#9b7b4c' : '#b85d43');
+        const lblPrefix = tk === 'slab' ? 'Slab' : (tk === 'canopy' ? 'Canopy' : 'Pad');
         const s1 = this.worldToScreen(this.dragState.startWorld.x, this.dragState.startWorld.y);
         const s2 = this.worldToScreen(this.dragState.currWorld.x, this.dragState.currWorld.y);
         const wM = Math.abs(this.dragState.currWorld.x - this.dragState.startWorld.x);
         const hM = Math.abs(this.dragState.currWorld.y - this.dragState.startWorld.y);
         ctx.save();
-        ctx.fillStyle = 'rgba(184, 93, 67, 0.14)';
-        ctx.strokeStyle = '#b85d43';
+        ctx.fillStyle = this._rgba ? this._rgba(col, 0.16) : 'rgba(184, 93, 67, 0.14)';
+        ctx.strokeStyle = col;
         ctx.lineWidth = 1.6;
         ctx.setLineDash([5, 3]);
         ctx.fillRect(Math.min(s1.x, s2.x), Math.min(s1.y, s2.y), Math.abs(s2.x - s1.x), Math.abs(s2.y - s1.y));
@@ -3987,13 +4284,14 @@
         ctx.setLineDash([]);
         ctx.font = '600 10px ui-monospace, monospace';
         ctx.fillStyle = pal.ink;
-        ctx.fillText(`Pad ${wM.toFixed(1)} × ${hM.toFixed(1)} m`, (s1.x + s2.x) * 0.5, Math.min(s1.y, s2.y) - 6);
+        ctx.fillText(`${lblPrefix} ${wM.toFixed(1)} × ${hM.toFixed(1)} m`, (s1.x + s2.x) * 0.5, Math.min(s1.y, s2.y) - 6);
         ctx.restore();
       }
-      if (state.tool === 'terrain' && state.terrainDrawShape === 'poly' && this.polyDraft && this.polyDraft.length > 0) {
+      if ((state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') && state.terrainDrawShape === 'poly' && this.polyDraft && this.polyDraft.length > 0) {
+        const col = state.tool === 'slab' ? '#6d7b8c' : (state.tool === 'canopy' ? '#9b7b4c' : '#b85d43');
         ctx.save();
-        ctx.strokeStyle = '#b85d43';
-        ctx.fillStyle = 'rgba(184, 93, 67, 0.12)';
+        ctx.strokeStyle = col;
+        ctx.fillStyle = this._rgba ? this._rgba(col, 0.14) : 'rgba(184, 93, 67, 0.12)';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         this.polyDraft.forEach((p, idx) => {
@@ -4009,7 +4307,7 @@
         for (const p of this.polyDraft) {
           const sp = this.worldToScreen(p.x, p.y);
           ctx.fillStyle = '#ffffff';
-          ctx.strokeStyle = '#b85d43';
+          ctx.strokeStyle = col;
           ctx.beginPath();
           ctx.arc(sp.x, sp.y, 4, 0, Math.PI * 2);
           ctx.fill();
@@ -4400,6 +4698,25 @@
         ctx.closePath();
         ctx.fill();
       }
+      // Semi-open canopy shade shadows on ground/terrace
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      for (const cn of (state.canopies || [])) {
+        if (!cn.pts || cn.pts.length < 3 || state.layers.canopies === false) continue;
+        const info = siteTools.computeCanopyElevation(cn);
+        const h = Math.max(1.5, info.zEave - info.baseZ + info.rise * 0.5);
+        let sx = rawDx * h, sy = rawDy * h;
+        const sLen = Math.hypot(sx, sy);
+        if (sLen > 35) { const k = 35 / sLen; sx *= k; sy *= k; }
+        const shifted = cn.pts.map(p => ({ x: p.x + sx, y: p.y + sy }));
+        ctx.beginPath();
+        shifted.forEach((p, idx) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.closePath();
+        ctx.fill();
+      }
       ctx.restore();
     }
 
@@ -4499,7 +4816,8 @@
         const sp = this.worldToScreen(tr.x, tr.y);
         const rPx = Math.max(4, (tr.radius || 3.4) * this.cam.pxPerM);
         const col = tr.color || '#6c8a62';
-        ctx.fillStyle = this._rgba ? this._rgba(col, state.layers.transparentBubbles === false ? 0.85 : 0.34) : col;
+        const op = this._getObjOpacity(state);
+        ctx.fillStyle = op >= 0.995 ? col : (this._rgba ? this._rgba(col, Math.max(0.16, op * 0.60)) : col);
         ctx.strokeStyle = isSel ? pal.ink : col;
         ctx.lineWidth = isSel ? 2.0 : 1.25;
         ctx.beginPath();
@@ -4533,6 +4851,258 @@
           ctx.stroke();
         }
       }
+      ctx.restore();
+    }
+
+    _getObjOpacity(state) {
+      if (state && Number.isFinite(Number(state.objectOpacity))) {
+        return Math.max(0.15, Math.min(1.0, Number(state.objectOpacity)));
+      }
+      return (state && state.layers && state.layers.transparentBubbles === false) ? 1.0 : 0.72;
+    }
+
+    _hasMixedSelection(st) {
+      if (!st || !st.multiSelected) return false;
+      const ms = st.multiSelected;
+      const nonVol = (ms.terrain ? ms.terrain.length : 0) +
+        (ms.circulation ? ms.circulation.length : 0) +
+        (ms.slab ? ms.slab.length : 0) +
+        (ms.canopy ? ms.canopy.length : 0);
+      const vols = ms.volumes ? ms.volumes.length : 0;
+      return (nonVol > 0 && (vols > 0 || nonVol > 1));
+    }
+
+    _hitTestPolyItemBody(wx, wy, kind) {
+      const st = this.api.getState();
+      if (kind === 'slab' && st.layers.slabs === false) return null;
+      if (kind === 'canopy' && st.layers.canopies === false) return null;
+      const list = kind === 'slab' ? (st.slabs || []) : (st.canopies || []);
+      const eng = window.GROUNDWORK_ENGINE;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const it = list[i];
+        if (it && it.pts && it.pts.length >= 3 && eng.pointInPolygon(wx, wy, it.pts)) return it;
+      }
+      return null;
+    }
+
+    _hitTestPolyItemHandles(sx, sy, kind) {
+      const st = this.api.getState();
+      if (!st.selectedItem || st.selectedItem.kind !== kind) return null;
+      const list = kind === 'slab' ? (st.slabs || []) : (st.canopies || []);
+      const item = list.find(x => x.id === st.selectedItem.id);
+      if (!item || !item.pts || item.pts.length < 3) return null;
+      const hs = this._getTerrainModHandles(item);
+      for (const h of hs) {
+        const tol = h.kind === 'rotate' ? 11 : 9;
+        if (Math.hypot(sx - h.x, sy - h.y) <= tol) return { ...h, mod: item };
+      }
+      return null;
+    }
+
+    _drawSlabs(ctx, state, pal) {
+      const list = state.slabs || [];
+      if (!list.length || state.layers.slabs === false) return;
+      const op = this._getObjOpacity(state);
+      const isFullOpaque = op >= 0.995;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+      for (const slab of list) {
+        if (!slab.pts || slab.pts.length < 3) continue;
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'slab' && state.selectedItem.id === slab.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('slab', slab.id));
+        const col = slab.color || '#c4bcb0';
+        const stats = siteTools.getPolygonStats(slab.pts);
+
+        ctx.save();
+        ctx.beginPath();
+        slab.pts.forEach((p, idx) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.closePath();
+        ctx.fillStyle = isFullOpaque ? col : (this._rgba ? this._rgba(col, Math.max(0.18, op * 0.65)) : col);
+        ctx.fill();
+
+        // Subtle architectural cantilever terrace deck pattern
+        ctx.save();
+        ctx.clip();
+        const obb = siteTools.getTerrainModOBB(slab);
+        const c = Math.cos(obb.rot || 0), s = Math.sin(obb.rot || 0);
+        const span = Math.max(obb.w, obb.d, 6) * 0.7;
+        ctx.strokeStyle = state.theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(34,32,29,0.12)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        for (let u = -span; u <= span; u += 1.5) {
+          const a = this.worldToScreen(obb.cx + u * c - span * s, obb.cy + u * s + span * c);
+          const b = this.worldToScreen(obb.cx + u * c + span * s, obb.cy + u * s - span * c);
+          ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Perimeter terrace edge & guardrail stroke
+        ctx.strokeStyle = isSel ? pal.ink : (state.theme === 'dark' ? '#d8d2c6' : '#575249');
+        ctx.lineWidth = isSel ? 2.2 : 1.5;
+        ctx.stroke();
+
+        // Support mode indicator: columns dots or cantilever dashed beam
+        if (slab.supportMode === 'columns') {
+          ctx.fillStyle = pal.ink;
+          for (const p of slab.pts) {
+            const sp = this.worldToScreen(p.x, p.y);
+            ctx.fillRect(sp.x - 2.5, sp.y - 2.5, 5, 5);
+          }
+        }
+
+        const cp = this.worldToScreen(stats.cx, stats.cy);
+        ctx.font = '600 9px ui-monospace, monospace';
+        ctx.fillStyle = pal.ink;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${slab.name} · Z${slab.zTop.toFixed(1)}m${slab.groupId ? ' [' + slab.groupId + ']' : ''}`, cp.x, cp.y);
+
+        if (state.selectedItem && state.selectedItem.kind === 'slab' && state.selectedItem.id === slab.id) {
+          const hs = this._getTerrainModHandles(slab);
+          for (const h of hs) {
+            ctx.fillStyle = h.kind === 'rotate' ? pal.ink : '#ffffff';
+            ctx.strokeStyle = pal.ink;
+            ctx.lineWidth = 1.3;
+            ctx.beginPath();
+            if (h.kind === 'rotate' || h.kind === 'vertex') ctx.arc(h.x, h.y, h.kind === 'rotate' ? 5 : 4, 0, Math.PI * 2);
+            else ctx.rect(h.x - 3.5, h.y - 3.5, 7, 7);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    _drawCanopies(ctx, state, pal) {
+      const list = state.canopies || [];
+      if (!list.length || state.layers.canopies === false) return;
+      const op = this._getObjOpacity(state);
+      const isFullOpaque = op >= 0.995;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+      for (const cn of list) {
+        if (!cn.pts || cn.pts.length < 3) continue;
+        const isSel = !!(state.selectedItem && state.selectedItem.kind === 'canopy' && state.selectedItem.id === cn.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('canopy', cn.id));
+        const col = cn.color || '#9b8266';
+        const stats = siteTools.getPolygonStats(cn.pts);
+        const obb = siteTools.getTerrainModOBB(cn);
+
+        ctx.save();
+        ctx.beginPath();
+        cn.pts.forEach((p, idx) => {
+          const sp = this.worldToScreen(p.x, p.y);
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        ctx.closePath();
+
+        const alpha = cn.style === 'solid'
+          ? (isFullOpaque ? 1.0 : Math.max(0.18, op * 0.55))
+          : (isFullOpaque ? 0.42 : Math.max(0.10, op * 0.25));
+        ctx.fillStyle = (cn.style === 'solid' && isFullOpaque) ? col : (this._rgba ? this._rgba(col, alpha) : col);
+        ctx.fill();
+
+        // Semi-open louvre / pergola slats pattern clipped to canopy polygon
+        if (cn.style === 'louvre' || cn.style === 'pergola') {
+          ctx.save();
+          ctx.clip();
+          const c = Math.cos(obb.rot || 0), s = Math.sin(obb.rot || 0);
+          const span = Math.max(obb.w, obb.d, 6) * 0.7;
+          const stepM = cn.style === 'louvre' ? 0.75 : 1.25;
+          ctx.strokeStyle = this._rgba ? this._rgba(col, isFullOpaque ? 0.92 : 0.65) : col;
+          ctx.lineWidth = cn.style === 'pergola' ? 1.4 : 1.0;
+          ctx.beginPath();
+          for (let u = -span; u <= span; u += stepM) {
+            const a = this.worldToScreen(obb.cx + u * c - span * s, obb.cy + u * s + span * c);
+            const b = this.worldToScreen(obb.cx + u * c + span * s, obb.cy + u * s - span * c);
+            ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Canopy dashed/double perimeter outline
+        ctx.strokeStyle = isSel ? pal.ink : col;
+        ctx.lineWidth = isSel ? 2.2 : 1.6;
+        ctx.setLineDash(cn.style === 'solid' ? [] : [6, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (cn.hasPosts !== false) {
+          ctx.fillStyle = pal.ink;
+          for (const p of cn.pts) {
+            const sp = this.worldToScreen(p.x, p.y);
+            ctx.beginPath();
+            ctx.arc(sp.x, sp.y, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        const cp = this.worldToScreen(stats.cx, stats.cy);
+        ctx.font = '600 9px ui-monospace, monospace';
+        ctx.fillStyle = pal.ink;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${cn.name} (${cn.style})${cn.groupId ? ' [' + cn.groupId + ']' : ''}`, cp.x, cp.y);
+
+        if (state.selectedItem && state.selectedItem.kind === 'canopy' && state.selectedItem.id === cn.id) {
+          const hs = this._getTerrainModHandles(cn);
+          for (const h of hs) {
+            ctx.fillStyle = h.kind === 'rotate' ? pal.ink : '#ffffff';
+            ctx.strokeStyle = pal.ink;
+            ctx.lineWidth = 1.3;
+            ctx.beginPath();
+            if (h.kind === 'rotate' || h.kind === 'vertex') ctx.arc(h.x, h.y, h.kind === 'rotate' ? 5 : 4, 0, Math.PI * 2);
+            else ctx.rect(h.x - 3.5, h.y - 3.5, 7, 7);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    _drawGroupRotateHandle(ctx, state, pal) {
+      this._groupRotHandle = null;
+      if (!this._hasMixedSelection(state)) return;
+      const origin = this.api.captureGroupTransformOrigin();
+      if (!origin || origin.totalCount < 2) return;
+      const cp = this.worldToScreen(origin.anchorX, origin.anchorY);
+      const hx = cp.x;
+      const hy = cp.y - 34;
+      this._groupRotHandle = { x: hx, y: hy, anchorX: origin.anchorX, anchorY: origin.anchorY };
+      ctx.save();
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(cp.x, cp.y);
+      ctx.lineTo(hx, hy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = pal.ink;
+      ctx.beginPath();
+      ctx.arc(cp.x, cp.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#c98a3b';
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = '700 8.5px ui-monospace, monospace';
+      ctx.fillStyle = pal.ink;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('ROTATE GROUP', hx, hy - 9);
       ctx.restore();
     }
 
