@@ -31,6 +31,10 @@
       this.lastWaterNodeBoxes = [];
       this.snapGuides = [];
       this._touchNav = null;
+      this._wheelSession = { mode: null, lastTs: 0 };
+      this._refImgCache = new Map();
+      this.imgCalibrate = null;
+      this._lastSecCursor = null;
 
       this._bindEvents();
     }
@@ -98,35 +102,23 @@
 
       this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+      // Touchpad-safe wheel with gesture session lock: fixes simultaneous zoom-out while panning
       this.canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
         const pos = this._getPointerPos(e);
         const state = this.api.getState();
         const imode = (state && state.inputMode) || 'auto';
-        if (e.ctrlKey) {
-          const before = this.screenToSec(pos.x, pos.y);
-          const dy = Math.max(-80, Math.min(80, e.deltaY));
-          const factor = Math.exp(-dy * 0.0085);
-          this.cam.pxPerM = Math.max(1.8, Math.min(48, this.cam.pxPerM * factor));
-          const after = this.screenToSec(pos.x, pos.y);
-          this.cam.cs += before.s - after.s;
-          this.cam.cz += before.z - after.z;
-          this.render();
-          return;
-        }
-        const isTrackpadPan = imode === 'trackpad' || (
-          imode === 'auto' &&
-          e.deltaMode === 0 &&
-          (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48))
-        );
-        if (isTrackpadPan) {
+        const gesture = this._classifyWheelGesture(e, imode);
+        if (gesture === 'pan') {
           this.cam.cs += e.deltaX / this.cam.pxPerM;
           this.cam.cz -= e.deltaY / this.cam.pxPerM;
           this.render();
           return;
         }
         const before = this.screenToSec(pos.x, pos.y);
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const factor = gesture === 'pinch'
+          ? Math.max(0.75, Math.min(1.35, Math.exp(-Math.max(-80, Math.min(80, e.deltaY)) * 0.011)))
+          : (e.deltaY < 0 ? 1.12 : 1 / 1.12);
         this.cam.pxPerM = Math.max(1.8, Math.min(48, this.cam.pxPerM * factor));
         const after = this.screenToSec(pos.x, pos.y);
         this.cam.cs += before.s - after.s;
@@ -207,6 +199,30 @@
         }
 
         if (e.button !== 0) return;
+
+        // Manual 2-Point True Scale Calibration click for Case-Study Section image
+        if (this.imgCalibrate) {
+          if (!this.imgCalibrate.p1) {
+            this.imgCalibrate.p1 = { s: sec.s, z: sec.z };
+            this.imgCalibrate.p2 = { s: sec.s, z: sec.z };
+            this.render();
+          } else {
+            const p1 = this.imgCalibrate.p1;
+            const distM = Math.hypot(sec.s - p1.s, sec.z - p1.z);
+            const imgId = this.imgCalibrate.imgId;
+            this.imgCalibrate = null;
+            if (distM > 0.1) {
+              const raw = window.prompt(`Measured span on section image: ${distM.toFixed(2)} m.\nEnter REAL-WORLD length in meters (e.g. 5):`, '5');
+              const realM = raw !== null ? parseFloat(raw) : NaN;
+              if (Number.isFinite(realM) && realM > 0.05 && this.api.applyRefImageCalibration) {
+                this.api.applyRefImageCalibration(imgId, distM, realM);
+              }
+            }
+            if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+            this.render();
+          }
+          return;
+        }
 
         // Dimension tool
         if (state.tool === 'dimension') {
@@ -373,7 +389,22 @@
           }
         }
 
-        // 5. Top-edge height handles & volume slices
+        // 4b. Selected Case-Study Section image corner resize handle
+        const secImgHandle = this._hitTestRefImageHandles(pos.x, pos.y);
+        if (secImgHandle) {
+          this.api.pushUndo();
+          const im = secImgHandle.img;
+          this.dragState = {
+            type: 'refimg-resize',
+            imgId: im.id,
+            origImg: { ...im },
+            startDist: Math.max(0.2, Math.hypot(sec.s - im.s, sec.z - im.z))
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          return;
+        }
+
+        // 5. Top-edge height handles & volume slices (Alt+Drag Rhino-style Copy!)
         const hit = this._hitTestSlice(pos.x, pos.y, sec);
         if (hit) {
           const vol = hit.slice.vol;
@@ -395,15 +426,28 @@
               startZ: sec.z
             };
           } else {
-            const stNow = this.api.getState();
+            let stNow = this.api.getState();
             const msNow = stNow.multiSelected || {};
             const hasMixed = ((msNow.terrain || []).length + (msNow.circulation || []).length + (msNow.slab || []).length + (msNow.canopy || []).length) > 0;
+            let altCopied = false;
+            let targetVolId = vol.id;
+            if (e.altKey && !e.shiftKey && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy(hasMixed
+                ? { kind: 'group', skipUndo: true }
+                : { kind: 'volume', ids: stNow.selectedIds.slice(), skipUndo: true });
+              if (dup) {
+                altCopied = true;
+                stNow = this.api.getState();
+                if (dup.primaryId) targetVolId = dup.primaryId;
+              }
+            }
             if (hasMixed && this.api.captureGroupTransformOrigin) {
-              const groupOrigin = this.api.captureGroupTransformOrigin({ kind: 'volume', id: vol.id });
+              const groupOrigin = this.api.captureGroupTransformOrigin({ kind: 'volume', id: targetVolId });
               this.dragState = {
                 type: 'group-move',
                 startSec: sec,
-                groupOrigin
+                groupOrigin,
+                altCopied
               };
             } else {
               const origins = {};
@@ -413,8 +457,9 @@
               }
               this.dragState = {
                 type: 'move',
-                id: vol.id,
+                id: targetVolId,
                 startSec: sec,
+                altCopied,
                 origSlice: {
                   sMin: hit.slice.sMin,
                   sMax: hit.slice.sMax,
@@ -576,6 +621,24 @@
           return;
         }
 
+        // 5e. Unlocked Case-Study Section Reference Image body click & drag
+        const secImgHit = this._hitTestRefImageBody(sec.s, sec.z);
+        if (secImgHit) {
+          state.selectedRefImageId = secImgHit.id;
+          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+          this.api.pushUndo();
+          this.dragState = {
+            type: 'refimg-move',
+            imgId: secImgHit.id,
+            startSec: sec,
+            origS: secImgHit.s,
+            origZ: secImgHit.z
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          this.render();
+          return;
+        }
+
         // 6. Empty canvas -> start Window (L->R) / Crossing (R->L) Marquee Box Selection
         if (!e.shiftKey) {
           this.api.clearSelection();
@@ -593,6 +656,7 @@
       this.canvas.addEventListener('pointermove', (e) => {
         const pos = this._getPointerPos(e);
         const sec = this.screenToSec(pos.x, pos.y);
+        this._lastSecCursor = sec;
         const plane = this.api.getActivePlane();
         if (plane) {
           const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
@@ -603,6 +667,12 @@
         const state = this.api.getState();
 
         if (!this.dragState) {
+          if (this.imgCalibrate && this.imgCalibrate.p1) {
+            this.imgCalibrate.p2 = { s: sec.s, z: sec.z };
+            this.canvas.style.cursor = 'crosshair';
+            this.render();
+            return;
+          }
           if (state.tool === 'dimension' && this.dimDraft) {
             this.dimDraft.s2 = sec.s;
             this.dimDraft.z2 = sec.z;
@@ -706,12 +776,32 @@
           return;
         }
 
+        if (this.dragState.type === 'refimg-move') {
+          const ds = sec.s - this.dragState.startSec.s;
+          const dz = sec.z - this.dragState.startSec.z;
+          this.api.updateRefImage(this.dragState.imgId, {
+            s: Math.round((this.dragState.origS + ds) * 100) / 100,
+            z: Math.round((this.dragState.origZ + dz) * 100) / 100
+          }, { silentUndo: true, sourceView: 'section' });
+          return;
+        }
+
+        if (this.dragState.type === 'refimg-resize') {
+          const o = this.dragState.origImg;
+          const curDist = Math.max(0.4, Math.hypot(sec.s - o.s, sec.z - o.z));
+          const ratio = curDist / Math.max(0.2, this.dragState.startDist);
+          const newW = Math.max(1, Math.min(800, Math.round(o.widthM * ratio * 100) / 100));
+          const newH = Math.max(1, Math.min(800, Math.round(o.heightM * ratio * 100) / 100));
+          this.api.updateRefImage(o.id, { widthM: newW, heightM: newH, scaleNote: `Manual (${newW.toFixed(1)}m)` }, { silentUndo: true, sourceView: 'section' });
+          return;
+        }
+
         if (this.dragState.type === 'move') {
           let ds = sec.s - this.dragState.startSec.s;
           let dz = sec.z - this.dragState.startSec.z;
           const activePlane = this.api.getActivePlane();
           const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(activePlane);
-          if (state.layers.snap !== false && !e.altKey) {
+          if (state.layers.snap !== false && (!e.altKey || this.dragState.altCopied)) {
             const snap = this._computeSecMoveSnap(ds, dz, basis, state);
             ds = snap.ds;
             dz = snap.dz;
@@ -997,6 +1087,25 @@
       });
     }
 
+    _classifyWheelGesture(e, imode) {
+      if (e.ctrlKey) return 'pinch';
+      if (imode === 'trackpad') return 'pan';
+      if (imode === 'mouse') return 'zoom';
+      const now = performance.now();
+      const activePan = this._wheelSession && this._wheelSession.mode === 'pan' && (now - this._wheelSession.lastTs) < 340;
+      const absX = Math.abs(e.deltaX || 0);
+      const absY = Math.abs(e.deltaY || 0);
+      const isDiscreteMouse = e.deltaMode !== 0 || (
+        absX === 0 && absY >= 96 && (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0)
+      );
+      if (!activePan && isDiscreteMouse) {
+        this._wheelSession = { mode: 'zoom', lastTs: now };
+        return 'zoom';
+      }
+      this._wheelSession = { mode: 'pan', lastTs: now };
+      return 'pan';
+    }
+
     _snapAngleSec(origin, target, shiftKey) {
       if (!shiftKey || !origin) return { s: target.s, z: target.z };
       const ds = target.s - origin.s;
@@ -1227,6 +1336,9 @@
       const halfSpan = Math.max(80, Math.min(180, Math.max(Math.abs(sLeft), Math.abs(sRight)) + 15));
 
       this._drawElevationGrid(ctx, w, h, pal);
+
+      // Imported Case-Study Section Reference Images (Back layer)
+      this._drawRefImages(ctx, state, plane, false, pal);
 
       // Terrain profile along clipping plane
       const { basis, pts: groundPts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.35);
@@ -1554,8 +1666,24 @@
         ctx.restore();
       }
 
-      // 5b. Shade Canopies drawn above volumes
+      // 5b. Shade Canopies drawn above volumes + Front Case-Study Section Images + Calibration + Alt-Copy badge
       this._drawCanopySlices(ctx, state, plane, basis, pal);
+      this._drawRefImages(ctx, state, plane, true, pal);
+      this._drawImgCalibrateOverlay(ctx, pal);
+      if (this.dragState && this.dragState.altCopied && this._lastSecCursor) {
+        const sp = this.secToScreen(this._lastSecCursor.s, this._lastSecCursor.z);
+        ctx.save();
+        ctx.font = '700 9.5px ui-monospace, monospace';
+        const lbl = '+ COPY';
+        const tw = ctx.measureText(lbl).width + 10;
+        ctx.fillStyle = '#2f7a56';
+        ctx.fillRect(sp.x + 12, sp.y - 22, tw, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lbl, sp.x + 12 + tw * 0.5, sp.y - 14);
+        ctx.restore();
+      }
 
       // Magnetic Snap Guides in Section
       if (this.snapGuides && this.snapGuides.length > 0) {
@@ -2977,6 +3105,141 @@
           ctx.setLineDash([]);
         }
       }
+      ctx.restore();
+    }
+
+    _getRefImageElement(im) {
+      if (!im || !im.src) return null;
+      let el = this._refImgCache.get(im.id);
+      if (!el || el._gwSrc !== im.src) {
+        el = new Image();
+        el._gwSrc = im.src;
+        el._gwReady = false;
+        el.onload = () => { el._gwReady = true; this.render(); };
+        el.src = im.src;
+        this._refImgCache.set(im.id, el);
+      }
+      return el._gwReady ? el : null;
+    }
+
+    _hitTestRefImageHandles(sx, sy) {
+      const state = this.api.getState();
+      const plane = this.api.getActivePlane();
+      if (state.refImagesVisible === false || !state.selectedRefImageId) return null;
+      const im = (state.refImages || []).find(x =>
+        x.id === state.selectedRefImageId && x.view === 'section' && x.visible && !x.locked &&
+        (!x.planeId || !plane || x.planeId === plane.id)
+      );
+      if (!im) return null;
+      const hw = im.widthM * 0.5, hh = im.heightM * 0.5;
+      for (const [ds, dz] of [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]) {
+        const sp = this.secToScreen(im.s + ds, im.z + dz);
+        if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) return { img: im, kind: 'corner' };
+      }
+      return null;
+    }
+
+    _hitTestRefImageBody(s, z) {
+      const state = this.api.getState();
+      const plane = this.api.getActivePlane();
+      if (state.refImagesVisible === false) return null;
+      const list = (state.refImages || []).filter(x =>
+        x.view === 'section' && x.visible && !x.locked &&
+        (!x.planeId || !plane || x.planeId === plane.id)
+      );
+      for (let i = list.length - 1; i >= 0; i--) {
+        const im = list[i];
+        if (Math.abs(s - im.s) <= im.widthM * 0.5 && Math.abs(z - im.z) <= im.heightM * 0.5) return im;
+      }
+      return null;
+    }
+
+    _drawRefImages(ctx, state, plane, frontLayer, pal) {
+      if (state.refImagesVisible === false) return;
+      const list = (state.refImages || []).filter(im =>
+        im.view === 'section' && im.visible && !!im.front === !!frontLayer &&
+        (!im.planeId || !plane || im.planeId === plane.id)
+      );
+      if (!list.length) return;
+      for (const im of list) {
+        const el = this._getRefImageElement(im);
+        const center = this.secToScreen(im.s, im.z);
+        const pw = im.widthM * this.cam.pxPerM;
+        const ph = im.heightM * this.cam.pxPerM;
+        const isSel = state.selectedRefImageId === im.id && !im.locked;
+        ctx.save();
+        ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(im.opacity) || 0.72));
+        if (el) {
+          ctx.drawImage(el, center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
+        } else {
+          ctx.fillStyle = 'rgba(130, 125, 115, 0.2)';
+          ctx.fillRect(center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
+        }
+        ctx.globalAlpha = 1;
+        if (isSel && state.refImagesToolbarOpen) {
+          ctx.strokeStyle = '#2f6f9e';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
+          ctx.setLineDash([]);
+          for (const [cxp, cyp] of [
+            [center.x - pw * 0.5, center.y - ph * 0.5],
+            [center.x + pw * 0.5, center.y - ph * 0.5],
+            [center.x + pw * 0.5, center.y + ph * 0.5],
+            [center.x - pw * 0.5, center.y + ph * 0.5]
+          ]) {
+            ctx.fillStyle = '#ffffff';
+            ctx.strokeStyle = '#2f6f9e';
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(cxp - 4.5, cyp - 4.5, 9, 9);
+            ctx.strokeRect(cxp - 4.5, cyp - 4.5, 9, 9);
+          }
+          ctx.font = '600 9.5px ui-monospace, monospace';
+          const tag = `${im.name} · ${im.widthM.toFixed(1)}×${im.heightM.toFixed(1)}m`;
+          const tw = ctx.measureText(tag).width + 10;
+          ctx.fillStyle = pal.badgeBg;
+          ctx.fillRect(center.x - tw * 0.5, center.y + ph * 0.5 + 4, tw, 15);
+          ctx.fillStyle = '#2f6f9e';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tag, center.x, center.y + ph * 0.5 + 11.5);
+        }
+        ctx.restore();
+      }
+    }
+
+    _drawImgCalibrateOverlay(ctx, pal) {
+      if (!this.imgCalibrate || !this.imgCalibrate.p1 || !this.imgCalibrate.p2) return;
+      const s1 = this.secToScreen(this.imgCalibrate.p1.s, this.imgCalibrate.p1.z);
+      const s2 = this.secToScreen(this.imgCalibrate.p2.s, this.imgCalibrate.p2.z);
+      const dist = Math.hypot(this.imgCalibrate.p2.s - this.imgCalibrate.p1.s, this.imgCalibrate.p2.z - this.imgCalibrate.p1.z);
+      ctx.save();
+      ctx.strokeStyle = '#d9534f';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(s1.x, s1.y);
+      ctx.lineTo(s2.x, s2.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const sp of [s1, s2]) {
+        ctx.fillStyle = '#d9534f';
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const lbl = `2-Pt Scale: ${dist.toFixed(2)} m (click 2nd pt)`;
+      ctx.font = '700 10px ui-monospace, monospace';
+      const tw = ctx.measureText(lbl).width + 12;
+      const mx = (s1.x + s2.x) * 0.5, my = (s1.y + s2.y) * 0.5 - 12;
+      ctx.fillStyle = pal.badgeBg;
+      ctx.strokeStyle = '#d9534f';
+      ctx.fillRect(mx - tw * 0.5, my - 8, tw, 16);
+      ctx.strokeRect(mx - tw * 0.5, my - 8, tw, 16);
+      ctx.fillStyle = '#d9534f';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, mx, my);
       ctx.restore();
     }
 

@@ -68,6 +68,12 @@
       googleEarthOpacity: 0.65,
       objectOpacity: 0.72,
       inputMode: 'auto',
+      view3dProjection: 'perspective',
+      refImages: [],
+      refImagesVisible: true,
+      refImagesToolbarOpen: false,
+      selectedRefImageId: null,
+      savedViews: { plan: [], view3d: [], section: [] },
       layerColors: {},
       layers: {
         googleEarth: true,
@@ -228,6 +234,16 @@
       googleEarthOpacity: Number.isFinite(Number(s.googleEarthOpacity)) ? Math.max(0.05, Math.min(1, Number(s.googleEarthOpacity))) : 0.65,
       objectOpacity: Math.round(rawOp * 100) / 100,
       inputMode: ['auto', 'trackpad', 'mouse'].includes(s.inputMode) ? s.inputMode : 'auto',
+      view3dProjection: s.view3dProjection === 'parallel' ? 'parallel' : 'perspective',
+      refImages: Array.isArray(s.refImages) ? s.refImages.map(normalizeRefImage) : [],
+      refImagesVisible: s.refImagesVisible !== false,
+      refImagesToolbarOpen: !!s.refImagesToolbarOpen,
+      selectedRefImageId: s.selectedRefImageId || null,
+      savedViews: {
+        plan: Array.isArray(s.savedViews && s.savedViews.plan) ? s.savedViews.plan : [],
+        view3d: Array.isArray(s.savedViews && s.savedViews.view3d) ? s.savedViews.view3d : [],
+        section: Array.isArray(s.savedViews && s.savedViews.section) ? s.savedViews.section : []
+      },
       layers: layersMerged,
       layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
@@ -259,13 +275,50 @@
     };
   }
 
+  function normalizeRefImage(raw) {
+    const view = raw && raw.view === 'section' ? 'section' : 'plan';
+    const natW = Math.max(1, Number(raw && raw.naturalW) || 1000);
+    const natH = Math.max(1, Number(raw && raw.naturalH) || 700);
+    const aspect = natW / natH;
+    const widthM = Math.max(0.5, Math.min(800, Number(raw && raw.widthM) || 40));
+    const heightM = Number.isFinite(Number(raw && raw.heightM)) && Number(raw.heightM) > 0.2
+      ? Number(raw.heightM)
+      : Math.round((widthM / aspect) * 100) / 100;
+    return {
+      id: (raw && raw.id) || ('img-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
+      name: (raw && raw.name) || (view === 'section' ? 'Section Case Study' : 'Plan Case Study'),
+      view,
+      planeId: (raw && raw.planeId) || null,
+      src: (raw && raw.src) || '',
+      naturalW: natW,
+      naturalH: natH,
+      x: Number.isFinite(Number(raw && raw.x)) ? Number(raw.x) : 0,
+      y: Number.isFinite(Number(raw && raw.y)) ? Number(raw.y) : -15,
+      s: Number.isFinite(Number(raw && raw.s)) ? Number(raw.s) : 0,
+      z: Number.isFinite(Number(raw && raw.z)) ? Number(raw.z) : 1978,
+      widthM: Math.round(widthM * 100) / 100,
+      heightM: Math.round(heightM * 100) / 100,
+      rotDeg: Number.isFinite(Number(raw && raw.rotDeg)) ? Number(raw.rotDeg) : 0,
+      opacity: Number.isFinite(Number(raw && raw.opacity)) ? Math.max(0.05, Math.min(1, Number(raw.opacity))) : 0.72,
+      visible: raw && raw.visible !== undefined ? !!raw.visible : true,
+      locked: !!(raw && raw.locked),
+      front: !!(raw && raw.front),
+      scaleNote: (raw && raw.scaleNote) || ''
+    };
+  }
+
   function persistAutoNow() {
     clearTimeout(_persistTimer);
     _persistTimer = null;
     _persistDirty = false;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch (_) {}
+    } catch (_) {
+      try {
+        const slim = { ...state, refImages: (state.refImages || []).map(im => ({ ...im, src: im.src && im.src.length < 180000 ? im.src : '' })) };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+      } catch (_2) {}
+    }
   }
 
   function schedulePersistAuto() {
@@ -295,6 +348,7 @@
       placedTrees: state.placedTrees,
       waterways: state.waterways,
       waterNodes: state.waterNodes,
+      refImages: state.refImages,
       layerColors: state.layerColors,
       keywords: state.keywords,
       selectedIds: state.selectedIds,
@@ -577,7 +631,7 @@
       roofAngle: roof.angle,
       roofDir: roof.dir,
       roofOverhang: roof.overhang,
-      rot: 0,
+      rot: -((state.planRotationDeg || 0) * Math.PI) / 180,
       x,
       y,
       zBase: Math.round(gz * 100) / 100,
@@ -709,6 +763,210 @@
     state.selectedIds = state.selectedIds.filter(x => x !== id);
     refreshAll({ forceSidebar: true });
     toast('Deleted custom mass');
+  }
+
+  // Rhino-style Alt+Drag copy: clones predefined catalog masses as editable Custom Masses + duplicates pads/slabs/canopies/stairs/ramps/trees/groups
+  function _cloneVolumeAsCustom(srcVol, groupIdOverride = undefined) {
+    if (!srcVol) return null;
+    const num = state.nextCustomNum++;
+    const baseStyle = prog.getSpaceStyle(srcVol);
+    const id = 'custom-' + Date.now() + '-' + num + '-' + Math.random().toString(36).slice(2, 4);
+    const ref = `U${num}`;
+    const baseName = String(srcVol.name || srcVol.short || 'Space').replace(/\s*\(Copy(?:\s*\d+)?\)$/i, '').trim();
+    const copyName = `${baseName} (Copy)`;
+    const baseShort = String(srcVol.short || baseName).replace(/\s*\*$/, '').trim();
+    const copyShort = (baseShort.length > 11 ? baseShort.slice(0, 10).trim() : baseShort) + ' Copy';
+    const customCol = srcVol.customColor || (baseStyle && baseStyle.color) || '#8b7285';
+    const locked = prog.isAreaLocked(srcVol);
+    const tpl = {
+      id,
+      ref,
+      name: copyName,
+      short: copyShort,
+      cat: 'CUSTOM',
+      customColor: customCol,
+      isCustom: true,
+      area: srcVol.area,
+      aspect: srcVol.d > 0.01 ? srcVol.w / srcVol.d : 1.4,
+      areaLocked: locked,
+      freeResize: !locked,
+      floors: Math.max(1, srcVol.floors || 1),
+      floorHeight: srcVol.floorHeight || prog.DEFAULT_FLOOR_HEIGHT,
+      roofType: srcVol.roofType || 'flat',
+      roofAngle: Number.isFinite(Number(srcVol.roofAngle)) ? Number(srcVol.roofAngle) : 22,
+      roofDir: Number.isFinite(Number(srcVol.roofDir)) ? Number(srcVol.roofDir) : 0,
+      roofOverhang: Number.isFinite(Number(srcVol.roofOverhang)) ? Number(srcVol.roofOverhang) : 0,
+      excludeFromNetTotal: !!srcVol.excludeFromNetTotal,
+      keywords: (srcVol.keywords || []).slice(),
+      links: (srcVol.links || []).slice(),
+      separations: (srcVol.separations || []).slice(),
+      note: srcVol.note || ''
+    };
+    state.customSpaces.push(tpl);
+    const vol = normalizeVolume({
+      ...srcVol,
+      id,
+      ref,
+      name: copyName,
+      short: copyShort,
+      cat: 'CUSTOM',
+      customColor: customCol,
+      isCustom: true,
+      groupId: groupIdOverride !== undefined ? groupIdOverride : null,
+      zOrder: state.nextZOrder++,
+      keywords: (srcVol.keywords || []).slice(),
+      links: (srcVol.links || []).slice(),
+      separations: (srcVol.separations || []).slice()
+    });
+    state.volumes.push(vol);
+    return vol;
+  }
+
+  function duplicateForAltCopy(req = {}) {
+    if (!req.skipUndo) pushUndo();
+    const kind = req.kind || 'volume';
+    const uid = (pfx) => pfx + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+
+    if (kind === 'group') {
+      const sel = _getSelectedArchItems();
+      const total = sel.volumes.length + sel.terrain.length + sel.circulation.length + sel.slab.length + sel.canopy.length;
+      if (!total) return null;
+      const hadGroup = [...sel.volumes, ...sel.terrain, ...sel.circulation, ...sel.slab, ...sel.canopy].some(it => !!it.groupId);
+      const newGid = hadGroup ? ('G' + state.nextGroupNum++) : null;
+      const newVolIds = [], newPadIds = [], newSlabIds = [], newCanopyIds = [], newCircIds = [];
+      let convertedPredefined = false;
+
+      for (const v of sel.volumes) {
+        if (!v.isCustom) convertedPredefined = true;
+        const nv = _cloneVolumeAsCustom(v, newGid);
+        if (nv) newVolIds.push(nv.id);
+      }
+      for (const m of sel.terrain) {
+        const nm = siteTools.normalizeTerrainMod({ ...m, id: uid('pad'), name: `${m.name || 'Pad'} Copy`, pts: m.pts.map(p => ({ x: p.x, y: p.y })), groupId: newGid });
+        state.terrainMods.push(nm);
+        newPadIds.push(nm.id);
+      }
+      for (const sl of sel.slab) {
+        const nsl = siteTools.normalizeSlab({ ...sl, id: uid('slab'), name: `${sl.name || 'Slab'} Copy`, pts: sl.pts.map(p => ({ x: p.x, y: p.y })), groupId: newGid });
+        state.slabs.push(nsl);
+        newSlabIds.push(nsl.id);
+      }
+      for (const cn of sel.canopy) {
+        const ncn = siteTools.normalizeCanopy({ ...cn, id: uid('canopy'), name: `${cn.name || 'Canopy'} Copy`, pts: cn.pts.map(p => ({ x: p.x, y: p.y })), groupId: newGid });
+        state.canopies.push(ncn);
+        newCanopyIds.push(ncn.id);
+      }
+      for (const c of sel.circulation) {
+        const nc = siteTools.normalizeCirculation({ ...c, id: uid('circ'), name: `${c.name || c.kind} Copy`, groupId: newGid });
+        state.circulations.push(nc);
+        newCircIds.push(nc.id);
+      }
+
+      state.selectedIds = newVolIds.slice();
+      state.selectedItem = newVolIds.length
+        ? null
+        : (newPadIds[0] ? { kind: 'terrain', id: newPadIds[0] }
+          : (newSlabIds[0] ? { kind: 'slab', id: newSlabIds[0] }
+            : (newCanopyIds[0] ? { kind: 'canopy', id: newCanopyIds[0] }
+              : (newCircIds[0] ? { kind: 'circulation', id: newCircIds[0] } : null))));
+      state.multiSelected = {
+        ...emptyMultiSelected(),
+        volumes: newVolIds,
+        terrain: newPadIds,
+        slab: newSlabIds,
+        canopy: newCanopyIds,
+        circulation: newCircIds
+      };
+      const groupOrigin = captureGroupTransformOrigin();
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(convertedPredefined ? `Alt-Copied ${total} items (predefined masses → Custom)` : `Alt-Copied ${total} items`);
+      return { kind: 'group', groupOrigin, newVolIds, newPadIds, newSlabIds, newCanopyIds, newCircIds };
+    }
+
+    if (kind === 'volume') {
+      const srcIds = Array.isArray(req.ids) && req.ids.length ? req.ids : (req.id ? [req.id] : state.selectedIds.slice());
+      const srcVols = srcIds.map(getVolume).filter(Boolean);
+      if (!srcVols.length) return null;
+      const hadPredefined = srcVols.some(v => !v.isCustom);
+      const newVols = [];
+      for (const v of srcVols) {
+        const nv = _cloneVolumeAsCustom(v, null);
+        if (nv) newVols.push(nv);
+      }
+      const newIds = newVols.map(v => v.id);
+      state.selectedIds = newIds.slice();
+      state.selectedItem = null;
+      state.multiSelected = { ...emptyMultiSelected(), volumes: newIds.slice() };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(hadPredefined ? `Alt-Copied as Custom Mass (${newVols[0].ref} ${newVols[0].short})` : `Alt-Copied ${newVols.length} mass${newVols.length > 1 ? 'es' : ''}`);
+      return { kind: 'volume', primaryId: newIds[0], ids: newIds, volumes: newVols };
+    }
+
+    if (kind === 'terrain') {
+      const src = (state.terrainMods || []).find(m => m.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeTerrainMod({ ...src, id: uid('pad'), name: `${src.name || 'Pad'} Copy`, pts: src.pts.map(p => ({ x: p.x, y: p.y })), groupId: null });
+      state.terrainMods.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'terrain', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), terrain: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'terrain', id: copy.id, item: copy };
+    }
+
+    if (kind === 'slab') {
+      const src = (state.slabs || []).find(s => s.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeSlab({ ...src, id: uid('slab'), name: `${src.name || 'Slab'} Copy`, pts: src.pts.map(p => ({ x: p.x, y: p.y })), groupId: null });
+      state.slabs.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'slab', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), slab: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'slab', id: copy.id, item: copy };
+    }
+
+    if (kind === 'canopy') {
+      const src = (state.canopies || []).find(c => c.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeCanopy({ ...src, id: uid('canopy'), name: `${src.name || 'Canopy'} Copy`, pts: src.pts.map(p => ({ x: p.x, y: p.y })), groupId: null });
+      state.canopies.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'canopy', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), canopy: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'canopy', id: copy.id, item: copy };
+    }
+
+    if (kind === 'circulation') {
+      const src = (state.circulations || []).find(c => c.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeCirculation({ ...src, id: uid('circ'), name: `${src.name || src.kind} Copy`, groupId: null });
+      state.circulations.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'circulation', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), circulation: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'circulation', id: copy.id, item: copy };
+    }
+
+    if (kind === 'tree') {
+      const src = (state.placedTrees || []).find(t => t.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizePlacedTree({ ...src, id: uid('tree') });
+      state.placedTrees.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'tree', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), tree: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast('Alt-Copied Tree');
+      return { kind: 'tree', id: copy.id, item: copy };
+    }
+    return null;
   }
 
   function updateVolume(id, patch, opts = {}) {
@@ -1557,6 +1815,456 @@
     schedulePersistAuto();
   }
 
+  function set3DProjection(mode) {
+    const next = mode === 'parallel' ? 'parallel' : 'perspective';
+    state.view3dProjection = next;
+    if (view3D && view3D.setProjectionMode) view3D.setProjectionMode(next);
+    updateTopBarMetrics();
+    schedulePersistAuto();
+    toast(next === 'parallel' ? '3D Parallel (Orthographic) View' : '3D Perspective View');
+  }
+
+  // ==================== CASE-STUDY REFERENCE IMAGES ====================
+  let _pendingImportImgView = 'plan';
+
+  function _detectAutoScaleForImage(name, imgEl, naturalW, naturalH, view) {
+    const cleanName = String(name || '');
+    // 1. Check explicit real width in filename (e.g. "house_35m.png", "plan-28.5m.jpg")
+    const mSpan = cleanName.match(/(?:^|[\s_\-(])(\d+(?:\.\d+)?)\s*m(?:eters?|tr)?(?:$|[\s_\-).])/i);
+    if (mSpan) {
+      const wM = Math.max(2, Math.min(400, parseFloat(mSpan[1])));
+      return { widthM: wM, scaleNote: `Auto (${wM}m from filename)` };
+    }
+    // 2. Check architectural ratio in filename (e.g. "1-100", "1_200", "1-50", "scale500")
+    const mRatio = cleanName.match(/(?:1\s*[:_\-]\s*|scale[\s_\-]*)(20|25|50|75|100|150|200|250|300|500|1000)(?:\b|_|-|\.)/i);
+    if (mRatio) {
+      const denom = parseInt(mRatio[1], 10);
+      // Assume standard architectural export ~150 DPI
+      const wM = Math.max(4, Math.min(400, Math.round(((naturalW / 150) * 0.0254 * denom) * 10) / 10));
+      return { widthM: wM, scaleNote: `Auto (1:${denom} from name)` };
+    }
+    // 3. Scan bottom band of image for a crisp horizontal scale bar (high-contrast dark bar 5%–32% of width)
+    if (imgEl && naturalW >= 80 && naturalH >= 60) {
+      try {
+        const sw = Math.min(400, naturalW);
+        const sh = Math.max(30, Math.round(sw * (naturalH / naturalW)));
+        const cvs = document.createElement('canvas');
+        cvs.width = sw;
+        cvs.height = sh;
+        const c2 = cvs.getContext('2d');
+        c2.drawImage(imgEl, 0, 0, sw, sh);
+        const y0 = Math.floor(sh * 0.80);
+        const bandH = sh - y0;
+        const data = c2.getImageData(0, y0, sw, bandH).data;
+        let bestBarPx = 0;
+        let bestScore = 0;
+        for (let r = 0; r < bandH; r++) {
+          let run = 0;
+          for (let x = 0; x < sw; x++) {
+            const idx = (r * sw + x) * 4;
+            const lum = (data[idx] * 0.299 + data[idx + 1] * 0.587 + data[idx + 2] * 0.114);
+            const isDark = data[idx + 3] > 140 && lum < 75;
+            if (isDark) {
+              run++;
+            } else {
+              if (run >= sw * 0.06 && run <= sw * 0.34) {
+                const score = run;
+                if (score > bestScore) { bestScore = score; bestBarPx = run; }
+              }
+              run = 0;
+            }
+          }
+        }
+        if (bestBarPx > 0) {
+          const assumedBarM = view === 'section' ? 5 : 10;
+          const wM = Math.max(6, Math.min(260, Math.round((sw / bestBarPx) * assumedBarM * 10) / 10));
+          return { widthM: wM, scaleNote: `Auto (Scale bar ≈ ${assumedBarM}m)` };
+        }
+      } catch (_) {}
+    }
+    // 4. Clean site-proportional fallback
+    const defW = view === 'section' ? 36 : 44;
+    return { widthM: defW, scaleNote: `Auto (Site fit ${defW}m)` };
+  }
+
+  function addRefImage(raw) {
+    pushUndo();
+    const activePlane = getActivePlane();
+    const base = {
+      x: planView ? planView.cam.cx : 0,
+      y: planView ? planView.cam.cy : -15,
+      s: sectionView ? sectionView.cam.cs : 0,
+      z: sectionView ? sectionView.cam.cz : 1978,
+      rotDeg: -(state.planRotationDeg || 0),
+      planeId: activePlane ? activePlane.id : null,
+      ...raw
+    };
+    const img = normalizeRefImage(base);
+    state.refImages = state.refImages || [];
+    state.refImages.push(img);
+    state.refImagesVisible = true;
+    state.refImagesToolbarOpen = true;
+    state.selectedRefImageId = img.id;
+    refreshAll({ forceSidebar: true });
+    toast(`Imported ${img.view === 'section' ? 'Section' : 'Plan'} image "${img.name}" (${img.scaleNote || img.widthM + 'm'})`);
+    return img;
+  }
+
+  function updateRefImage(id, patch, opts = {}) {
+    const idx = (state.refImages || []).findIndex(im => im.id === id);
+    if (idx < 0) return;
+    if (!opts.silentUndo) pushUndo();
+    const prev = state.refImages[idx];
+    const nextPatch = { ...patch };
+    if (Number.isFinite(Number(nextPatch.widthM)) && !Number.isFinite(Number(nextPatch.heightM))) {
+      const aspect = (prev.naturalW || 1000) / Math.max(1, prev.naturalH || 700);
+      nextPatch.heightM = Math.round((Number(nextPatch.widthM) / aspect) * 100) / 100;
+    }
+    state.refImages[idx] = normalizeRefImage({ ...prev, ...nextPatch, id });
+    refreshAll(opts);
+  }
+
+  function deleteRefImage(id) {
+    pushUndo();
+    state.refImages = (state.refImages || []).filter(im => im.id !== id);
+    if (state.selectedRefImageId === id) {
+      state.selectedRefImageId = state.refImages[0] ? state.refImages[0].id : null;
+    }
+    if (planView && planView.imgCalibrate && planView.imgCalibrate.imgId === id) planView.imgCalibrate = null;
+    if (sectionView && sectionView.imgCalibrate && sectionView.imgCalibrate.imgId === id) sectionView.imgCalibrate = null;
+    refreshAll({ forceSidebar: true });
+    toast('Removed reference image');
+  }
+
+  function autoScaleRefImage(id, preset = 'auto') {
+    const im = (state.refImages || []).find(x => x.id === id);
+    if (!im) return null;
+    const aspect = (im.naturalW || 1000) / Math.max(1, im.naturalH || 700);
+    let widthM = im.widthM;
+    let scaleNote = '';
+    if (preset === 'auto') {
+      const imgEl = (planView && planView._refImgCache && planView._refImgCache.get(im.id)) ||
+        (sectionView && sectionView._refImgCache && sectionView._refImgCache.get(im.id)) || null;
+      const det = _detectAutoScaleForImage(im.name, imgEl, im.naturalW, im.naturalH, im.view);
+      widthM = det.widthM;
+      scaleNote = det.scaleNote;
+    } else if (/^1:\d+$/.test(preset)) {
+      const denom = parseInt(preset.split(':')[1], 10);
+      widthM = Math.max(3, Math.min(500, Math.round(((im.naturalW / 150) * 0.0254 * denom) * 10) / 10));
+      scaleNote = `Scale ${preset} (150dpi)`;
+    } else if (preset === 'fit-site') {
+      widthM = 60;
+      scaleNote = 'Fit Site (60m)';
+    } else if (preset === 'match-mass') {
+      const v = state.selectedIds[0] ? getVolume(state.selectedIds[0]) : state.volumes[0];
+      const dims = v ? eng.getEffectiveDims(v, state.useGross) : null;
+      widthM = dims ? Math.round(Math.max(4, dims.w) * 10) / 10 : 20;
+      scaleNote = dims ? `Matched ${v.ref} (${widthM}m)` : 'Matched 20m';
+    }
+    const heightM = Math.round((widthM / aspect) * 100) / 100;
+    updateRefImage(im.id, { widthM, heightM, scaleNote }, { forceSidebar: true });
+    toast(`Scaled "${im.name}" → ${widthM}m × ${heightM}m (${scaleNote})`);
+    return { widthM, heightM, scaleNote };
+  }
+
+  function applyRefImageCalibration(id, measuredWorldDist, realMeters) {
+    const im = (state.refImages || []).find(x => x.id === id);
+    if (!im || !(measuredWorldDist > 0.05) || !(realMeters > 0.05)) return false;
+    const factor = realMeters / measuredWorldDist;
+    const newW = Math.max(0.5, Math.min(800, Math.round(im.widthM * factor * 100) / 100));
+    const newH = Math.max(0.5, Math.min(800, Math.round(im.heightM * factor * 100) / 100));
+    updateRefImage(im.id, { widthM: newW, heightM: newH, scaleNote: `Manual 2-Pt (${realMeters}m)` }, { forceSidebar: true });
+    toast(`Calibrated "${im.name}" to true scale (${newW.toFixed(1)}m × ${newH.toFixed(1)}m)`);
+    return true;
+  }
+
+  function startCalibrateRefImage(id) {
+    const im = (state.refImages || []).find(x => x.id === id);
+    if (!im) return;
+    if (im.view === 'section') {
+      if (sectionView) {
+        sectionView.imgCalibrate = { imgId: im.id, p1: null, p2: null };
+        sectionView.render();
+      }
+      toast('Manual 2-Pt Scale (Section): Click 1st reference point on image, then 2nd point');
+    } else {
+      if (planView) {
+        planView.imgCalibrate = { imgId: im.id, p1: null, p2: null };
+        planView.render();
+      }
+      toast('Manual 2-Pt Scale (Plan): Click 1st reference point on image, then 2nd point');
+    }
+    renderImageToolbar();
+  }
+
+  function toggleImageToolbar(forceOpen = null) {
+    state.refImagesToolbarOpen = forceOpen !== null ? !!forceOpen : !state.refImagesToolbarOpen;
+    renderImageToolbar();
+    setTimeout(handleResize, 20);
+    schedulePersistAuto();
+  }
+
+  function renderImageToolbar() {
+    const bar = document.getElementById('imageToolbar');
+    const toggleBtn = document.getElementById('btnToggleImageBar');
+    const list = state.refImages || [];
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('active', !!state.refImagesToolbarOpen);
+      toggleBtn.textContent = list.length > 0 ? `Imgs(${list.length})` : 'Imgs';
+    }
+    if (!bar) return;
+    bar.style.display = state.refImagesToolbarOpen ? 'flex' : 'none';
+
+    const masterBtn = document.getElementById('btnRefImgMasterVis');
+    if (masterBtn) {
+      masterBtn.classList.toggle('active', state.refImagesVisible !== false);
+      masterBtn.textContent = state.refImagesVisible !== false ? 'All Shown' : 'All Hidden';
+    }
+
+    const activeWrap = document.getElementById('refImgActiveControls');
+    const emptyHint = document.getElementById('refImgEmptyHint');
+    if (!list.length) {
+      if (activeWrap) activeWrap.style.display = 'none';
+      if (emptyHint) emptyHint.style.display = 'inline';
+      return;
+    }
+    if (activeWrap) activeWrap.style.display = 'flex';
+    if (emptyHint) emptyHint.style.display = 'none';
+
+    if (!state.selectedRefImageId || !list.some(x => x.id === state.selectedRefImageId)) {
+      state.selectedRefImageId = list[list.length - 1].id;
+    }
+    const sel = document.getElementById('selRefImage');
+    if (sel) {
+      sel.innerHTML = list.map(im => `<option value="${escapeHtml(im.id)}" ${im.id === state.selectedRefImageId ? 'selected' : ''}>[${im.view === 'section' ? 'SEC' : 'PLN'}] ${escapeHtml(im.name)} (${im.widthM.toFixed(1)}m)</option>`).join('');
+    }
+    const cur = list.find(x => x.id === state.selectedRefImageId) || list[0];
+    const visBtn = document.getElementById('btnRefImgVis');
+    if (visBtn) {
+      visBtn.textContent = cur.visible ? 'Hide' : 'Show';
+      visBtn.classList.toggle('active', !cur.visible);
+    }
+    const calBtn = document.getElementById('btnRefImgCalibrate');
+    if (calBtn) {
+      const calActive = (planView && planView.imgCalibrate && planView.imgCalibrate.imgId === cur.id) ||
+        (sectionView && sectionView.imgCalibrate && sectionView.imgCalibrate.imgId === cur.id);
+      calBtn.classList.toggle('active', !!calActive);
+    }
+    const wIn = document.getElementById('inRefImgWidthM');
+    if (wIn && document.activeElement !== wIn) wIn.value = cur.widthM.toFixed(1);
+    const opIn = document.getElementById('rngRefImgOpacity');
+    if (opIn && document.activeElement !== opIn) opIn.value = cur.opacity.toFixed(2);
+    const rotWrap = document.getElementById('wrapRefImgRot');
+    const rotIn = document.getElementById('inRefImgRot');
+    if (rotWrap) rotWrap.style.display = cur.view === 'plan' ? 'inline-flex' : 'none';
+    if (rotIn && document.activeElement !== rotIn) rotIn.value = Math.round(cur.rotDeg || 0);
+    const lockBtn = document.getElementById('btnRefImgLock');
+    if (lockBtn) {
+      lockBtn.textContent = cur.locked ? 'Locked' : 'Unlock';
+      lockBtn.classList.toggle('active', !!cur.locked);
+    }
+    const layerBtn = document.getElementById('btnRefImgLayer');
+    if (layerBtn) {
+      layerBtn.textContent = cur.front ? 'Front' : 'Back';
+      layerBtn.classList.toggle('active', !!cur.front);
+    }
+  }
+
+  // ==================== SAVED VIEWS (PLAN, 3D & SECTION) ====================
+  function saveViewportView(kind, customName = '') {
+    if (!state.savedViews) state.savedViews = { plan: [], view3d: [], section: [] };
+    if (!Array.isArray(state.savedViews[kind])) state.savedViews[kind] = [];
+    const list = state.savedViews[kind];
+    const id = `sv-${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 4)}`;
+    let entry = null;
+
+    if (kind === 'plan') {
+      const rot = Math.round((state.planRotationDeg || 0) * 10) / 10;
+      const name = (customName || '').trim() || `Plan ${rot === 0 ? 'North' : rot + '°'} #${list.length + 1}`;
+      entry = {
+        id,
+        name,
+        cx: Math.round(planView.cam.cx * 100) / 100,
+        cy: Math.round(planView.cam.cy * 100) / 100,
+        pxPerM: Math.round(planView.cam.pxPerM * 1000) / 1000,
+        planRotationDeg: rot
+      };
+    } else if (kind === 'view3d') {
+      const snap = view3D && view3D.getCameraSnapshot ? view3D.getCameraSnapshot() : null;
+      if (!snap) return null;
+      const proj = state.view3dProjection === 'parallel' ? 'Parallel' : 'Persp';
+      const name = (customName || '').trim() || `3D ${proj} #${list.length + 1}`;
+      entry = { id, name, ...snap };
+    } else if (kind === 'section') {
+      const pl = getActivePlane();
+      if (!pl) return null;
+      const name = (customName || '').trim() || `Sec ${pl.name}–${pl.name}' (${Math.round(pl.angleDeg || 0)}°) #${list.length + 1}`;
+      entry = {
+        id,
+        name,
+        planeId: pl.id,
+        planeName: pl.name,
+        cx: pl.cx,
+        cy: pl.cy,
+        angleDeg: pl.angleDeg,
+        flipped: !!pl.flipped,
+        cs: Math.round(sectionView.cam.cs * 100) / 100,
+        cz: Math.round(sectionView.cam.cz * 100) / 100,
+        pxPerM: Math.round(sectionView.cam.pxPerM * 1000) / 1000
+      };
+    }
+    if (!entry) return null;
+    list.push(entry);
+    persistAutoNow();
+    renderViewsPopover(kind);
+    toast(`Saved view "${entry.name}"`);
+    return entry;
+  }
+
+  function applyViewportView(kind, viewId) {
+    if (!state.savedViews || !Array.isArray(state.savedViews[kind])) return false;
+    if (viewId === '__default_north__' && kind === 'plan') {
+      setPlanRotation(0);
+      planView.fitSite();
+      toast('Switched to Site North (0°)');
+      return true;
+    }
+    const entry = state.savedViews[kind].find(v => v.id === viewId);
+    if (!entry) return false;
+    if (kind === 'plan') {
+      state.planRotationDeg = Number(entry.planRotationDeg) || 0;
+      planView.cam.cx = Number(entry.cx) || 0;
+      planView.cam.cy = Number(entry.cy) || 0;
+      planView.cam.pxPerM = Math.max(1.2, Math.min(38, Number(entry.pxPerM) || 4.6));
+      const rng = document.getElementById('rngPlanRotate');
+      const lbl = document.getElementById('lblPlanRotVal');
+      if (rng) rng.value = state.planRotationDeg;
+      if (lbl) lbl.textContent = `${state.planRotationDeg}°`;
+      planView.render();
+      schedulePersistAuto();
+    } else if (kind === 'view3d') {
+      state.view3dProjection = entry.projection === 'parallel' ? 'parallel' : 'perspective';
+      if (view3D && view3D.applyCameraSnapshot) view3D.applyCameraSnapshot(entry);
+      updateTopBarMetrics();
+      schedulePersistAuto();
+    } else if (kind === 'section') {
+      const existing = state.planes.find(p => p.id === entry.planeId);
+      if (existing) {
+        state.activePlaneId = existing.id;
+      } else {
+        const pl = getActivePlane();
+        if (pl) {
+          pl.cx = entry.cx;
+          pl.cy = entry.cy;
+          pl.angleDeg = entry.angleDeg;
+          pl.flipped = !!entry.flipped;
+        }
+      }
+      sectionView.cam.cs = Number(entry.cs) || 0;
+      sectionView.cam.cz = Number(entry.cz) || 1978;
+      sectionView.cam.pxPerM = Math.max(1.8, Math.min(48, Number(entry.pxPerM) || 6.5));
+      refreshAll({ forceSidebar: true });
+    }
+    closeAllViewsPopovers();
+    toast(`Switched to "${entry.name}"`);
+    return true;
+  }
+
+  function deleteViewportView(kind, viewId) {
+    if (!state.savedViews || !Array.isArray(state.savedViews[kind])) return;
+    state.savedViews[kind] = state.savedViews[kind].filter(v => v.id !== viewId);
+    persistAutoNow();
+    renderViewsPopover(kind);
+  }
+
+  function closeAllViewsPopovers() {
+    for (const id of ['planViewsPopover', 'view3dViewsPopover', 'secViewsPopover']) {
+      const el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    }
+  }
+
+  function renderViewsPopover(kind) {
+    const map = { plan: 'planViewsPopover', view3d: 'view3dViewsPopover', section: 'secViewsPopover' };
+    const titles = { plan: 'Saved Plan & Rotated Views', view3d: 'Saved 3D Views', section: 'Saved Section Views' };
+    const pop = document.getElementById(map[kind]);
+    if (!pop) return;
+    const list = (state.savedViews && state.savedViews[kind]) || [];
+    let rowsHtml = '';
+    if (kind === 'plan') {
+      rowsHtml += `
+        <div class="view-item-row" data-apply-view="__default_north__">
+          <div><strong>Site North (Default)</strong><div class="view-item-meta">0° · Fit Site</div></div>
+          <span class="view-item-meta">Reset</span>
+        </div>`;
+    }
+    if (list.length === 0) {
+      rowsHtml += `<div style="font-size:10px;color:var(--ink-muted);padding:4px 2px;">No saved ${kind === 'view3d' ? '3D' : kind} views yet. Save current camera &amp; orientation below.</div>`;
+    } else {
+      for (const v of list) {
+        const meta = kind === 'plan'
+          ? `Rot ${v.planRotationDeg || 0}° · ${(v.pxPerM || 4.6).toFixed(1)} px/m`
+          : (kind === 'view3d'
+            ? `${v.projection === 'parallel' ? 'Parallel' : 'Perspective'}`
+            : `Sec ${v.planeName || 'A'} · ${Math.round(v.angleDeg || 0)}°`);
+        rowsHtml += `
+          <div class="view-item-row" data-apply-view="${escapeHtml(v.id)}">
+            <div style="min-width:0;flex:1;">
+              <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(v.name)}</strong>
+              <div class="view-item-meta">${escapeHtml(meta)}</div>
+            </div>
+            <button type="button" class="btn subtle danger" data-del-view="${escapeHtml(v.id)}" style="padding:1px 5px;" title="Delete view">×</button>
+          </div>`;
+      }
+    }
+    pop.innerHTML = `
+      <div class="row-between">
+        <strong style="font-size:10.5px;">${titles[kind]}</strong>
+        <button type="button" class="btn subtle" data-close-vpop="1" style="padding:1px 5px;">×</button>
+      </div>
+      <div class="views-list">${rowsHtml}</div>
+      <div class="view-save-row">
+        <input type="text" placeholder="View name…" data-vname-input="1" />
+        <button type="button" class="btn active" data-save-vbtn="1" style="padding:3px 8px;font-size:10.5px;">Save</button>
+      </div>
+    `;
+    pop.querySelector('[data-close-vpop]').addEventListener('click', () => { pop.style.display = 'none'; });
+    pop.querySelectorAll('[data-apply-view]').forEach(row => {
+      row.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest('[data-del-view]')) return;
+        applyViewportView(kind, row.dataset.applyView);
+      });
+    });
+    pop.querySelectorAll('[data-del-view]').forEach(btn => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        deleteViewportView(kind, btn.dataset.delView);
+      });
+    });
+    const inEl = pop.querySelector('[data-vname-input]');
+    const saveFn = () => {
+      saveViewportView(kind, inEl ? inEl.value : '');
+    };
+    pop.querySelector('[data-save-vbtn]').addEventListener('click', saveFn);
+    if (inEl) {
+      inEl.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); saveFn(); }
+      });
+    }
+  }
+
+  function toggleViewsPopover(kind) {
+    const map = { plan: 'planViewsPopover', view3d: 'view3dViewsPopover', section: 'secViewsPopover' };
+    const pop = document.getElementById(map[kind]);
+    if (!pop) return;
+    const opening = pop.style.display === 'none' || !pop.style.display;
+    closeAllViewsPopovers();
+    if (opening) {
+      renderViewsPopover(kind);
+      pop.style.display = 'flex';
+    }
+  }
+
   function generateWaterChain() {
     pushUndo();
     const res = siteTools.generateSuggestedWaterChain(state);
@@ -1868,6 +2576,17 @@
     setRenderMode,
     triggerManualSync,
     setTool,
+    duplicateForAltCopy,
+    addRefImage,
+    updateRefImage,
+    deleteRefImage,
+    autoScaleRefImage,
+    applyRefImageCalibration,
+    startCalibrateRefImage,
+    renderImageToolbar,
+    set3DProjection,
+    saveViewportView,
+    applyViewportView,
     openInlineTextEditor,
     updateCursorReadout: (pt) => {
       const el = document.getElementById('cursorReadout');
@@ -1932,6 +2651,7 @@
         persistAutoNow();
       }
       updateTopBarMetrics();
+      renderImageToolbar();
       renderProgramDock();
       renderSectionHud();
       const ae = document.activeElement;
@@ -2045,6 +2765,12 @@
     if (lblObjOp) lblObjOp.textContent = `${Math.round(objOp * 100)}%`;
     const labels3dBtn = document.getElementById('btn3dLabelsToggle');
     if (labels3dBtn) labels3dBtn.classList.toggle('active', state.layers.labels3d !== false);
+    const proj3dBtn = document.getElementById('btn3dProjToggle');
+    if (proj3dBtn) {
+      const isPar = state.view3dProjection === 'parallel';
+      proj3dBtn.classList.toggle('active', isPar);
+      proj3dBtn.textContent = isPar ? 'Parallel' : 'Persp';
+    }
     document.getElementById('btn3dTranslucent').classList.toggle('active', !!state.layers.translucentTerrain);
 
     const snapEnabled = state.layers.snap !== false;
@@ -5006,6 +5732,168 @@
   }
   const btnRotRst = document.getElementById('btnPlanRotReset');
   if (btnRotRst) btnRotRst.addEventListener('click', () => setPlanRotation(0));
+  const btnRotSave = document.getElementById('btnPlanRotSaveView');
+  if (btnRotSave) {
+    btnRotSave.addEventListener('click', () => {
+      saveViewportView('plan');
+      const pop = document.getElementById('northRotatePopover');
+      if (pop) pop.style.display = 'none';
+    });
+  }
+
+  // Saved Views triggers on upper-left viewport titles (Plan, 3D, Section)
+  const btnPlanVT = document.getElementById('btnPlanViewsTrigger');
+  if (btnPlanVT) btnPlanVT.addEventListener('click', (e) => { e.stopPropagation(); toggleViewsPopover('plan'); });
+  const btn3dVT = document.getElementById('btn3dViewsTrigger');
+  if (btn3dVT) btn3dVT.addEventListener('click', (e) => { e.stopPropagation(); toggleViewsPopover('view3d'); });
+  const btnSecVT = document.getElementById('btnSecViewsTrigger');
+  if (btnSecVT) btnSecVT.addEventListener('click', (e) => { e.stopPropagation(); toggleViewsPopover('section'); });
+
+  // 3D Parallel / Perspective Toggle + Exit Isolated Edit button
+  const btn3dProj = document.getElementById('btn3dProjToggle');
+  if (btn3dProj) {
+    btn3dProj.addEventListener('click', () => {
+      set3DProjection(state.view3dProjection === 'parallel' ? 'perspective' : 'parallel');
+    });
+  }
+  const btnExitIso = document.getElementById('btnExitIsoEdit');
+  if (btnExitIso) {
+    btnExitIso.addEventListener('click', () => {
+      if (view3D && view3D.exitIsolatedEdit) view3D.exitIsolatedEdit();
+    });
+  }
+
+  // Case-Study Reference Images Separate Toolbar bindings
+  const btnToggleImgBar = document.getElementById('btnToggleImageBar');
+  if (btnToggleImgBar) btnToggleImgBar.addEventListener('click', () => toggleImageToolbar());
+  const btnCloseImgBar = document.getElementById('btnCloseImageBar');
+  if (btnCloseImgBar) btnCloseImgBar.addEventListener('click', () => toggleImageToolbar(false));
+  const fileRefImg = document.getElementById('fileImportRefImg');
+  const btnImpPlanImg = document.getElementById('btnImportPlanImg');
+  const btnImpSecImg = document.getElementById('btnImportSecImg');
+  if (btnImpPlanImg && fileRefImg) {
+    btnImpPlanImg.addEventListener('click', () => { _pendingImportImgView = 'plan'; fileRefImg.value = ''; fileRefImg.click(); });
+  }
+  if (btnImpSecImg && fileRefImg) {
+    btnImpSecImg.addEventListener('click', () => { _pendingImportImgView = 'section'; fileRefImg.value = ''; fileRefImg.click(); });
+  }
+  if (fileRefImg) {
+    fileRefImg.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const src = String(reader.result || '');
+        const imgEl = new Image();
+        imgEl.onload = () => {
+          const nw = imgEl.naturalWidth || 1000;
+          const nh = imgEl.naturalHeight || 700;
+          const auto = _detectAutoScaleForImage(f.name, imgEl, nw, nh, _pendingImportImgView);
+          const cleanName = f.name.replace(/\.[^.]+$/, '');
+          addRefImage({
+            name: cleanName,
+            view: _pendingImportImgView,
+            src,
+            naturalW: nw,
+            naturalH: nh,
+            widthM: auto.widthM,
+            scaleNote: auto.scaleNote
+          });
+        };
+        imgEl.src = src;
+      };
+      reader.readAsDataURL(f);
+    });
+  }
+  const btnMasterImgVis = document.getElementById('btnRefImgMasterVis');
+  if (btnMasterImgVis) {
+    btnMasterImgVis.addEventListener('click', () => {
+      state.refImagesVisible = state.refImagesVisible === false;
+      refreshAll();
+      toast(state.refImagesVisible ? 'Case-Study Images Shown' : 'Case-Study Images Hidden');
+    });
+  }
+  const selRefImgEl = document.getElementById('selRefImage');
+  if (selRefImgEl) {
+    selRefImgEl.addEventListener('change', () => {
+      state.selectedRefImageId = selRefImgEl.value || null;
+      refreshAll();
+    });
+  }
+  const btnRefVis = document.getElementById('btnRefImgVis');
+  if (btnRefVis) {
+    btnRefVis.addEventListener('click', () => {
+      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId);
+      if (im) updateRefImage(im.id, { visible: !im.visible });
+    });
+  }
+  const btnRefCal = document.getElementById('btnRefImgCalibrate');
+  if (btnRefCal) {
+    btnRefCal.addEventListener('click', () => {
+      if (state.selectedRefImageId) startCalibrateRefImage(state.selectedRefImageId);
+    });
+  }
+  const btnRefAuto = document.getElementById('btnRefImgAutoScale');
+  if (btnRefAuto) {
+    btnRefAuto.addEventListener('click', () => {
+      if (state.selectedRefImageId) autoScaleRefImage(state.selectedRefImageId, 'auto');
+    });
+  }
+  const selRefPreset = document.getElementById('selRefImgScalePreset');
+  if (selRefPreset) {
+    selRefPreset.addEventListener('change', () => {
+      const val = selRefPreset.value;
+      selRefPreset.value = '';
+      if (val && state.selectedRefImageId) autoScaleRefImage(state.selectedRefImageId, val);
+    });
+  }
+  const inRefW = document.getElementById('inRefImgWidthM');
+  if (inRefW) {
+    inRefW.addEventListener('change', () => {
+      const v = parseFloat(inRefW.value);
+      if (state.selectedRefImageId && Number.isFinite(v) && v >= 0.5) {
+        updateRefImage(state.selectedRefImageId, { widthM: v, scaleNote: `Manual (${v.toFixed(1)}m)` });
+      }
+    });
+  }
+  const rngRefOp = document.getElementById('rngRefImgOpacity');
+  if (rngRefOp) {
+    rngRefOp.addEventListener('input', () => {
+      if (state.selectedRefImageId) updateRefImage(state.selectedRefImageId, { opacity: parseFloat(rngRefOp.value) }, { silentUndo: true });
+    });
+  }
+  const inRefRot = document.getElementById('inRefImgRot');
+  if (inRefRot) {
+    inRefRot.addEventListener('change', () => {
+      if (state.selectedRefImageId) updateRefImage(state.selectedRefImageId, { rotDeg: parseFloat(inRefRot.value) || 0 });
+    });
+  }
+  const btnRefLock = document.getElementById('btnRefImgLock');
+  if (btnRefLock) {
+    btnRefLock.addEventListener('click', () => {
+      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId);
+      if (im) updateRefImage(im.id, { locked: !im.locked });
+    });
+  }
+  const btnRefLayer = document.getElementById('btnRefImgLayer');
+  if (btnRefLayer) {
+    btnRefLayer.addEventListener('click', () => {
+      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId);
+      if (im) updateRefImage(im.id, { front: !im.front });
+    });
+  }
+  const btnRefDel = document.getElementById('btnRefImgDelete');
+  if (btnRefDel) {
+    btnRefDel.addEventListener('click', () => {
+      if (state.selectedRefImageId) deleteRefImage(state.selectedRefImageId);
+    });
+  }
+
+  // Close Saved Views popovers when clicking elsewhere
+  document.addEventListener('pointerdown', (e) => {
+    if (e.target && e.target.closest && (e.target.closest('.views-popover') || e.target.closest('.vp-tag-btn'))) return;
+    closeAllViewsPopovers();
+  });
 
   // Global slider Shift-precision & mouse wheel control (when slider is clicked/focused)
   let _activeSliderEl = null;
@@ -5442,6 +6330,10 @@
         else if (state.selectedItem.kind === 'section') clearSelection();
       }
     } else if (e.key === 'Escape') {
+      closeAllViewsPopovers();
+      if (planView && planView.imgCalibrate) { planView.imgCalibrate = null; planView.render(); renderImageToolbar(); return; }
+      if (sectionView && sectionView.imgCalibrate) { sectionView.imgCalibrate = null; sectionView.render(); renderImageToolbar(); return; }
+      if (view3D && view3D.isolatedEdit) { view3D.exitIsolatedEdit(); return; }
       if (state.selectedItem || getMultiSelectCount() > 0) clearSelection();
       setTool('select');
     }
@@ -5513,6 +6405,19 @@
     setRenderMode,
     triggerManualSync,
     setTool,
+    duplicateForAltCopy,
+    addRefImage,
+    updateRefImage,
+    deleteRefImage,
+    autoScaleRefImage,
+    applyRefImageCalibration,
+    startCalibrateRefImage,
+    toggleImageToolbar,
+    set3DProjection,
+    saveViewportView,
+    applyViewportView,
+    deleteViewportView,
+    toggleViewsPopover,
     planView,
     view3D,
     sectionView,

@@ -30,6 +30,9 @@
       this.northArrowBox = null;
       this._groupRotHandle = null;
       this._touchNav = null;
+      this._wheelSession = { mode: null, lastTs: 0 };
+      this._refImgCache = new Map();
+      this.imgCalibrate = null;
       this._googleEarthImg = null;
       this._googleEarthReady = false;
       if (window.GROUNDWORK_GOOGLE_EARTH && window.GROUNDWORK_GOOGLE_EARTH.src) {
@@ -124,17 +127,13 @@
 
       this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
-      // Touchpad-friendly wheel: Pinch (ctrlKey) zooms smoothly, 2-finger swipe pans, mouse wheel zooms
+      // Touchpad-safe wheel with gesture session lock: prevents simultaneous zoom-out while panning with touchpad
       this.canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
         const st = this.api.getState();
         const imode = (st && st.inputMode) || 'auto';
-        const isPinch = !!e.ctrlKey;
-        const isTrackpadPan = !isPinch && (
-          imode === 'trackpad' ||
-          (imode === 'auto' && e.deltaMode === 0 && (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48)))
-        );
-        if (isTrackpadPan) {
+        const gesture = this._classifyWheelGesture(e, imode);
+        if (gesture === 'pan') {
           const drx = -e.deltaX / this.cam.pxPerM;
           const dry = e.deltaY / this.cam.pxPerM;
           const r = this._planRotRad();
@@ -146,11 +145,9 @@
         }
         const pos = this._getPointerPos(e);
         const before = this.screenToWorld(pos.x, pos.y);
-        const factor = isPinch
-          ? Math.max(0.75, Math.min(1.35, Math.exp(-e.deltaY * 0.012)))
-          : (e.deltaMode === 0 && Math.abs(e.deltaY) < 90
-            ? Math.max(0.82, Math.min(1.22, Math.exp(-e.deltaY * 0.0025)))
-            : (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+        const factor = gesture === 'pinch'
+          ? Math.max(0.75, Math.min(1.35, Math.exp(-Math.max(-80, Math.min(80, e.deltaY)) * 0.011)))
+          : (e.deltaY < 0 ? 1.12 : 1 / 1.12);
         this.cam.pxPerM = Math.max(1.2, Math.min(38, this.cam.pxPerM * factor));
         const after = this.screenToWorld(pos.x, pos.y);
         this.cam.cx += before.x - after.x;
@@ -268,6 +265,30 @@
         }
 
         if (e.button !== 0) return;
+
+        // Manual 2-Point True Scale Calibration click for imported Case-Study Plan image
+        if (this.imgCalibrate) {
+          if (!this.imgCalibrate.p1) {
+            this.imgCalibrate.p1 = { x: world.x, y: world.y };
+            this.imgCalibrate.p2 = { x: world.x, y: world.y };
+            this.render();
+          } else {
+            const p1 = this.imgCalibrate.p1;
+            const distM = Math.hypot(world.x - p1.x, world.y - p1.y);
+            const imgId = this.imgCalibrate.imgId;
+            this.imgCalibrate = null;
+            if (distM > 0.1) {
+              const raw = window.prompt(`Measured span on image: ${distM.toFixed(2)} m.\nEnter the REAL-WORLD length in meters (e.g. 10):`, '10');
+              const realM = raw !== null ? parseFloat(raw) : NaN;
+              if (Number.isFinite(realM) && realM > 0.05 && this.api.applyRefImageCalibration) {
+                this.api.applyRefImageCalibration(imgId, distM, realM);
+              }
+            }
+            if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+            this.render();
+          }
+          return;
+        }
 
         // Clickable North Arrow -> toggle Plan Rotate Popover
         if (this.northArrowBox && Math.hypot(pos.x - this.northArrowBox.cx, pos.y - this.northArrowBox.cy) <= this.northArrowBox.r + 4) {
@@ -578,6 +599,22 @@
           }
         }
 
+        // 4b. Selected Case-Study Reference Image resize / rotate handles
+        const imgHandleHit = this._hitTestRefImageHandles(pos.x, pos.y);
+        if (imgHandleHit) {
+          this.api.pushUndo();
+          const im = imgHandleHit.img;
+          this.dragState = {
+            type: imgHandleHit.kind === 'rotate' ? 'refimg-rotate' : 'refimg-resize',
+            imgId: im.id,
+            origImg: { ...im },
+            startDist: Math.max(0.2, Math.hypot(world.x - im.x, world.y - im.y)),
+            startAng: Math.atan2(world.y - im.y, world.x - im.x)
+          };
+          this.canvas.setPointerCapture(e.pointerId);
+          return;
+        }
+
         // 5. Dimension text box -> select & allow drag to move whole dimension
         const dimBoxHit = this._hitTestDimTextBox(pos.x, pos.y);
         if (dimBoxHit) {
@@ -667,7 +704,7 @@
           return;
         }
 
-        // 8. Space mass hit (topmost zOrder first)
+        // 8. Space mass hit (topmost zOrder first) — Alt+Drag Rhino-style Copy (predefined -> Custom!)
         const hitVol = this._hitTestVolume(world.x, world.y);
         if (hitVol) {
           const alreadySelected = state.selectedIds.includes(hitVol.id);
@@ -681,15 +718,30 @@
               this.api.setSelection([hitVol.id, ...state.selectedIds.filter(id => id !== hitVol.id)]);
             }
           }
-          const stNow = this.api.getState();
+          let stNow = this.api.getState();
           this.api.pushUndo();
+          let altCopied = false;
+          let activePrimaryId = hitVol.id;
+          if (e.altKey && !e.shiftKey && this.api.duplicateForAltCopy) {
+            const isMixed = this._hasMixedSelection(stNow);
+            const dup = this.api.duplicateForAltCopy(isMixed
+              ? { kind: 'group', skipUndo: true }
+              : { kind: 'volume', ids: stNow.selectedIds.slice(), skipUndo: true });
+            if (dup) {
+              altCopied = true;
+              stNow = this.api.getState();
+              if (dup.primaryId) activePrimaryId = dup.primaryId;
+              else if (dup.newVolIds && dup.newVolIds.length) activePrimaryId = dup.newVolIds[0];
+            }
+          }
           if (this._hasMixedSelection(stNow)) {
             this.dragState = {
               type: 'group-move',
               startWorld: world,
               groupOrigin: this.api.captureGroupTransformOrigin(),
-              primaryId: hitVol.id,
+              primaryId: activePrimaryId,
               moved: false,
+              altCopied,
               wasAlreadySelected: alreadySelected,
               shiftKey: !!e.shiftKey
             };
@@ -711,9 +763,10 @@
             this.dragState = {
               type: 'move',
               startWorld: world,
-              primaryId: hitVol.id,
+              primaryId: activePrimaryId,
               origins,
               moved: false,
+              altCopied,
               wasAlreadySelected: alreadySelected,
               shiftKey: !!e.shiftKey
             };
@@ -723,7 +776,7 @@
           return;
         }
 
-        // 8a-canopy. Shade Canopy body hit -> select & drag (Shift+click multi-selects for grouping)
+        // 8a-canopy. Shade Canopy body hit -> select & drag (Alt+Drag copies!)
         const hitCanopy = this._hitTestPolyItemBody(world.x, world.y, 'canopy');
         if (hitCanopy) {
           if (e.shiftKey) {
@@ -733,18 +786,31 @@
           }
           const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('canopy', hitCanopy.id);
           if (!alreadyInSel) this.api.selectItem('canopy', hitCanopy.id, e.detail < 2);
-          const stNow = this.api.getState();
+          let stNow = this.api.getState();
           this.api.pushUndo();
+          let altCopied = false;
+          let targetCanopy = hitCanopy;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy(this._hasMixedSelection(stNow)
+              ? { kind: 'group', skipUndo: true }
+              : { kind: 'canopy', id: hitCanopy.id, skipUndo: true });
+            if (dup) {
+              altCopied = true;
+              stNow = this.api.getState();
+              if (dup.item) targetCanopy = dup.item;
+            }
+          }
           if (this._hasMixedSelection(stNow)) {
-            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false, altCopied };
           } else {
             this.dragState = {
               type: 'tmod-move',
               itemKind: 'canopy',
-              modId: hitCanopy.id,
+              modId: targetCanopy.id,
               startWorld: world,
-              origPts: hitCanopy.pts.map(p => ({ x: p.x, y: p.y })),
-              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitCanopy)
+              origPts: targetCanopy.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(targetCanopy),
+              altCopied
             };
           }
           this.canvas.setPointerCapture(e.pointerId);
@@ -752,7 +818,7 @@
           return;
         }
 
-        // 8b. Ramp / Stair body hit -> select & drag
+        // 8b. Ramp / Stair body hit -> select & drag (Alt+Drag copies!)
         const hitCirc = this._hitTestCirculationBody(world.x, world.y);
         if (hitCirc) {
           if (e.shiftKey) {
@@ -762,16 +828,29 @@
           }
           const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('circulation', hitCirc.id);
           if (!alreadyInSel) this.api.selectItem('circulation', hitCirc.id, e.detail < 2);
-          const stNow = this.api.getState();
+          let stNow = this.api.getState();
           this.api.pushUndo();
+          let altCopied = false;
+          let targetCirc = hitCirc;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy(this._hasMixedSelection(stNow)
+              ? { kind: 'group', skipUndo: true }
+              : { kind: 'circulation', id: hitCirc.id, skipUndo: true });
+            if (dup) {
+              altCopied = true;
+              stNow = this.api.getState();
+              if (dup.item) targetCirc = dup.item;
+            }
+          }
           if (this._hasMixedSelection(stNow)) {
-            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false, altCopied };
           } else {
             this.dragState = {
               type: 'circ-move',
-              circId: hitCirc.id,
+              circId: targetCirc.id,
               startWorld: world,
-              orig: { x: hitCirc.x, y: hitCirc.y, rot: hitCirc.rot || 0, length: hitCirc.length, width: hitCirc.width }
+              orig: { x: targetCirc.x, y: targetCirc.y, rot: targetCirc.rot || 0, length: targetCirc.length, width: targetCirc.width },
+              altCopied
             };
           }
           this.canvas.setPointerCapture(e.pointerId);
@@ -779,7 +858,7 @@
           return;
         }
 
-        // 8b2. Cantilever / Lifted Slab body hit -> select & drag
+        // 8b2. Cantilever / Lifted Slab body hit -> select & drag (Alt+Drag copies!)
         const hitSlab = this._hitTestPolyItemBody(world.x, world.y, 'slab');
         if (hitSlab) {
           if (e.shiftKey) {
@@ -789,18 +868,31 @@
           }
           const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('slab', hitSlab.id);
           if (!alreadyInSel) this.api.selectItem('slab', hitSlab.id, e.detail < 2);
-          const stNow = this.api.getState();
+          let stNow = this.api.getState();
           this.api.pushUndo();
+          let altCopied = false;
+          let targetSlab = hitSlab;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy(this._hasMixedSelection(stNow)
+              ? { kind: 'group', skipUndo: true }
+              : { kind: 'slab', id: hitSlab.id, skipUndo: true });
+            if (dup) {
+              altCopied = true;
+              stNow = this.api.getState();
+              if (dup.item) targetSlab = dup.item;
+            }
+          }
           if (this._hasMixedSelection(stNow)) {
-            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false, altCopied };
           } else {
             this.dragState = {
               type: 'tmod-move',
               itemKind: 'slab',
-              modId: hitSlab.id,
+              modId: targetSlab.id,
               startWorld: world,
-              origPts: hitSlab.pts.map(p => ({ x: p.x, y: p.y })),
-              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitSlab)
+              origPts: targetSlab.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(targetSlab),
+              altCopied
             };
           }
           this.canvas.setPointerCapture(e.pointerId);
@@ -808,7 +900,7 @@
           return;
         }
 
-        // 8c. Terrain Grading Pad body hit -> select & drag
+        // 8c. Terrain Grading Pad body hit -> select & drag (Alt+Drag copies!)
         const hitMod = this._hitTestTerrainModBody(world.x, world.y);
         if (hitMod) {
           if (e.shiftKey) {
@@ -818,18 +910,31 @@
           }
           const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('terrain', hitMod.id);
           if (!alreadyInSel) this.api.selectItem('terrain', hitMod.id, e.detail < 2);
-          const stNow = this.api.getState();
+          let stNow = this.api.getState();
           this.api.pushUndo();
+          let altCopied = false;
+          let targetMod = hitMod;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy(this._hasMixedSelection(stNow)
+              ? { kind: 'group', skipUndo: true }
+              : { kind: 'terrain', id: hitMod.id, skipUndo: true });
+            if (dup) {
+              altCopied = true;
+              stNow = this.api.getState();
+              if (dup.item) targetMod = dup.item;
+            }
+          }
           if (this._hasMixedSelection(stNow)) {
-            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false };
+            this.dragState = { type: 'group-move', startWorld: world, groupOrigin: this.api.captureGroupTransformOrigin(), moved: false, altCopied };
           } else {
             this.dragState = {
               type: 'tmod-move',
               itemKind: 'terrain',
-              modId: hitMod.id,
+              modId: targetMod.id,
               startWorld: world,
-              origPts: hitMod.pts.map(p => ({ x: p.x, y: p.y })),
-              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(hitMod)
+              origPts: targetMod.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(targetMod),
+              altCopied
             };
           }
           this.canvas.setPointerCapture(e.pointerId);
@@ -837,12 +942,18 @@
           return;
         }
 
-        // 8d. Placed Tree hit -> select & move
+        // 8d. Placed Tree hit -> select & move (Alt+Drag copies!)
         const hitTree = this._hitTestPlacedTree(pos.x, pos.y);
         if (hitTree) {
           this.api.selectItem('tree', hitTree.id);
           this.api.pushUndo();
-          this.dragState = { type: 'tree-move', treeId: hitTree.id };
+          let targetTreeId = hitTree.id;
+          let altCopied = false;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'tree', id: hitTree.id, skipUndo: true });
+            if (dup && dup.id) { targetTreeId = dup.id; altCopied = true; }
+          }
+          this.dragState = { type: 'tree-move', treeId: targetTreeId, altCopied };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
@@ -852,6 +963,24 @@
         const hitWw = this._hitTestWaterwayBody(world.x, world.y);
         if (hitWw) {
           this.api.selectItem('waterway', hitWw.id);
+          this.render();
+          return;
+        }
+
+        // 8f. Unlocked Case-Study Plan Reference Image body hit -> select & move
+        const hitRefImg = this._hitTestRefImageBody(world.x, world.y);
+        if (hitRefImg) {
+          state.selectedRefImageId = hitRefImg.id;
+          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+          this.api.pushUndo();
+          this.dragState = {
+            type: 'refimg-move',
+            imgId: hitRefImg.id,
+            startWorld: world,
+            origX: hitRefImg.x,
+            origY: hitRefImg.y
+          };
+          this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
         }
@@ -883,6 +1012,12 @@
         const state = this.api.getState();
 
         if (!this.dragState) {
+          if (this.imgCalibrate && this.imgCalibrate.p1) {
+            this.imgCalibrate.p2 = { x: world.x, y: world.y };
+            this.canvas.style.cursor = 'crosshair';
+            this.render();
+            return;
+          }
           if ((state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
             this.render();
             return;
@@ -919,6 +1054,35 @@
           this.cam.cx = this.dragState.origCx - (drx * c + dry * s);
           this.cam.cy = this.dragState.origCy - (-drx * s + dry * c);
           this.render();
+          return;
+        }
+
+        if (this.dragState.type === 'refimg-move') {
+          const dx = world.x - this.dragState.startWorld.x;
+          const dy = world.y - this.dragState.startWorld.y;
+          this.api.updateRefImage(this.dragState.imgId, {
+            x: Math.round((this.dragState.origX + dx) * 100) / 100,
+            y: Math.round((this.dragState.origY + dy) * 100) / 100
+          }, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'refimg-resize') {
+          const o = this.dragState.origImg;
+          const curDist = Math.max(0.4, Math.hypot(world.x - o.x, world.y - o.y));
+          const ratio = curDist / Math.max(0.2, this.dragState.startDist);
+          const newW = Math.max(1, Math.min(800, Math.round(o.widthM * ratio * 100) / 100));
+          const newH = Math.max(1, Math.min(800, Math.round(o.heightM * ratio * 100) / 100));
+          this.api.updateRefImage(o.id, { widthM: newW, heightM: newH, scaleNote: `Manual (${newW.toFixed(1)}m)` }, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'refimg-rotate') {
+          const o = this.dragState.origImg;
+          const curAng = Math.atan2(world.y - o.y, world.x - o.x);
+          let deg = (o.rotDeg || 0) + ((curAng - this.dragState.startAng) * 180) / Math.PI;
+          if (e.shiftKey) deg = Math.round(deg / 15) * 15;
+          this.api.updateRefImage(o.id, { rotDeg: Math.round(deg * 10) / 10 }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -1014,8 +1178,28 @@
           let dx = world.x - this.dragState.startWorld.x;
           let dy = world.y - this.dragState.startWorld.y;
           if (Math.hypot(dx, dy) > 0.02) this.dragState.moved = true;
+          // Rhino-style mid-drag Alt tap also triggers Copy cleanly
+          if (e.altKey && !this.dragState.altCopied && this.dragState.moved && this.api.duplicateForAltCopy) {
+            // Reset originals back to their start spot before cloning, then switch drag onto clones!
+            const restoreBatch = [];
+            for (const [id, orig] of Object.entries(this.dragState.origins)) {
+              restoreBatch.push({ id, x: orig.x, y: orig.y, zBase: orig.zBase, rot: orig.rot });
+            }
+            this.api.updateVolumesBatch(restoreBatch, { silentUndo: true, sourceView: 'plan' });
+            const dup = this.api.duplicateForAltCopy({ kind: 'volume', ids: Object.keys(this.dragState.origins), skipUndo: true });
+            if (dup && dup.ids && dup.ids.length) {
+              const newOrigins = {};
+              for (const nid of dup.ids) {
+                const nv = this.api.getVolume(nid);
+                if (nv) newOrigins[nid] = { x: nv.x, y: nv.y, zBase: nv.zBase, rot: nv.rot || 0, gz: window.GROUNDWORK_ENGINE.getGroundZ(nv.x, nv.y) };
+              }
+              this.dragState.origins = newOrigins;
+              this.dragState.primaryId = dup.primaryId;
+              this.dragState.altCopied = true;
+            }
+          }
           let snapRot = null;
-          if (state.layers.snap !== false && !e.altKey) {
+          if (state.layers.snap !== false) {
             const snap = this._computeMoveSnap(dx, dy, state);
             dx = snap.dx;
             dy = snap.dy;
@@ -1445,17 +1629,26 @@
         if (this.dragState.type === 'tmod-draw-rect') {
           const a = this.dragState.startWorld;
           const b = this.dragState.currWorld;
-          const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x);
-          const minY = Math.min(a.y, b.y), maxY = Math.max(a.y, b.y);
-          if (maxX - minX > 0.6 && maxY - minY > 0.6) {
-            const pts = [{ x: minX, y: minY }, { x: maxX, y: minY }, { x: maxX, y: maxY }, { x: minX, y: maxY }];
+          const r = this._planRotRad();
+          const ux = Math.cos(r), uy = -Math.sin(r);
+          const vx = Math.sin(r), vy = Math.cos(r);
+          const ddx = b.x - a.x, ddy = b.y - a.y;
+          const du = ddx * ux + ddy * uy;
+          const dv = ddx * vx + ddy * vy;
+          if (Math.abs(du) > 0.6 && Math.abs(dv) > 0.6) {
+            const p0 = { x: a.x, y: a.y };
+            const p1 = { x: a.x + du * ux, y: a.y + du * uy };
+            const p2 = { x: a.x + du * ux + dv * vx, y: a.y + du * uy + dv * vy };
+            const p3 = { x: a.x + dv * vx, y: a.y + dv * vy };
+            const pts = (du * dv >= 0) ? [p0, p1, p2, p3] : [p0, p3, p2, p1];
+            const rotDeg = Math.round((-(this.api.getState().planRotationDeg || 0)) * 10) / 10;
             const tk = this.dragState.toolKind || 'terrain';
             if (tk === 'slab') {
-              this.api.addSlab({ shape: 'rect', pts });
+              this.api.addSlab({ shape: 'rect', pts, rotDeg });
             } else if (tk === 'canopy') {
-              this.api.addCanopy({ shape: 'rect', pts });
+              this.api.addCanopy({ shape: 'rect', pts, rotDeg });
             } else {
-              this.api.addTerrainMod({ shape: 'rect', pts, mode: 'flatten', retainingWalls: true });
+              this.api.addTerrainMod({ shape: 'rect', pts, rotDeg, mode: 'flatten', retainingWalls: true });
             }
             this.api.setTool('select');
           }
@@ -1552,14 +1745,34 @@
       });
     }
 
+    _classifyWheelGesture(e, imode) {
+      if (e.ctrlKey) return 'pinch';
+      if (imode === 'trackpad') return 'pan';
+      if (imode === 'mouse') return 'zoom';
+      const now = performance.now();
+      const activePan = this._wheelSession && this._wheelSession.mode === 'pan' && (now - this._wheelSession.lastTs) < 340;
+      const absX = Math.abs(e.deltaX || 0);
+      const absY = Math.abs(e.deltaY || 0);
+      const isDiscreteMouse = e.deltaMode !== 0 || (
+        absX === 0 && absY >= 96 && (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0)
+      );
+      if (!activePan && isDiscreteMouse) {
+        this._wheelSession = { mode: 'zoom', lastTs: now };
+        return 'zoom';
+      }
+      this._wheelSession = { mode: 'pan', lastTs: now };
+      return 'pan';
+    }
+
     _snapAnglePoint(origin, target, shiftKey) {
       if (!shiftKey || !origin) return { x: target.x, y: target.y };
       const dx = target.x - origin.x;
       const dy = target.y - origin.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 1e-6) return { x: target.x, y: target.y };
-      const step = Math.PI / 12; // 15 deg snap
-      const ang = Math.round(Math.atan2(dy, dx) / step) * step;
+      const step = Math.PI / 12; // 15 deg snap aligned to active rotated Plan drawing axis
+      const baseAng = -this._planRotRad();
+      const ang = baseAng + Math.round((Math.atan2(dy, dx) - baseAng) / step) * step;
       return { x: origin.x + Math.cos(ang) * dist, y: origin.y + Math.sin(ang) * dist };
     }
 
@@ -1941,6 +2154,9 @@
         ctx.restore();
       }
 
+      // Imported Case-Study Plan Reference Images (Back layer)
+      this._drawRefImages(ctx, state, false, pal);
+
       // Roads
       if (state.layers.roads && site.roadContours) {
         ctx.fillStyle = pal.roadFill;
@@ -2259,6 +2475,24 @@
       // Sun Compass HUD if Sun layer is active
       if (state.layers.sun) {
         this._drawSunCompass(ctx, w, h, state, pal);
+      }
+
+      // Imported Case-Study Plan Reference Images (Front layer) + Calibration overlay + Alt-Copy badge
+      this._drawRefImages(ctx, state, true, pal);
+      this._drawImgCalibrateOverlay(ctx, pal);
+      if (this.dragState && this.dragState.altCopied && this.cursorWorld) {
+        const sp = this.worldToScreen(this.cursorWorld.x, this.cursorWorld.y);
+        ctx.save();
+        ctx.font = '700 9.5px ui-monospace, monospace';
+        const lbl = '+ COPY';
+        const tw = ctx.measureText(lbl).width + 10;
+        ctx.fillStyle = '#2f7a56';
+        ctx.fillRect(sp.x + 12, sp.y - 22, tw, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lbl, sp.x + 12 + tw * 0.5, sp.y - 14);
+        ctx.restore();
       }
 
       // Draw interactive draft previews for Pad / Poly / Ramp / Stair / Water tools
@@ -2891,7 +3125,7 @@
     }
 
     _drawScaleAndNorth(ctx, w, h, pal) {
-      // Choose clean metric bar length
+      // Choose clean metric bar length (positioned cleanly left of bottom-right North Arrow)
       const targetPx = 90;
       const rawM = targetPx / this.cam.pxPerM;
       const steps = [1, 2, 5, 10, 20, 25, 50, 100];
@@ -2900,8 +3134,8 @@
         if (st <= rawM * 1.4) barM = st;
       }
       const barPx = barM * this.cam.pxPerM;
-      const bx = w - 20 - barPx;
-      const by = h - 22;
+      const bx = w - 64 - barPx;
+      const by = h - 18;
 
       ctx.save();
       ctx.strokeStyle = pal.ink;
@@ -2917,16 +3151,16 @@
       ctx.textAlign = 'center';
       ctx.fillText(`${barM} m`, bx + barPx * 0.5, by - 7);
 
-      // Clickable Rotatable North arrow
-      const nx = w - 26;
-      const ny = 48;
-      this.northArrowBox = { cx: nx, cy: ny, r: 15 };
+      // Clickable Rotatable North Arrow at BOTTOM-RIGHT
+      const nx = w - 28;
+      const ny = h - 30;
+      this.northArrowBox = { cx: nx, cy: ny, r: 16 };
       const rRad = this._planRotRad();
       const rotDeg = Math.round((this.api.getState().planRotationDeg || 0));
       ctx.beginPath();
-      ctx.arc(nx, ny, 13, 0, Math.PI * 2);
+      ctx.arc(nx, ny, 14, 0, Math.PI * 2);
       ctx.strokeStyle = Math.abs(rotDeg) > 0 ? pal.ink : pal.northRing;
-      ctx.lineWidth = Math.abs(rotDeg) > 0 ? 1.4 : 1;
+      ctx.lineWidth = Math.abs(rotDeg) > 0 ? 1.5 : 1.1;
       ctx.fillStyle = pal.northBg;
       ctx.fill();
       ctx.stroke();
@@ -2945,11 +3179,11 @@
       ctx.font = '700 8px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('N', 0, -16);
+      ctx.fillText('N', 0, -17);
       ctx.restore();
       if (Math.abs(rotDeg) > 0) {
-        ctx.fillStyle = pal.inkMuted;
-        ctx.font = '600 8px ui-monospace, monospace';
+        ctx.fillStyle = pal.ink;
+        ctx.font = '700 8px ui-monospace, monospace';
         ctx.textAlign = 'center';
         ctx.fillText(`${rotDeg}°`, nx, ny + 21);
       }
@@ -4272,8 +4506,8 @@
         const lblPrefix = tk === 'slab' ? 'Slab' : (tk === 'canopy' ? 'Canopy' : 'Pad');
         const s1 = this.worldToScreen(this.dragState.startWorld.x, this.dragState.startWorld.y);
         const s2 = this.worldToScreen(this.dragState.currWorld.x, this.dragState.currWorld.y);
-        const wM = Math.abs(this.dragState.currWorld.x - this.dragState.startWorld.x);
-        const hM = Math.abs(this.dragState.currWorld.y - this.dragState.startWorld.y);
+        const wM = Math.abs(s2.x - s1.x) / Math.max(0.01, this.cam.pxPerM);
+        const hM = Math.abs(s2.y - s1.y) / Math.max(0.01, this.cam.pxPerM);
         ctx.save();
         ctx.fillStyle = this._rgba ? this._rgba(col, 0.16) : 'rgba(184, 93, 67, 0.14)';
         ctx.strokeStyle = col;
@@ -4326,7 +4560,7 @@
         const pd = wid * this.cam.pxPerM;
         ctx.save();
         ctx.translate(mid.x, mid.y);
-        ctx.rotate(-ang);
+        ctx.rotate(-ang - this._planRotRad());
         ctx.fillStyle = 'rgba(79, 109, 130, 0.16)';
         ctx.strokeStyle = '#4f6d82';
         ctx.lineWidth = 1.5;
@@ -5103,6 +5337,155 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
       ctx.fillText('ROTATE GROUP', hx, hy - 9);
+      ctx.restore();
+    }
+
+    _getRefImageElement(im) {
+      if (!im || !im.src) return null;
+      let el = this._refImgCache.get(im.id);
+      if (!el || el._gwSrc !== im.src) {
+        el = new Image();
+        el._gwSrc = im.src;
+        el._gwReady = false;
+        el.onload = () => { el._gwReady = true; this.render(); };
+        el.src = im.src;
+        this._refImgCache.set(im.id, el);
+      }
+      return el._gwReady ? el : null;
+    }
+
+    _hitTestRefImageHandles(sx, sy) {
+      const state = this.api.getState();
+      if (state.refImagesVisible === false || !state.selectedRefImageId) return null;
+      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId && x.view === 'plan' && x.visible && !x.locked);
+      if (!im) return null;
+      const rad = ((im.rotDeg || 0) * Math.PI) / 180;
+      const c = Math.cos(rad), s = Math.sin(rad);
+      const hw = im.widthM * 0.5, hh = im.heightM * 0.5;
+      const toW = (u, v) => ({ x: im.x + u * c - v * s, y: im.y + u * s + v * c });
+      const rotPt = toW(0, hh + 24 / Math.max(1, this.cam.pxPerM));
+      const rotScr = this.worldToScreen(rotPt.x, rotPt.y);
+      if (Math.hypot(sx - rotScr.x, sy - rotScr.y) <= 10) return { img: im, kind: 'rotate' };
+      for (const [u, v] of [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]]) {
+        const wp = toW(u, v);
+        const sp = this.worldToScreen(wp.x, wp.y);
+        if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) return { img: im, kind: 'corner' };
+      }
+      return null;
+    }
+
+    _hitTestRefImageBody(wx, wy) {
+      const state = this.api.getState();
+      if (state.refImagesVisible === false) return null;
+      const list = (state.refImages || []).filter(x => x.view === 'plan' && x.visible && !x.locked);
+      for (let i = list.length - 1; i >= 0; i--) {
+        const im = list[i];
+        const rad = ((im.rotDeg || 0) * Math.PI) / 180;
+        const c = Math.cos(rad), s = Math.sin(rad);
+        const dx = wx - im.x, dy = wy - im.y;
+        const u = dx * c + dy * s;
+        const v = -dx * s + dy * c;
+        if (Math.abs(u) <= im.widthM * 0.5 && Math.abs(v) <= im.heightM * 0.5) return im;
+      }
+      return null;
+    }
+
+    _drawRefImages(ctx, state, frontLayer, pal) {
+      if (state.refImagesVisible === false) return;
+      const list = (state.refImages || []).filter(im => im.view === 'plan' && im.visible && !!im.front === !!frontLayer);
+      if (!list.length) return;
+      const planR = this._planRotRad();
+      for (const im of list) {
+        const el = this._getRefImageElement(im);
+        const center = this.worldToScreen(im.x, im.y);
+        const pw = im.widthM * this.cam.pxPerM;
+        const ph = im.heightM * this.cam.pxPerM;
+        const rad = ((im.rotDeg || 0) * Math.PI) / 180;
+        const isSel = state.selectedRefImageId === im.id && !im.locked;
+        ctx.save();
+        ctx.translate(center.x, center.y);
+        ctx.rotate(-rad - planR);
+        ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(im.opacity) || 0.72));
+        if (el) {
+          ctx.drawImage(el, -pw * 0.5, -ph * 0.5, pw, ph);
+        } else {
+          ctx.fillStyle = 'rgba(130, 125, 115, 0.2)';
+          ctx.fillRect(-pw * 0.5, -ph * 0.5, pw, ph);
+        }
+        ctx.globalAlpha = 1;
+        if (isSel && state.refImagesToolbarOpen) {
+          ctx.strokeStyle = '#2f6f9e';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(-pw * 0.5, -ph * 0.5, pw, ph);
+          ctx.setLineDash([]);
+          for (const [cxp, cyp] of [[-pw * 0.5, -ph * 0.5], [pw * 0.5, -ph * 0.5], [pw * 0.5, ph * 0.5], [-pw * 0.5, ph * 0.5]]) {
+            ctx.fillStyle = '#ffffff';
+            ctx.strokeStyle = '#2f6f9e';
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(cxp - 4.5, cyp - 4.5, 9, 9);
+            ctx.strokeRect(cxp - 4.5, cyp - 4.5, 9, 9);
+          }
+          // Rotate knob
+          ctx.beginPath();
+          ctx.moveTo(0, -ph * 0.5);
+          ctx.lineTo(0, -ph * 0.5 - 22);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(0, -ph * 0.5 - 24, 5.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#2f6f9e';
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.stroke();
+          // Caption badge
+          ctx.font = '600 9.5px ui-monospace, monospace';
+          const tag = `${im.name} · ${im.widthM.toFixed(1)}×${im.heightM.toFixed(1)}m`;
+          const tw = ctx.measureText(tag).width + 10;
+          ctx.fillStyle = pal.badgeBg;
+          ctx.fillRect(-tw * 0.5, ph * 0.5 + 4, tw, 15);
+          ctx.fillStyle = '#2f6f9e';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tag, 0, ph * 0.5 + 11.5);
+        }
+        ctx.restore();
+      }
+    }
+
+    _drawImgCalibrateOverlay(ctx, pal) {
+      if (!this.imgCalibrate) return;
+      ctx.save();
+      if (this.imgCalibrate.p1 && this.imgCalibrate.p2) {
+        const s1 = this.worldToScreen(this.imgCalibrate.p1.x, this.imgCalibrate.p1.y);
+        const s2 = this.worldToScreen(this.imgCalibrate.p2.x, this.imgCalibrate.p2.y);
+        const dist = Math.hypot(this.imgCalibrate.p2.x - this.imgCalibrate.p1.x, this.imgCalibrate.p2.y - this.imgCalibrate.p1.y);
+        ctx.strokeStyle = '#d9534f';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(s1.x, s1.y);
+        ctx.lineTo(s2.x, s2.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (const sp of [s1, s2]) {
+          ctx.fillStyle = '#d9534f';
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const lbl = `2-Pt Scale: ${dist.toFixed(2)} m (click 2nd pt)`;
+        ctx.font = '700 10px ui-monospace, monospace';
+        const tw = ctx.measureText(lbl).width + 12;
+        const mx = (s1.x + s2.x) * 0.5, my = (s1.y + s2.y) * 0.5 - 12;
+        ctx.fillStyle = pal.badgeBg;
+        ctx.strokeStyle = '#d9534f';
+        ctx.fillRect(mx - tw * 0.5, my - 8, tw, 16);
+        ctx.strokeRect(mx - tw * 0.5, my - 8, tw, 16);
+        ctx.fillStyle = '#d9534f';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lbl, mx, my);
+      }
       ctx.restore();
     }
 

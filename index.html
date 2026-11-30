@@ -42,8 +42,9 @@
       <div class="bar-group">
         <button class="btn subtle" id="btnGroup" title="Group selected masses, pads, ramps, stairs, slabs &amp; canopies (G)">Group</button>
         <button class="btn subtle" id="btnUngroup" title="Ungroup selected assembly (Shift+G)">Ungrp</button>
+        <button class="btn subtle" id="btnToggleImageBar" title="Toggle Case-Study Reference Images Toolbar (Import Plan &amp; Section Images)">Imgs</button>
         <button class="btn subtle" id="btnGross" title="Toggle Net vs +32% Gross building area (N)">Net</button>
-        <button class="btn subtle" id="btnClearDims" title="Clear all dimensions">Clr Dims</button>
+        <button class="btn subtle" id="btnClearDims" title="Clear all dimensions">ClrDim</button>
         <div class="sep"></div>
         <button class="btn subtle" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
         <button class="btn subtle" id="btnRedo" title="Redo (Ctrl+Y)">Redo</button>
@@ -90,6 +91,42 @@
       <div class="dock-chips" id="dockChips"></div>
     </section>
 
+    <!-- Separate Case-Study Reference Images Toolbar -->
+    <section class="image-toolbar" id="imageToolbar" style="display:none;">
+      <div class="bar-group">
+        <strong style="font-size:11px;color:var(--ink);">Case-Study Images</strong>
+        <button type="button" class="btn" id="btnImportPlanImg" title="Import a Plan reference image onto the site">+ Plan Img</button>
+        <button type="button" class="btn" id="btnImportSecImg" title="Import a Section reference image onto active section">+ Section Img</button>
+        <input type="file" id="fileImportRefImg" accept="image/*" style="display:none;" />
+        <button type="button" class="btn active" id="btnRefImgMasterVis" title="Show / Hide all imported reference images">Visible</button>
+      </div>
+      <div class="sep"></div>
+      <div class="bar-group" id="refImgActiveControls" style="display:none;flex-wrap:wrap;">
+        <select id="selRefImage" class="hud-select" style="max-width:165px;"></select>
+        <button type="button" class="btn subtle" id="btnRefImgVis" title="Toggle selected image visibility">Hide</button>
+        <button type="button" class="btn" id="btnRefImgCalibrate" title="Manual 2-Point True Scale: click 2 points on image and enter real length in meters">Manual 2-Pt</button>
+        <button type="button" class="btn" id="btnRefImgAutoScale" title="Auto-detect scale bar / architectural scale ratio">Auto Scale</button>
+        <select id="selRefImgScalePreset" class="hud-select" title="Quick scale preset">
+          <option value="">Scale Preset…</option>
+          <option value="auto">Auto Detect (Bar / Name)</option>
+          <option value="1:50">1:50 (A3 150dpi)</option>
+          <option value="1:100">1:100 (A3 150dpi)</option>
+          <option value="1:200">1:200 (A3 150dpi)</option>
+          <option value="1:500">1:500 (A3 150dpi)</option>
+          <option value="fit-site">Fit Site Width (60m)</option>
+          <option value="match-mass">Match Selected Mass</option>
+        </select>
+        <label class="img-tb-field" title="True Width in meters">W <input type="number" id="inRefImgWidthM" step="0.5" min="1" max="500" />m</label>
+        <label class="img-tb-field" title="Image Opacity">Op <input type="range" id="rngRefImgOpacity" min="0.1" max="1" step="0.05" value="0.7" style="width:52px;" /></label>
+        <label class="img-tb-field" id="wrapRefImgRot" title="Rotation in Plan (degrees)">Rot <input type="number" id="inRefImgRot" step="1" min="-180" max="180" style="width:44px;" />°</label>
+        <button type="button" class="btn subtle" id="btnRefImgLock" title="Lock image so clicks pass through when tracing">Unlock</button>
+        <button type="button" class="btn subtle" id="btnRefImgLayer" title="Toggle Behind vs Front of masses">Back</button>
+        <button type="button" class="btn subtle danger" id="btnRefImgDelete" title="Remove selected image">Del</button>
+      </div>
+      <span id="refImgEmptyHint" style="font-size:10.5px;color:var(--ink-muted);">Import precedent Plan or Section drawings to compare true-to-scale on site.</span>
+      <button type="button" class="btn subtle" id="btnCloseImageBar" style="margin-left:auto;padding:2px 6px;" title="Hide Images Toolbar">×</button>
+    </section>
+
     <!-- Main Workspace -->
     <main class="workspace">
       <div class="viewports-area mode-split" id="viewportsArea">
@@ -98,11 +135,11 @@
           <canvas class="vp-canvas" id="planCanvas"></canvas>
           <div class="vp-hud">
             <div class="vp-tag">
-              <span>Plan · Massing Diagram</span>
-              <span style="color:var(--ink-muted);font-weight:400;">Stretch edges (area-locked) · Rotate · Drag near to merge keywords</span>
+              <button type="button" class="vp-tag-btn" id="btnPlanViewsTrigger" title="Click to view, switch &amp; save rotated Plan Views">Plan · Massing Diagram ▾</button>
+              <span style="color:var(--ink-muted);font-weight:400;">Alt+Drag Copy · Stretch edges · Rotate · Drag near to merge keywords</span>
             </div>
             <div class="vp-controls">
-              <button class="vp-btn active" id="btnToggleSnap" title="Toggle Magnetic Snap &amp; Alignment Guides (S · Hold Alt to bypass)">Snap</button>
+              <button class="vp-btn active" id="btnToggleSnap" title="Toggle Magnetic Snap &amp; Alignment Guides (S)">Snap</button>
               <button class="vp-btn active" id="btnPlanEarthToggle" title="Toggle Google Earth Satellite Image Layer in Plan View">Earth</button>
               <button class="vp-btn" id="btnPlanRainToggle" title="Toggle Rainwater Flow &amp; Collection Analysis (W)">Rain</button>
               <button class="vp-btn" id="btnPlanSunToggle" title="Toggle Kotagiri Sun Shadows &amp; Compass (O)">Sun</button>
@@ -113,6 +150,7 @@
               <button class="vp-btn" id="btnPlanFit" title="Fit Site (F)">Fit</button>
             </div>
           </div>
+          <div class="views-popover" id="planViewsPopover" style="display:none;"></div>
           <div class="plan-draw-bar" id="planDrawBar" style="display:none;">
             <div class="segmented" id="terrainShapeSwitch">
               <button type="button" class="seg-btn active" data-shape="rect">Rectangle</button>
@@ -151,7 +189,7 @@
           </div>
           <div class="north-popover" id="northRotatePopover" style="display:none;">
             <div class="row-between">
-              <strong style="font-size:10.5px;">Rotate Plan View</strong>
+              <strong style="font-size:10.5px;">Rotate Plan &amp; Axis</strong>
               <span id="lblPlanRotVal" style="font-family:var(--mono);font-size:10.5px;color:var(--ink-muted);">0°</span>
             </div>
             <input type="range" id="rngPlanRotate" min="-180" max="180" step="1" value="0" />
@@ -161,6 +199,7 @@
               <button type="button" class="btn subtle" id="btnPlanRotAlignSec" style="padding:2px 6px;">Align Sec</button>
               <button type="button" class="btn subtle" id="btnPlanRotReset" style="padding:2px 6px;">Reset</button>
             </div>
+            <button type="button" class="btn" id="btnPlanRotSaveView" style="width:100%;padding:3px 6px;font-size:10.5px;">+ Save Current Rotated View</button>
           </div>
           <div class="vp-bottom-hud">
             <div class="vp-readout" id="cursorReadout">X: 0.0 m · Y: 0.0 m · Ground Z: — m</div>
@@ -175,12 +214,13 @@
           </div>
           <div class="vp-hud">
             <div class="vp-tag">
-              <span>3D Site &amp; Earthwork</span>
+              <button type="button" class="vp-tag-btn" id="btn3dViewsTrigger" title="Click to view, switch &amp; save 3D Camera Views">3D Site &amp; Earthwork ▾</button>
               <span id="vp3dOrbitHint" style="color:var(--ink-muted);font-weight:400;">RMB Orbit · MMB Pan · LMB Select / Box</span>
             </div>
             <div class="vp-controls">
-              <button class="vp-btn active" id="btn3dSnapToggle" title="Toggle 3D Magnetic Snap (S · Hold Alt to bypass)">Snap</button>
+              <button class="vp-btn active" id="btn3dSnapToggle" title="Toggle 3D Magnetic Snap (S)">Snap</button>
               <button class="vp-btn" id="btn3dBoxSelect" title="3D Rectangle Box Select Mode (U · LMB drag also selects anytime)">Box</button>
+              <button class="vp-btn" id="btn3dProjToggle" title="Toggle Perspective vs Parallel (Orthographic) 3D View">Persp</button>
               <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground">X-Ray</button>
               <button class="vp-btn active" id="btn3dClipToggle" title="Toggle 3D Clipping Plane (Shift+C)">Clip</button>
               <button class="vp-btn active" id="btn3dClipCapToggle" title="Fill / Poché Cut Objects on Clipping Plane">Fill Cut</button>
@@ -193,6 +233,12 @@
               <button class="vp-btn" id="btn3dFit" title="Fit 3D Site (F)">Fit</button>
             </div>
           </div>
+          <div class="views-popover" id="view3dViewsPopover" style="display:none;"></div>
+          <div class="iso-edit-banner" id="vp3dIsoBanner" style="display:none;">
+            <strong id="vp3dIsoTitle">Focused Edit</strong>
+            <span id="vp3dIsoHint">Drag side/corner handles to Stretch · Top to Lift · Ring to Rotate · Snap active</span>
+            <button type="button" class="btn" id="btnExitIsoEdit" style="padding:2px 7px;font-size:10px;">Exit (Esc)</button>
+          </div>
         </div>
 
         <!-- Live Section Viewport -->
@@ -200,17 +246,18 @@
           <canvas class="vp-canvas" id="sectionCanvas"></canvas>
           <div class="vp-hud">
             <div class="vp-tag">
-              <span id="secHudTitle">Section A–A'</span>
+              <button type="button" class="vp-tag-btn" id="btnSecViewsTrigger" title="Click to view, switch &amp; save Section Views"><span id="secHudTitle">Section A–A'</span> ▾</button>
               <span style="color:var(--ink-muted);font-weight:400;">Drag top handle to edit height · Drag body to adjust Z / slope</span>
             </div>
             <div class="vp-controls">
               <div id="secQuickTabs" style="display:inline-flex;gap:2px;"></div>
-              <button class="vp-btn active" id="btnSecSnapToggle" title="Toggle Magnetic Snap &amp; Alignment Guides (S · Hold Alt to bypass)">Snap</button>
+              <button class="vp-btn active" id="btnSecSnapToggle" title="Toggle Magnetic Snap &amp; Alignment Guides (S)">Snap</button>
               <button class="vp-btn active" id="btnSecAnnToggle" title="Toggle Text &amp; Line annotations">Annotations</button>
               <button class="vp-btn" id="btnSecFlip" title="Flip Section Direction (X)">Flip</button>
               <button class="vp-btn" id="btnSecFit" title="Fit Section (F)">Fit Section</button>
             </div>
           </div>
+          <div class="views-popover" id="secViewsPopover" style="display:none;"></div>
         </div>
       </div>
 

@@ -14,7 +14,19 @@
 
       const w = Math.max(200, container.clientWidth);
       const h = Math.max(200, container.clientHeight);
-      this.camera = new THREE.PerspectiveCamera(44, w / h, 0.5, 1600);
+      const aspect = w / h;
+      this.perspCamera = new THREE.PerspectiveCamera(44, aspect, 0.5, 1600);
+      this.orthoHalfH = 52;
+      this.orthoCamera = new THREE.OrthographicCamera(
+        -this.orthoHalfH * aspect,
+        this.orthoHalfH * aspect,
+        this.orthoHalfH,
+        -this.orthoHalfH,
+        -900,
+        2400
+      );
+      this.projectionMode = 'perspective';
+      this.camera = this.perspCamera;
       const sb = this.site.meta.siteBounds;
       const cx = (sb.minX + sb.maxX) * 0.5;
       const cy = (sb.minY + sb.maxY) * 0.5;
@@ -63,6 +75,11 @@
       this._spaceHeld = false;
       this._panDrag = null;
       this._touchNav = null;
+      this._wheelSession = { mode: null, lastTs: 0 };
+      this.isolatedEdit = null;
+      this._isoDrag = null;
+      this.isoHandleMeshes = [];
+      this.isoHandleGroup = new THREE.Group();
       this.boxSelectMode = false;
       this._boxDrag = null;
 
@@ -133,6 +150,7 @@
       this.scene.add(this.waterSystemGroup);
       this.scene.add(this.sunGroup);
       this.scene.add(this.dimGroup);
+      this.scene.add(this.isoHandleGroup);
       this.scene.add(this.circEndProxy);
 
       this._bindEvents();
@@ -920,8 +938,125 @@
       this._lastPivotPos = null;
       this.orbit.target.set(cx, cz, -cy);
       this.camera.position.set(cx + 68, cz + 56, -cy + 78);
+      if (this.projectionMode === 'parallel' && this.orthoCamera) {
+        this.orthoCamera.zoom = 1;
+        const w = Math.max(4, this.container.clientWidth);
+        const h = Math.max(4, this.container.clientHeight);
+        const asp = w / h;
+        this.orthoHalfH = 52;
+        this.orthoCamera.left = -this.orthoHalfH * asp;
+        this.orthoCamera.right = this.orthoHalfH * asp;
+        this.orthoCamera.top = this.orthoHalfH;
+        this.orthoCamera.bottom = -this.orthoHalfH;
+        this.orthoCamera.updateProjectionMatrix();
+      }
       this.orbit.update();
       this._needsRender = true;
+    }
+
+    setProjectionMode(mode) {
+      const targetMode = mode === 'parallel' ? 'parallel' : 'perspective';
+      if (this.projectionMode === targetMode) return;
+      const w = Math.max(4, this.container.clientWidth);
+      const h = Math.max(4, this.container.clientHeight);
+      const asp = w / h;
+      const tgt = this.orbit.target.clone();
+      const pos = this.camera.position.clone();
+      const dir = new THREE.Vector3().subVectors(pos, tgt);
+      const dist = Math.max(8, dir.length());
+
+      if (targetMode === 'parallel') {
+        const halfH = Math.max(4, dist * Math.tan((this.perspCamera.fov * Math.PI) / 360));
+        this.orthoHalfH = halfH;
+        this.orthoCamera.left = -halfH * asp;
+        this.orthoCamera.right = halfH * asp;
+        this.orthoCamera.top = halfH;
+        this.orthoCamera.bottom = -halfH;
+        this.orthoCamera.zoom = 1;
+        this.orthoCamera.position.copy(pos);
+        this.orthoCamera.up.copy(this.perspCamera.up);
+        this.orthoCamera.lookAt(tgt);
+        this.orthoCamera.updateProjectionMatrix();
+        this.camera = this.orthoCamera;
+      } else {
+        const curHalfH = this.orthoHalfH / Math.max(0.05, this.orthoCamera.zoom || 1);
+        const nextDist = Math.max(6, Math.min(650, curHalfH / Math.tan((this.perspCamera.fov * Math.PI) / 360)));
+        if (dir.lengthSq() < 1e-6) dir.set(68, 56, 78);
+        dir.setLength(nextDist);
+        this.perspCamera.aspect = asp;
+        this.perspCamera.position.copy(tgt).add(dir);
+        this.perspCamera.up.copy(this.orthoCamera.up);
+        this.perspCamera.lookAt(tgt);
+        this.perspCamera.updateProjectionMatrix();
+        this.camera = this.perspCamera;
+      }
+
+      this.projectionMode = targetMode;
+      this.orbit.object = this.camera;
+      this.orbit.update();
+      this.transform.camera = this.camera;
+      this._needsRender = true;
+      this._updateProjectedLabels();
+    }
+
+    getCameraSnapshot() {
+      return {
+        pos: [
+          Math.round(this.camera.position.x * 100) / 100,
+          Math.round(this.camera.position.y * 100) / 100,
+          Math.round(this.camera.position.z * 100) / 100
+        ],
+        target: [
+          Math.round(this.orbit.target.x * 100) / 100,
+          Math.round(this.orbit.target.y * 100) / 100,
+          Math.round(this.orbit.target.z * 100) / 100
+        ],
+        projection: this.projectionMode,
+        orthoHalfH: this.orthoHalfH,
+        orthoZoom: this.orthoCamera ? this.orthoCamera.zoom : 1
+      };
+    }
+
+    applyCameraSnapshot(snap) {
+      if (!snap || !Array.isArray(snap.pos) || !Array.isArray(snap.target)) return;
+      if (snap.projection) this.setProjectionMode(snap.projection);
+      this.orbit.target.set(snap.target[0], snap.target[1], snap.target[2]);
+      this.camera.position.set(snap.pos[0], snap.pos[1], snap.pos[2]);
+      if (this.projectionMode === 'parallel' && this.orthoCamera) {
+        const w = Math.max(4, this.container.clientWidth);
+        const h = Math.max(4, this.container.clientHeight);
+        const asp = w / h;
+        if (Number.isFinite(Number(snap.orthoHalfH))) this.orthoHalfH = Number(snap.orthoHalfH);
+        this.orthoCamera.left = -this.orthoHalfH * asp;
+        this.orthoCamera.right = this.orthoHalfH * asp;
+        this.orthoCamera.top = this.orthoHalfH;
+        this.orthoCamera.bottom = -this.orthoHalfH;
+        this.orthoCamera.zoom = Math.max(0.1, Number(snap.orthoZoom) || 1);
+        this.orthoCamera.updateProjectionMatrix();
+      }
+      this.camera.lookAt(this.orbit.target);
+      this.orbit.update();
+      this._needsRender = true;
+      this._updateProjectedLabels();
+    }
+
+    _classifyWheelGesture(e, imode) {
+      if (e.ctrlKey) return 'pinch';
+      if (imode === 'trackpad') return 'trackpad';
+      if (imode === 'mouse') return 'mouse';
+      const now = performance.now();
+      const activeTrackpad = this._wheelSession && this._wheelSession.mode === 'trackpad' && (now - this._wheelSession.lastTs) < 340;
+      const absX = Math.abs(e.deltaX || 0);
+      const absY = Math.abs(e.deltaY || 0);
+      const isDiscreteMouse = e.deltaMode !== 0 || (
+        absX === 0 && absY >= 96 && (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0)
+      );
+      if (!activeTrackpad && isDiscreteMouse) {
+        this._wheelSession = { mode: 'mouse', lastTs: now };
+        return 'mouse';
+      }
+      this._wheelSession = { mode: 'trackpad', lastTs: now };
+      return 'trackpad';
     }
 
     _bindEvents() {
@@ -944,37 +1079,68 @@
         this.isTransforming = e.value;
         if (e.value) {
           this.api.pushUndo();
-          const state = this.api.getState();
+          let state = this.api.getState();
           const obj = this.transform.object;
+          const doAltCopy = !!(this._altHeld && obj && obj !== this.circEndProxy && this.api.duplicateForAltCopy);
+
           if (obj && obj !== this.circEndProxy && this._hasMixedSelection(state) && this.api.captureGroupTransformOrigin) {
-            const groupOrigin = this.api.captureGroupTransformOrigin();
+            let groupOrigin = this.api.captureGroupTransformOrigin();
+            let altCopied = false;
+            if (doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'group', skipUndo: true });
+              if (dup && dup.groupOrigin) {
+                groupOrigin = dup.groupOrigin;
+                altCopied = true;
+              }
+            }
             this.transformOrig = groupOrigin ? {
               itemKind: 'group',
               groupOrigin,
-              origPos: obj.position.clone()
+              origPos: obj.position.clone(),
+              altCopied
             } : null;
           } else if (obj && obj.userData.itemKind === 'slab') {
-            const sl = (state.slabs || []).find(s => s.id === obj.userData.itemId);
+            let sl = (state.slabs || []).find(s => s.id === obj.userData.itemId);
+            let altCopied = false;
+            if (sl && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'slab', id: sl.id, skipUndo: true });
+              if (dup && dup.item) { sl = dup.item; altCopied = true; }
+            }
+            const obb = sl ? window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(sl) : null;
             this.transformOrig = sl ? {
               itemKind: 'slab',
               itemId: sl.id,
               origPos: obj.position.clone(),
               origPts: sl.pts.map(p => ({ x: p.x, y: p.y })),
-              origZTop: sl.zTop
+              origOBB: obb,
+              origZTop: sl.zTop,
+              altCopied
             } : null;
           } else if (obj && obj.userData.itemKind === 'canopy') {
-            const cn = (state.canopies || []).find(c => c.id === obj.userData.itemId);
+            let cn = (state.canopies || []).find(c => c.id === obj.userData.itemId);
+            let altCopied = false;
+            if (cn && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'canopy', id: cn.id, skipUndo: true });
+              if (dup && dup.item) { cn = dup.item; altCopied = true; }
+            }
             const info = cn ? window.GROUNDWORK_SITE_TOOLS.computeCanopyElevation(cn) : null;
             this.transformOrig = (cn && info) ? {
               itemKind: 'canopy',
               itemId: cn.id,
               origPos: obj.position.clone(),
               origPts: cn.pts.map(p => ({ x: p.x, y: p.y })),
+              origOBB: info.obb,
               origZEave: info.zEave,
-              origAutoHeight: cn.autoHeight !== false
+              origAutoHeight: cn.autoHeight !== false,
+              altCopied
             } : null;
           } else if (obj && obj.userData.itemKind === 'terrain') {
-            const mod = (state.terrainMods || []).find(m => m.id === obj.userData.itemId);
+            let mod = (state.terrainMods || []).find(m => m.id === obj.userData.itemId);
+            let altCopied = false;
+            if (mod && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'terrain', id: mod.id, skipUndo: true });
+              if (dup && dup.item) { mod = dup.item; altCopied = true; }
+            }
             const siteTools = window.GROUNDWORK_SITE_TOOLS;
             const ew = mod ? siteTools.computeTerrainModEarthwork(mod) : null;
             const obb = mod ? siteTools.getTerrainModOBB(mod) : null;
@@ -994,7 +1160,8 @@
               origPts: mod.pts.map(p => ({ x: p.x, y: p.y })),
               origTargetZ: mod.targetZ,
               origDeltaZ: mod.deltaZ || 0,
-              mode: mod.mode
+              mode: mod.mode,
+              altCopied
             } : null;
           } else if (obj === this.circEndProxy && this.activeCircLiftEnd) {
             const circ = (state.circulations || []).find(c => c.id === this.activeCircLiftEnd.circId);
@@ -1010,7 +1177,12 @@
               autoTerrainZ: circ.autoTerrainZ
             } : null;
           } else if (obj && obj.userData.itemKind === 'tree') {
-            const tr = (state.placedTrees || []).find(t => t.id === obj.userData.itemId);
+            let tr = (state.placedTrees || []).find(t => t.id === obj.userData.itemId);
+            let altCopied = false;
+            if (tr && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'tree', id: tr.id, skipUndo: true });
+              if (dup && dup.item) { tr = dup.item; altCopied = true; }
+            }
             this.transformOrig = tr ? {
               itemKind: 'tree',
               itemId: tr.id,
@@ -1019,10 +1191,16 @@
               origZ: tr.z,
               origPosX: obj.position.x,
               origPosY: obj.position.y,
-              origPosZ: obj.position.z
+              origPosZ: obj.position.z,
+              altCopied
             } : null;
           } else if (obj && obj.userData.itemKind === 'circulation') {
-            const circ = (state.circulations || []).find(c => c.id === obj.userData.itemId);
+            let circ = (state.circulations || []).find(c => c.id === obj.userData.itemId);
+            let altCopied = false;
+            if (circ && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'circulation', id: circ.id, skipUndo: true });
+              if (dup && dup.item) { circ = dup.item; altCopied = true; }
+            }
             this.transformOrig = circ ? {
               itemKind: 'circulation',
               itemId: circ.id,
@@ -1030,13 +1208,24 @@
               origY: circ.y,
               origPosY: obj.position.y,
               origZStart: circ.zStart,
-              origZEnd: circ.zEnd
+              origZEnd: circ.zEnd,
+              altCopied
             } : null;
           } else {
             const primary = obj ? obj.userData.volId : null;
-            const pVol = primary ? this.api.getVolume(primary) : null;
+            let pVol = primary ? this.api.getVolume(primary) : null;
+            let dragIds = state.selectedIds.slice();
+            let altCopied = false;
+            if (pVol && doAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'volume', ids: dragIds, skipUndo: true });
+              if (dup && dup.ids && dup.ids.length) {
+                dragIds = dup.ids;
+                pVol = this.api.getVolume(dup.primaryId);
+                altCopied = true;
+              }
+            }
             const origins = {};
-            for (const id of state.selectedIds) {
+            for (const id of dragIds) {
               const v = this.api.getVolume(id);
               if (v) origins[id] = { x: v.x, y: v.y, zBase: v.zBase };
             }
@@ -1046,12 +1235,22 @@
               origX: pVol.x,
               origY: pVol.y,
               origZBase: pVol.zBase,
-              origins
+              origPos: obj.position.clone(),
+              origins,
+              altCopied
             } : null;
           }
         } else {
+          const wasAltCopied = !!(this.transformOrig && this.transformOrig.altCopied);
           this.transformOrig = null;
           this._clearSnapGuides();
+          if (wasAltCopied) {
+            this._modSig = '';
+            this._circSig = '';
+            this._slabSig = '';
+            this._canopySig = '';
+            this._treeSig = '';
+          }
           this.syncFromState();
         }
       });
@@ -1062,11 +1261,32 @@
         const state = this.api.getState();
         const eng = window.GROUNDWORK_ENGINE;
         const siteTools = window.GROUNDWORK_SITE_TOOLS;
+        const activeAxis = this.transform.axis || 'XYZ';
+        const allowSnap = state.layers.snap !== false;
 
         if (this.transformOrig.itemKind === 'group' && this.api.applyGroupTransform) {
-          const dx = grp.position.x - this.transformOrig.origPos.x;
-          const dy = -(grp.position.z - this.transformOrig.origPos.z);
-          const dz = grp.position.y - this.transformOrig.origPos.y;
+          let dx = grp.position.x - this.transformOrig.origPos.x;
+          let dy = -(grp.position.z - this.transformOrig.origPos.z);
+          let dz = grp.position.y - this.transformOrig.origPos.y;
+          const go = this.transformOrig.groupOrigin;
+          if (allowSnap && go && go.volumes && go.volumes.length) {
+            const v0 = go.volumes[0];
+            const volObj = this.api.getVolume(v0.id);
+            const dims = volObj ? eng.getEffectiveDims(volObj, state.useGross) : { w: 4, d: 4, totalHeight: 3 };
+            const dragSet = new Set([
+              ...go.volumes.map(x => x.id), ...go.terrain.map(x => x.id),
+              ...go.slab.map(x => x.id), ...go.canopy.map(x => x.id), ...go.circulation.map(x => x.id)
+            ]);
+            const snap = this._compute3DSnap({
+              id: v0.id, x: v0.x + dx, y: v0.y + dy, w: dims.w, d: dims.d,
+              rot: v0.rot || 0, zBase: v0.zBase + dz, totalHeight: dims.totalHeight
+            }, dragSet, state, true, activeAxis);
+            dx += snap.dxSnap;
+            dy += snap.dySnap;
+            if (activeAxis.includes('Y')) dz = snap.snappedZBase - v0.zBase;
+          } else {
+            this._clearSnapGuides();
+          }
           this.api.applyGroupTransform(this.transformOrig.groupOrigin, dx, dy, 0, dz, {
             silentUndo: true,
             skip3DTransformSync: true,
@@ -1077,9 +1297,22 @@
         }
 
         if (this.transformOrig.itemKind === 'slab') {
-          const dx = grp.position.x - this.transformOrig.origPos.x;
-          const dy = -(grp.position.z - this.transformOrig.origPos.z);
-          const dz = grp.position.y - this.transformOrig.origPos.y;
+          let dx = grp.position.x - this.transformOrig.origPos.x;
+          let dy = -(grp.position.z - this.transformOrig.origPos.z);
+          let dz = grp.position.y - this.transformOrig.origPos.y;
+          if (allowSnap && this.transformOrig.origOBB) {
+            const obb = this.transformOrig.origOBB;
+            const snap = this._compute3DSnap({
+              id: this.transformOrig.itemId, x: obb.cx + dx, y: obb.cy + dy,
+              w: obb.w, d: obb.d, rot: obb.rot || 0, zBase: this.transformOrig.origZTop + dz, totalHeight: 0.35
+            }, new Set([this.transformOrig.itemId]), state, true, activeAxis);
+            dx += snap.dxSnap;
+            dy += snap.dySnap;
+            if (activeAxis.includes('Y')) dz = snap.snappedZBase - this.transformOrig.origZTop;
+            grp.position.set(this.transformOrig.origPos.x + dx, this.transformOrig.origPos.y + dz, this.transformOrig.origPos.z - dy);
+          } else {
+            this._clearSnapGuides();
+          }
           const pts = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
           this.api.updateSlab(this.transformOrig.itemId, {
             pts,
@@ -1089,9 +1322,22 @@
         }
 
         if (this.transformOrig.itemKind === 'canopy') {
-          const dx = grp.position.x - this.transformOrig.origPos.x;
-          const dy = -(grp.position.z - this.transformOrig.origPos.z);
-          const dz = grp.position.y - this.transformOrig.origPos.y;
+          let dx = grp.position.x - this.transformOrig.origPos.x;
+          let dy = -(grp.position.z - this.transformOrig.origPos.z);
+          let dz = grp.position.y - this.transformOrig.origPos.y;
+          if (allowSnap && this.transformOrig.origOBB) {
+            const obb = this.transformOrig.origOBB;
+            const snap = this._compute3DSnap({
+              id: this.transformOrig.itemId, x: obb.cx + dx, y: obb.cy + dy,
+              w: obb.w, d: obb.d, rot: obb.rot || 0, zBase: this.transformOrig.origZEave + dz, totalHeight: 0.4
+            }, new Set([this.transformOrig.itemId]), state, true, activeAxis);
+            dx += snap.dxSnap;
+            dy += snap.dySnap;
+            if (activeAxis.includes('Y')) dz = snap.snappedZBase - this.transformOrig.origZEave;
+            grp.position.set(this.transformOrig.origPos.x + dx, this.transformOrig.origPos.y + dz, this.transformOrig.origPos.z - dy);
+          } else {
+            this._clearSnapGuides();
+          }
           const pts = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
           const patch = { pts };
           if (Math.abs(dz) > 0.02 || !this.transformOrig.origAutoHeight) {
@@ -1115,8 +1361,8 @@
         if (this.transformOrig.itemKind === 'circ-end-lift') {
           const dy = grp.position.y - this.transformOrig.origProxyY;
           let newZ = this.transformOrig.origZ + dy;
-          if (state.layers.snap !== false && !this._altHeld) {
-            const tolZ = 0.45;
+          if (allowSnap) {
+            const tolZ = 0.55;
             let bestZ = null;
             let bestErr = tolZ;
             const tryTarget = (tz, xRef, yRef) => {
@@ -1134,6 +1380,10 @@
               const st = siteTools.getPolygonStats(m.pts);
               const pz = m.mode === 'offset' ? st.avgOrigZ + (m.deltaZ || 0) : m.targetZ;
               tryTarget(pz, st.cx, st.cy);
+            }
+            for (const sl of (state.slabs || [])) {
+              const st = siteTools.getPolygonStats(sl.pts);
+              tryTarget(sl.zTop, st.cx, st.cy);
             }
             this._clearSnapGuides();
             if (bestZ) {
@@ -1165,7 +1415,7 @@
           const rawCy = this.transformOrig.origCy + dy;
           let newPadZ = this.transformOrig.origPadZ + dz;
 
-          if (state.layers.snap !== false && !this._altHeld) {
+          if (allowSnap) {
             const shiftedTmp = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
             const avgTmp = siteTools.getPolygonStats(shiftedTmp).avgOrigZ;
             const snap = this._compute3DSnap({
@@ -1177,7 +1427,7 @@
               rot: this.transformOrig.origRot,
               zBase: newPadZ,
               groundRefZ: avgTmp
-            }, new Set([this.transformOrig.itemId]), state, true);
+            }, new Set([this.transformOrig.itemId]), state, true, activeAxis);
             dx += snap.dxSnap;
             dy += snap.dySnap;
             newPadZ = snap.snappedZBase;
@@ -1209,7 +1459,7 @@
           let dy = wp.y - this.transformOrig.origY;
           const dz = grp.position.y - this.transformOrig.origPosY;
           const circ = (state.circulations || []).find(c => c.id === this.transformOrig.itemId);
-          if (circ && state.layers.snap !== false && !this._altHeld) {
+          if (circ && allowSnap) {
             const snap = this._compute3DSnap({
               id: circ.id,
               x: this.transformOrig.origX + dx,
@@ -1218,7 +1468,7 @@
               d: circ.width,
               rot: circ.rot || 0,
               zBase: grp.position.y + this.zDatum
-            }, new Set([circ.id]), state, false);
+            }, new Set([circ.id]), state, false, activeAxis);
             dx += snap.dxSnap;
             dy += snap.dySnap;
             grp.position.x = this.transformOrig.origX + dx;
@@ -1243,7 +1493,7 @@
         let ny = worldPos.y;
         let newZBase = worldPos.z - dims.totalHeight * 0.5;
 
-        if (state.layers.snap !== false && !this._altHeld) {
+        if (allowSnap) {
           const dragIds = new Set(Object.keys(this.transformOrig.origins));
           const snap = this._compute3DSnap({
             id: vol.id,
@@ -1252,8 +1502,9 @@
             w: dims.w,
             d: dims.d,
             rot: vol.rot || 0,
-            zBase: newZBase
-          }, dragIds, state, true);
+            zBase: newZBase,
+            totalHeight: dims.totalHeight
+          }, dragIds, state, true, activeAxis);
           nx += snap.dxSnap;
           ny += snap.dySnap;
           newZBase = snap.snappedZBase;
@@ -1304,10 +1555,15 @@
       };
 
       const applyPanPixels = (dxPx, dyPx) => {
-        const dist = Math.max(6, this.camera.position.distanceTo(this.orbit.target));
         const h = Math.max(100, dom.clientHeight || 500);
-        const fovRad = (this.camera.fov * Math.PI) / 180;
-        const worldPerPx = (2 * dist * Math.tan(fovRad * 0.5)) / h;
+        let worldPerPx;
+        if (this.projectionMode === 'parallel' && this.orthoCamera) {
+          worldPerPx = (2 * this.orthoHalfH / Math.max(0.05, this.orthoCamera.zoom || 1)) / h;
+        } else {
+          const dist = Math.max(6, this.camera.position.distanceTo(this.orbit.target));
+          const fovRad = (this.perspCamera.fov * Math.PI) / 180;
+          worldPerPx = (2 * dist * Math.tan(fovRad * 0.5)) / h;
+        }
         const rightVec = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
         const upVec = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
         const shift = new THREE.Vector3()
@@ -1320,6 +1576,12 @@
       };
 
       const applyDollyZoom = (scaleFactor) => {
+        if (this.projectionMode === 'parallel' && this.orthoCamera) {
+          this.orthoCamera.zoom = Math.max(0.12, Math.min(24, (this.orthoCamera.zoom || 1) / Math.max(0.2, scaleFactor)));
+          this.orthoCamera.updateProjectionMatrix();
+          this._needsRender = true;
+          return;
+        }
         const offset = new THREE.Vector3().subVectors(this.camera.position, this.orbit.target);
         const curLen = offset.length();
         const nextLen = Math.max(4, Math.min(680, curLen * scaleFactor));
@@ -1329,24 +1591,20 @@
         this._needsRender = true;
       };
 
-      // Capture-phase Touchpad / Trackpad gesture handler: Pinch zooms, 2-finger swipes orbit (Shift+swipe pans)
+      // Capture-phase Touchpad / Trackpad gesture handler with session lock
       dom.addEventListener('wheel', (e) => {
-        if (this.isTransforming) return;
+        if (this.isTransforming || this._isoDrag) return;
         const state = this.api.getState();
         const imode = (state && state.inputMode) || 'auto';
-        if (e.ctrlKey) {
+        const gesture = this._classifyWheelGesture(e, imode);
+        if (gesture === 'pinch') {
           e.preventDefault();
           e.stopPropagation();
           const dy = Math.max(-90, Math.min(90, e.deltaY));
           applyDollyZoom(Math.exp(dy * 0.0085));
           return;
         }
-        const isTrackpad = imode === 'trackpad' || (
-          imode === 'auto' &&
-          e.deltaMode === 0 &&
-          (Math.abs(e.deltaX) > 0 || (Math.abs(e.deltaY) > 0 && Math.abs(e.deltaY) < 48))
-        );
-        if (isTrackpad) {
+        if (gesture === 'trackpad') {
           e.preventDefault();
           e.stopPropagation();
           if (e.shiftKey) {
@@ -1400,11 +1658,25 @@
         }
       }, { capture: true });
 
-      // Capture-phase: RMB/Alt+LMB Revit-style pivot orbit, Space+LMB/Shift+RMB pan, & LMB Rhino Select/Box
+      // Capture-phase: Isolated Edit 3D handles -> RMB/Alt+LMB pivot orbit -> Space+LMB pan -> LMB Select/Box
       dom.addEventListener('pointerdown', (e) => {
         const state = this.api.getState();
+        // 0. Direct 3D Isolated Edit Handles (Stretch, Rotate, Lift, Vertex)
+        if (e.button === 0 && this.isolatedEdit && this.isoHandleMeshes.length > 0) {
+          const rect = dom.getBoundingClientRect();
+          this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+          const hHits = this.raycaster.intersectObjects(this.isoHandleMeshes, false);
+          if (hHits.length > 0) {
+            e.stopPropagation();
+            this._beginIsoHandleDrag(hHits[0].object, e);
+            return;
+          }
+        }
         if (
           !this.isTransforming &&
+          !this._isoDrag &&
           !this.transform.axis &&
           ((e.button === 0 && this._spaceHeld) || (e.button === 2 && e.shiftKey))
         ) {
@@ -1456,6 +1728,11 @@
       }, { capture: true });
 
       dom.addEventListener('pointermove', (e) => {
+        if (this._isoDrag) {
+          e.stopPropagation();
+          this._updateIsoHandleDrag(e);
+          return;
+        }
         if (this._panDrag) {
           e.stopPropagation();
           applyPanPixels(e.clientX - this._panDrag.lastX, e.clientY - this._panDrag.lastY);
@@ -1511,6 +1788,14 @@
       }, { capture: true });
 
       dom.addEventListener('pointerup', (e) => {
+        if (this._isoDrag) {
+          this._isoDrag = null;
+          this.orbit.enabled = true;
+          this._clearSnapGuides();
+          this.syncFromState();
+          e.stopPropagation();
+          return;
+        }
         if (this._panDrag) {
           this._panDrag = null;
           this.orbit.enabled = true;
@@ -1535,6 +1820,38 @@
           this._apply3DBoxSelect(drag);
         }
       }, { capture: true });
+
+      // Double-click in 3D -> enter Isolated Focused Edit mode (stretch, rotate, lift directly in 3D!)
+      dom.addEventListener('dblclick', (e) => {
+        const state = this.api.getState();
+        if (state.tool !== 'select') return;
+        const rect = dom.getBoundingClientRect();
+        this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+
+        const meshes = [];
+        for (const grp of this.volumeGroups.values()) {
+          if (grp.userData.pickMeshes) meshes.push(...grp.userData.pickMeshes);
+          else if (grp.userData.boxMesh) meshes.push(grp.userData.boxMesh);
+        }
+        if (this.slabPickers.length) meshes.push(...this.slabPickers);
+        if (this.canopyPickers.length) meshes.push(...this.canopyPickers);
+        if (this.terrainModPickers.length) meshes.push(...this.terrainModPickers);
+        if (this.circPickers.length) meshes.push(...this.circPickers);
+
+        const hits = this.raycaster.intersectObjects(meshes, false);
+        if (hits.length > 0) {
+          const obj = hits[0].object;
+          if (obj.userData.volId) {
+            this.enterIsolatedEdit('volume', obj.userData.volId);
+          } else if (['terrain', 'slab', 'canopy', 'circulation'].includes(obj.userData.itemKind)) {
+            this.enterIsolatedEdit(obj.userData.itemKind, obj.userData.itemId);
+          }
+        } else if (this.isolatedEdit) {
+          this.exitIsolatedEdit();
+        }
+      });
 
       dom.addEventListener('pointerdown', (e) => {
         this.pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
@@ -1656,14 +1973,25 @@
       const w = this.container.clientWidth;
       const h = this.container.clientHeight;
       if (w < 4 || h < 4) return;
-      this.camera.aspect = w / h;
-      this.camera.updateProjectionMatrix();
+      const asp = w / h;
+      this.perspCamera.aspect = asp;
+      this.perspCamera.updateProjectionMatrix();
+      if (this.orthoCamera) {
+        this.orthoCamera.left = -this.orthoHalfH * asp;
+        this.orthoCamera.right = this.orthoHalfH * asp;
+        this.orthoCamera.top = this.orthoHalfH;
+        this.orthoCamera.bottom = -this.orthoHalfH;
+        this.orthoCamera.updateProjectionMatrix();
+      }
       this.renderer.setSize(w, h);
       this._needsRender = true;
     }
 
     syncFromState(opts = {}) {
       const state = this.api.getState();
+      if (state.view3dProjection && state.view3dProjection !== this.projectionMode) {
+        this.setProjectionMode(state.view3dProjection);
+      }
       const eng = window.GROUNDWORK_ENGINE;
       const prog = window.GROUNDWORK_PROGRAM;
       const isDark = state.theme === 'dark';
@@ -1926,8 +2254,9 @@
       // 5. Rebuild 3D Dimensions
       this._rebuildDimensions();
 
-      // 6. Sync clean HTML 3D labels (Name + Area ONLY, NO keywords)
+      // 6. Sync clean HTML 3D labels (Name + Area ONLY, NO keywords) + Isolated Focused Edit ghosting & handles
       this._syncLabelElements(state);
+      this._applyIsolationVisuals(state, isDark);
       this._needsRender = true;
     }
 
@@ -2463,12 +2792,19 @@
       }
     }
 
-    _compute3DSnap(item, dragIds, state, snapZ) {
+    _compute3DSnap(item, dragIds, state, snapZ, activeAxis = 'XYZ') {
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
-      const xyTol = 0.75;
-      const zTol = 0.45;
+      // Camera-distance adaptive tolerances so 3D snapping catches reliably both up close and zoomed out
+      const camDist = this.projectionMode === 'parallel'
+        ? (this.orthoHalfH / Math.max(0.05, this.orthoCamera.zoom || 1)) * 2.2
+        : Math.max(8, this.camera.position.distanceTo(this.orbit.target));
+      const xyTol = Math.max(0.85, Math.min(2.2, camDist * 0.014));
+      const zTol = Math.max(0.50, Math.min(1.15, camDist * 0.008));
       const isDark = state.theme === 'dark';
+      const axStr = String(activeAxis || 'XYZ').toUpperCase();
+      const snapXY = axStr === 'XYZ' || axStr.includes('X') || axStr.includes('Z');
+      const allowZ = !!snapZ && (axStr === 'XYZ' || axStr.includes('Y'));
 
       const targets = [];
       for (const v of state.volumes) {
@@ -2499,37 +2835,47 @@
           targets.push({ id: sl.id, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot, zBase: sl.zTop - (sl.thickness || 0.35), zTop: sl.zTop });
         }
       }
+      for (const cn of (state.canopies || [])) {
+        if (dragIds.has(cn.id)) continue;
+        if (cn.pts && cn.pts.length >= 3) {
+          const info = siteTools.computeCanopyElevation(cn);
+          const obb = info.obb;
+          targets.push({ id: cn.id, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot, zBase: info.zEave, zTop: info.zPeak });
+        }
+      }
 
       let bestU = null;
       let bestV = null;
-      for (const B of targets) {
-        const rotB = B.rot || 0;
-        const cB = Math.cos(rotB), sB = Math.sin(rotB);
-        const rx = (item.x - B.x) * cB + (item.y - B.y) * sB;
-        const ry = -(item.x - B.x) * sB + (item.y - B.y) * cB;
-        const rel = (item.rot || 0) - rotB;
-        const ca = Math.abs(Math.cos(rel)), sa = Math.abs(Math.sin(rel));
-        const hAx = (item.w * ca + item.d * sa) * 0.5;
-        const hAy = (item.w * sa + item.d * ca) * 0.5;
-        const hBx = B.w * 0.5, hBy = B.d * 0.5;
-        if (Math.abs(rx) > hAx + hBx + 24 || Math.abs(ry) > hAy + hBy + 24) continue;
+      if (snapXY) {
+        for (const B of targets) {
+          const rotB = B.rot || 0;
+          const cB = Math.cos(rotB), sB = Math.sin(rotB);
+          const rx = (item.x - B.x) * cB + (item.y - B.y) * sB;
+          const ry = -(item.x - B.x) * sB + (item.y - B.y) * cB;
+          const rel = (item.rot || 0) - rotB;
+          const ca = Math.abs(Math.cos(rel)), sa = Math.abs(Math.sin(rel));
+          const hAx = (item.w * ca + item.d * sa) * 0.5;
+          const hAy = (item.w * sa + item.d * ca) * 0.5;
+          const hBx = B.w * 0.5, hBy = B.d * 0.5;
+          if (Math.abs(rx) > hAx + hBx + 28 || Math.abs(ry) > hAy + hBy + 28) continue;
 
-        const nearY = Math.abs(ry) <= hAy + hBy + xyTol;
-        const nearX = Math.abs(rx) <= hAx + hBx + xyTol;
-        const uCands = [0, -hBx + hAx, hBx - hAx];
-        if (nearY) uCands.push(-(hBx + hAx), hBx + hAx);
-        for (const uc of uCands) {
-          const err = Math.abs(rx - uc);
-          if (err < xyTol && (!bestU || err < bestU.err)) {
-            bestU = { err, B, cB, sB, targetRx: uc, hBx, hBy, hAx, hAy };
+          const nearY = Math.abs(ry) <= hAy + hBy + xyTol * 1.6;
+          const nearX = Math.abs(rx) <= hAx + hBx + xyTol * 1.6;
+          const uCands = [0, -hBx + hAx, hBx - hAx];
+          if (nearY) uCands.push(-(hBx + hAx), hBx + hAx);
+          for (const uc of uCands) {
+            const err = Math.abs(rx - uc);
+            if (err < xyTol && (!bestU || err < bestU.err)) {
+              bestU = { err, B, cB, sB, targetRx: uc, hBx, hBy, hAx, hAy };
+            }
           }
-        }
-        const vCands = [0, -hBy + hAy, hBy - hAy];
-        if (nearX) vCands.push(-(hBy + hAy), hBy + hAy);
-        for (const vc of vCands) {
-          const err = Math.abs(ry - vc);
-          if (err < xyTol && (!bestV || err < bestV.err)) {
-            bestV = { err, B, cB, sB, targetRy: vc, hBx, hBy, hAx, hAy };
+          const vCands = [0, -hBy + hAy, hBy - hAy];
+          if (nearX) vCands.push(-(hBy + hAy), hBy + hAy);
+          for (const vc of vCands) {
+            const err = Math.abs(ry - vc);
+            if (err < xyTol && (!bestV || err < bestV.err)) {
+              bestV = { err, B, cB, sB, targetRy: vc, hBx, hBy, hAx, hAy };
+            }
           }
         }
       }
@@ -2558,23 +2904,44 @@
         snapY += sh * bestV.cB;
       }
 
+      // If single-axis drag (X only or Z only), keep non-dragged axis pinned cleanly!
+      if (axStr === 'X') snapY = item.y;
+      else if (axStr === 'Z') snapX = item.x;
+
       let snappedZBase = item.zBase;
       let bestZLine = null;
-      if (snapZ) {
+      if (allowZ) {
         let bestZErr = zTol;
-        const gz = item.groundRefZ !== undefined ? item.groundRefZ : eng.getGroundZ(snapX, snapY);
-        if (Math.abs(item.zBase - gz) < bestZErr) {
-          bestZErr = Math.abs(item.zBase - gz);
-          snappedZBase = Math.round(gz * 100) / 100;
+        const supZ = item.groundRefZ !== undefined
+          ? item.groundRefZ
+          : (eng.getSupportSurfaceZ ? eng.getSupportSurfaceZ(snapX, snapY, { maxZ: item.zBase + zTol }) : eng.getGroundZ(snapX, snapY));
+        if (Math.abs(item.zBase - supZ) < bestZErr) {
+          bestZErr = Math.abs(item.zBase - supZ);
+          snappedZBase = Math.round(supZ * 100) / 100;
           bestZLine = { x: snapX, y: snapY, z: snappedZBase };
         }
+        const itemH = Number(item.totalHeight) || 0;
         for (const B of targets) {
-          for (const tz of [B.zBase, B.zTop]) {
-            const err = Math.abs(item.zBase - tz);
+          // Prioritize nearby targets (within 32m) so faraway masses don't randomly hijack Z
+          const distXY = Math.hypot(snapX - B.x, snapY - B.y);
+          const reach = (Math.max(item.w || 4, item.d || 4) + Math.max(B.w || 4, B.d || 4)) * 0.5 + 26;
+          if (distXY > reach) continue;
+          const zCandidates = [
+            { cur: item.zBase, target: B.zBase, outZBase: B.zBase },
+            { cur: item.zBase, target: B.zTop, outZBase: B.zTop }
+          ];
+          if (itemH > 0.2) {
+            zCandidates.push(
+              { cur: item.zBase + itemH, target: B.zTop, outZBase: B.zTop - itemH },
+              { cur: item.zBase + itemH, target: B.zBase, outZBase: B.zBase - itemH }
+            );
+          }
+          for (const zc of zCandidates) {
+            const err = Math.abs(zc.cur - zc.target);
             if (err < bestZErr) {
               bestZErr = err;
-              snappedZBase = Math.round(tz * 100) / 100;
-              bestZLine = { x: B.x, y: B.y, z: snappedZBase };
+              snappedZBase = Math.round(zc.outZBase * 100) / 100;
+              bestZLine = { x: B.x, y: B.y, z: zc.target };
             }
           }
         }
@@ -2584,29 +2951,26 @@
       this._clearSnapGuides();
       const guideCol = isDark ? 0xe07b5f : 0xb85d43;
       const mat = new THREE.LineBasicMaterial({ color: guideCol });
-      const gy = snappedZBase - this.zDatum + 0.12;
       if (bestU) {
         const pts = [
-          this.toThree(snapX - (-bestU.sB) * 14, snapY - bestU.cB * 14, snappedZBase + 0.15),
-          this.toThree(snapX + (-bestU.sB) * 14, snapY + bestU.cB * 14, snappedZBase + 0.15)
+          this.toThree(snapX - (-bestU.sB) * 16, snapY - bestU.cB * 16, snappedZBase + 0.18),
+          this.toThree(snapX + (-bestU.sB) * 16, snapY + bestU.cB * 16, snappedZBase + 0.18)
         ];
         this.snapGuideGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
       }
       if (bestV) {
         const pts = [
-          this.toThree(snapX - bestV.cB * 14, snapY - bestV.sB * 14, snappedZBase + 0.15),
-          this.toThree(snapX + bestV.cB * 14, snapY + bestV.sB * 14, snappedZBase + 0.15)
+          this.toThree(snapX - bestV.cB * 16, snapY - bestV.sB * 16, snappedZBase + 0.18),
+          this.toThree(snapX + bestV.cB * 16, snapY + bestV.sB * 16, snappedZBase + 0.18)
         ];
         this.snapGuideGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
       }
       if (bestZLine) {
         const pts = [
-          this.toThree(snapX, snapY, snappedZBase),
-          this.toThree(bestZLine.x, bestZLine.y, snappedZBase),
-          new THREE.Vector3(snapX, gy + 12, -snapY),
-          new THREE.Vector3(snapX, gy - 4, -snapY)
+          this.toThree(snapX, snapY, bestZLine.z),
+          this.toThree(bestZLine.x, bestZLine.y, bestZLine.z)
         ];
-        this.snapGuideGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts.slice(0, 2)), mat));
+        this.snapGuideGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
       }
 
       return { dxSnap: snapX - item.x, dySnap: snapY - item.y, snappedZBase, hadSnap: !!(bestU || bestV || bestZLine) };
@@ -4029,6 +4393,588 @@
       }
       this._lastTreeTargets = targetMap;
       return targetMap;
+    }
+
+    // ==================== DOUBLE-CLICK ISOLATED FOCUSED 3D EDIT MODE ====================
+    enterIsolatedEdit(kind, id) {
+      if (!kind || !id) return false;
+      const state = this.api.getState();
+      if (kind === 'volume') {
+        const v = this.api.getVolume(id);
+        if (!v) return false;
+        this.api.selectVolume(id, false);
+      } else {
+        this.api.selectItem(kind, id, false);
+      }
+      this.isolatedEdit = { kind, id };
+      const banner = document.getElementById('vp3dIsoBanner');
+      const titleEl = document.getElementById('vp3dIsoTitle');
+      if (banner) banner.style.display = 'inline-flex';
+      if (titleEl) {
+        let lbl = `${kind} ${id}`;
+        if (kind === 'volume') {
+          const v = this.api.getVolume(id);
+          if (v) lbl = `${v.ref || v.id} ${v.short || v.name}`;
+        } else if (kind === 'terrain') {
+          const m = (state.terrainMods || []).find(x => x.id === id);
+          if (m) lbl = m.name || 'Terrain Pad';
+        } else if (kind === 'slab') {
+          const s = (state.slabs || []).find(x => x.id === id);
+          if (s) lbl = s.name || 'Slab';
+        } else if (kind === 'canopy') {
+          const c = (state.canopies || []).find(x => x.id === id);
+          if (c) lbl = c.name || 'Canopy';
+        } else if (kind === 'circulation') {
+          const c = (state.circulations || []).find(x => x.id === id);
+          if (c) lbl = c.name || c.kind;
+        }
+        titleEl.textContent = `Focused Edit: ${lbl}`;
+      }
+      this.syncFromState();
+      this.focusSelection({ fitDistance: true });
+      return true;
+    }
+
+    exitIsolatedEdit() {
+      if (!this.isolatedEdit) return;
+      this.isolatedEdit = null;
+      this._isoDrag = null;
+      this._disposeGroup(this.isoHandleGroup);
+      this.isoHandleMeshes = [];
+      const banner = document.getElementById('vp3dIsoBanner');
+      if (banner) banner.style.display = 'none';
+      // Force restore all normal material opacities
+      for (const grp of this.volumeGroups.values()) grp.userData.sig = '';
+      this._modSig = '';
+      this._circSig = '';
+      this._slabSig = '';
+      this._canopySig = '';
+      this._treeSig = '';
+      if (this.bldgMat) {
+        this.bldgMat.transparent = false;
+        this.bldgMat.opacity = 1.0;
+        this.bldgMat.needsUpdate = true;
+      }
+      if (this.treeCrownMat) {
+        this.treeCrownMat.opacity = 0.48;
+        this.treeCrownMat.needsUpdate = true;
+      }
+      this.syncFromState();
+    }
+
+    _applyIsolationVisuals(state, isDark) {
+      const iso = this.isolatedEdit;
+      if (!iso) {
+        if (this.isoHandleGroup.children.length) {
+          this._disposeGroup(this.isoHandleGroup);
+          this.isoHandleMeshes = [];
+        }
+        return;
+      }
+      // Verify target still exists
+      const exists = (iso.kind === 'volume' && !!this.api.getVolume(iso.id)) ||
+        (iso.kind === 'terrain' && (state.terrainMods || []).some(m => m.id === iso.id)) ||
+        (iso.kind === 'slab' && (state.slabs || []).some(s => s.id === iso.id)) ||
+        (iso.kind === 'canopy' && (state.canopies || []).some(c => c.id === iso.id)) ||
+        (iso.kind === 'circulation' && (state.circulations || []).some(c => c.id === iso.id));
+      if (!exists) {
+        this.exitIsolatedEdit();
+        return;
+      }
+
+      const ghostGroup = (grp, isFocused) => {
+        if (!grp) return;
+        grp.traverse(obj => {
+          if (!obj.material) return;
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            if (isFocused) {
+              if (obj.isMesh) {
+                m.transparent = false;
+                m.opacity = 1.0;
+                m.depthWrite = true;
+              }
+            } else {
+              m.transparent = true;
+              m.opacity = obj.isLine ? 0.28 : 0.24;
+              m.depthWrite = false;
+            }
+            m.needsUpdate = true;
+          }
+        });
+      };
+
+      for (const [id, grp] of this.volumeGroups.entries()) {
+        ghostGroup(grp, iso.kind === 'volume' && id === iso.id);
+      }
+      for (const [id, grp] of this.terrainModGroups.entries()) {
+        ghostGroup(grp, iso.kind === 'terrain' && id === iso.id);
+      }
+      for (const [id, grp] of this.slabGroups.entries()) {
+        ghostGroup(grp, iso.kind === 'slab' && id === iso.id);
+      }
+      for (const [id, grp] of this.canopyGroups.entries()) {
+        ghostGroup(grp, iso.kind === 'canopy' && id === iso.id);
+      }
+      for (const [id, grp] of this.circGroups.entries()) {
+        ghostGroup(grp, iso.kind === 'circulation' && id === iso.id);
+      }
+      for (const grp of this.placedTreeGroups.values()) {
+        ghostGroup(grp, false);
+      }
+      if (this.bldgMat) {
+        this.bldgMat.transparent = true;
+        this.bldgMat.opacity = 0.22;
+        this.bldgMat.needsUpdate = true;
+      }
+      if (this.treeCrownMat) {
+        this.treeCrownMat.opacity = 0.16;
+        this.treeCrownMat.needsUpdate = true;
+      }
+
+      this._rebuildIsoHandles(state, isDark);
+    }
+
+    _rebuildIsoHandles(state, isDark) {
+      this._disposeGroup(this.isoHandleGroup);
+      this.isoHandleMeshes = [];
+      const iso = this.isolatedEdit;
+      if (!iso) return;
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+      const edgeMat = new THREE.MeshBasicMaterial({ color: 0xd96b43, depthTest: false });
+      const cornerMat = new THREE.MeshBasicMaterial({ color: isDark ? 0xf2eee6 : 0x22201d, depthTest: false });
+      const rotMat = new THREE.MeshBasicMaterial({ color: 0x2f7a56, depthTest: false });
+      const liftMat = new THREE.MeshBasicMaterial({ color: 0x3a7ca5, depthTest: false });
+      const ringMat = new THREE.LineBasicMaterial({ color: 0x2f7a56, transparent: true, opacity: 0.78, depthTest: false });
+
+      const addHandle = (geom, mat, pos3, rotY, userData) => {
+        const mesh = new THREE.Mesh(geom, mat);
+        mesh.position.copy(pos3);
+        mesh.rotation.y = rotY || 0;
+        mesh.renderOrder = 25;
+        mesh.userData = userData;
+        this.isoHandleGroup.add(mesh);
+        this.isoHandleMeshes.push(mesh);
+        return mesh;
+      };
+
+      const addRotRing = (cx, cy, zWorld, rad) => {
+        const pts = [];
+        for (let i = 0; i <= 48; i++) {
+          const a = (i / 48) * Math.PI * 2;
+          pts.push(this.toThree(cx + Math.cos(a) * rad, cy + Math.sin(a) * rad, zWorld));
+        }
+        const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), ringMat);
+        ln.renderOrder = 24;
+        this.isoHandleGroup.add(ln);
+      };
+
+      if (iso.kind === 'volume') {
+        const vol = this.api.getVolume(iso.id);
+        if (!vol) return;
+        const dims = eng.getEffectiveDims(vol, state.useGross);
+        const hw = dims.w * 0.5, hd = dims.d * 0.5;
+        const c = Math.cos(vol.rot || 0), s = Math.sin(vol.rot || 0);
+        const toW = (u, v, zW) => this.toThree(vol.x + u * c - v * s, vol.y + u * s + v * c, zW);
+        const zMid = vol.zBase + dims.totalHeight * 0.5;
+        const tabSz = Math.max(0.45, Math.min(0.95, Math.min(dims.w, dims.d) * 0.12));
+
+        // 4 Edge stretch tabs (e, w, n, s) + 4 Corner cubes (ne, nw, se, sw)
+        const edgeSpecs = [
+          { h: 'e', u: hw, v: 0, sx: tabSz * 0.7, sz: tabSz * 1.4 },
+          { h: 'w', u: -hw, v: 0, sx: tabSz * 0.7, sz: tabSz * 1.4 },
+          { h: 'n', u: 0, v: hd, sx: tabSz * 1.4, sz: tabSz * 0.7 },
+          { h: 's', u: 0, v: -hd, sx: tabSz * 1.4, sz: tabSz * 0.7 }
+        ];
+        for (const es of edgeSpecs) {
+          addHandle(new THREE.BoxGeometry(es.sx, tabSz * 0.85, es.sz), edgeMat, toW(es.u, es.v, zMid), vol.rot || 0, {
+            isoKind: 'volume', isoId: vol.id, handle: es.h, planeZ: zMid
+          });
+        }
+        for (const cs of [{ h: 'ne', u: hw, v: hd }, { h: 'nw', u: -hw, v: hd }, { h: 'se', u: hw, v: -hd }, { h: 'sw', u: -hw, v: -hd }]) {
+          addHandle(new THREE.BoxGeometry(tabSz * 0.85, tabSz * 0.85, tabSz * 0.85), cornerMat, toW(cs.u, cs.v, zMid), vol.rot || 0, {
+            isoKind: 'volume', isoId: vol.id, handle: cs.h, planeZ: zMid
+          });
+        }
+        // Top Height stretch handle
+        const roofRise = eng.getRoofApexRise(dims, eng.getRoofSpec(vol));
+        const zTop = vol.zBase + dims.totalHeight + roofRise + 0.85;
+        addHandle(new THREE.ConeGeometry(tabSz * 0.65, tabSz * 1.35, 12), liftMat, toW(0, 0, zTop), 0, {
+          isoKind: 'volume', isoId: vol.id, handle: 'top-h', planeZ: zTop
+        });
+        // Rotate Ring + Knob
+        const rotR = Math.hypot(hw, hd) + 1.8;
+        addRotRing(vol.x, vol.y, vol.zBase + 0.15, rotR);
+        addHandle(new THREE.SphereGeometry(tabSz * 0.62, 12, 10), rotMat, toW(0, rotR, vol.zBase + 0.15), 0, {
+          isoKind: 'volume', isoId: vol.id, handle: 'rot', planeZ: vol.zBase + 0.15
+        });
+        return;
+      }
+
+      if (iso.kind === 'terrain' || iso.kind === 'slab' || iso.kind === 'canopy') {
+        const list = iso.kind === 'terrain' ? (state.terrainMods || []) : (iso.kind === 'slab' ? (state.slabs || []) : (state.canopies || []));
+        const item = list.find(x => x.id === iso.id);
+        if (!item || !item.pts || item.pts.length < 3) return;
+        const obb = siteTools.getTerrainModOBB(item);
+        const zPlane = iso.kind === 'slab'
+          ? item.zTop
+          : (iso.kind === 'canopy'
+            ? siteTools.computeCanopyElevation(item).zEave
+            : (item.mode === 'offset' ? siteTools.getPolygonStats(item.pts).avgOrigZ + (item.deltaZ || 0) : item.targetZ));
+        const n = item.pts.length;
+        for (let i = 0; i < n; i++) {
+          const p = item.pts[i];
+          const q = item.pts[(i + 1) % n];
+          addHandle(new THREE.BoxGeometry(0.65, 0.65, 0.65), cornerMat, this.toThree(p.x, p.y, zPlane + 0.2), 0, {
+            isoKind: iso.kind, isoId: item.id, handle: 'vertex', idx: i, planeZ: zPlane
+          });
+          const mx = (p.x + q.x) * 0.5, my = (p.y + q.y) * 0.5;
+          addHandle(new THREE.BoxGeometry(0.55, 0.55, 0.55), edgeMat, this.toThree(mx, my, zPlane + 0.2), obb.rot || 0, {
+            isoKind: iso.kind, isoId: item.id, handle: 'edge', aIdx: i, bIdx: (i + 1) % n, planeZ: zPlane
+          });
+        }
+        // Vertical Z handle + Rotate ring/knob
+        addHandle(new THREE.ConeGeometry(0.5, 1.1, 12), liftMat, this.toThree(obb.cx, obb.cy, zPlane + 1.4), 0, {
+          isoKind: iso.kind, isoId: item.id, handle: 'elev', planeZ: zPlane
+        });
+        const rotR = Math.hypot(obb.w * 0.5, obb.d * 0.5) + 1.8;
+        addRotRing(obb.cx, obb.cy, zPlane + 0.15, rotR);
+        const c = Math.cos(obb.rot || 0), s = Math.sin(obb.rot || 0);
+        addHandle(new THREE.SphereGeometry(0.5, 12, 10), rotMat, this.toThree(obb.cx - rotR * s, obb.cy + rotR * c, zPlane + 0.15), 0, {
+          isoKind: iso.kind, isoId: item.id, handle: 'rot', planeZ: zPlane
+        });
+        return;
+      }
+
+      if (iso.kind === 'circulation') {
+        const circ = (state.circulations || []).find(c => c.id === iso.id);
+        if (!circ) return;
+        const prof = siteTools.computeCirculationProfile(circ, state.volumes, state.useGross);
+        const zMid = (prof.minZ + prof.maxZ) * 0.5 + 0.3;
+        const hl = circ.length * 0.5, hw = circ.width * 0.5;
+        const c = Math.cos(circ.rot || 0), s = Math.sin(circ.rot || 0);
+        const toW = (u, v) => this.toThree(circ.x + u * c - v * s, circ.y + u * s + v * c, zMid);
+        for (const es of [{ h: 'e', u: hl, v: 0 }, { h: 'w', u: -hl, v: 0 }, { h: 'n', u: 0, v: hw }, { h: 's', u: 0, v: -hw }]) {
+          addHandle(new THREE.BoxGeometry(0.55, 0.55, 0.55), edgeMat, toW(es.u, es.v), circ.rot || 0, {
+            isoKind: 'circulation', isoId: circ.id, handle: es.h, planeZ: zMid
+          });
+        }
+        const rotR = Math.hypot(hl, hw) + 1.6;
+        addRotRing(circ.x, circ.y, zMid, rotR);
+        addHandle(new THREE.SphereGeometry(0.45, 12, 10), rotMat, toW(0, rotR), 0, {
+          isoKind: 'circulation', isoId: circ.id, handle: 'rot', planeZ: zMid
+        });
+      }
+    }
+
+    _raycastHorizPlane(e, zWorld) {
+      const dom = this.renderer.domElement;
+      const rect = dom.getBoundingClientRect();
+      this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -(zWorld - this.zDatum));
+      const hit = new THREE.Vector3();
+      if (!this.raycaster.ray.intersectPlane(plane, hit)) return null;
+      return this.fromThree(hit);
+    }
+
+    _raycastVertPlane(e, anchorThree) {
+      const dom = this.renderer.domElement;
+      const rect = dom.getBoundingClientRect();
+      this.pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNDC, this.camera);
+      const camDir = new THREE.Vector3();
+      this.camera.getWorldDirection(camDir);
+      camDir.y = 0;
+      if (camDir.lengthSq() < 1e-5) camDir.set(0, 0, 1);
+      else camDir.normalize();
+      const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, anchorThree);
+      const hit = new THREE.Vector3();
+      if (!this.raycaster.ray.intersectPlane(plane, hit)) return null;
+      return hit.y + this.zDatum;
+    }
+
+    _beginIsoHandleDrag(mesh, e) {
+      const ud = mesh.userData;
+      const state = this.api.getState();
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+      this.api.pushUndo();
+      this.orbit.enabled = false;
+      const anchorThree = mesh.position.clone();
+      const startW = this._raycastHorizPlane(e, ud.planeZ || 1975);
+      const startZ = this._raycastVertPlane(e, anchorThree);
+
+      if (ud.isoKind === 'volume') {
+        const vol = this.api.getVolume(ud.isoId);
+        if (!vol) return;
+        this._isoDrag = {
+          ...ud,
+          origVol: { ...vol },
+          origGz: window.GROUNDWORK_ENGINE.getGroundZ(vol.x, vol.y),
+          anchorThree,
+          startW,
+          startZ,
+          startAng: startW ? Math.atan2(startW.y - vol.y, startW.x - vol.x) : 0,
+          altStart: !!e.altKey
+        };
+      } else if (ud.isoKind === 'terrain' || ud.isoKind === 'slab' || ud.isoKind === 'canopy') {
+        const list = ud.isoKind === 'terrain' ? (state.terrainMods || []) : (ud.isoKind === 'slab' ? (state.slabs || []) : (state.canopies || []));
+        const item = list.find(x => x.id === ud.isoId);
+        if (!item) return;
+        const obb = siteTools.getTerrainModOBB(item);
+        const pA = ud.aIdx !== undefined ? item.pts[ud.aIdx] : null;
+        const pB = ud.bIdx !== undefined ? item.pts[ud.bIdx] : null;
+        let nx = 0, ny = 0;
+        if (pA && pB) {
+          const ex = pB.x - pA.x, ey = pB.y - pA.y;
+          const el = Math.max(1e-6, Math.hypot(ex, ey));
+          nx = ey / el; ny = -ex / el;
+          const mx = (pA.x + pB.x) * 0.5, my = (pA.y + pB.y) * 0.5;
+          if ((mx - obb.cx) * nx + (my - obb.cy) * ny < 0) { nx = -nx; ny = -ny; }
+        }
+        this._isoDrag = {
+          ...ud,
+          origItem: JSON.parse(JSON.stringify(item)),
+          origOBB: obb,
+          nx, ny,
+          anchorThree,
+          startW,
+          startZ,
+          startAng: startW ? Math.atan2(startW.y - obb.cy, startW.x - obb.cx) : 0,
+          origZEave: ud.isoKind === 'canopy' ? siteTools.computeCanopyElevation(item).zEave : 0
+        };
+      } else if (ud.isoKind === 'circulation') {
+        const circ = (state.circulations || []).find(c => c.id === ud.isoId);
+        if (!circ) return;
+        this._isoDrag = {
+          ...ud,
+          origCirc: { ...circ },
+          anchorThree,
+          startW,
+          startAng: startW ? Math.atan2(startW.y - circ.y, startW.x - circ.x) : 0,
+          altStart: !!e.altKey
+        };
+      }
+    }
+
+    _updateIsoHandleDrag(e) {
+      const d = this._isoDrag;
+      if (!d) return;
+      const state = this.api.getState();
+      const eng = window.GROUNDWORK_ENGINE;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
+
+      // 1. Volume Isolated Editing (Stretch edges/corners, Lift Height, Rotate — with 3D snapping!)
+      if (d.isoKind === 'volume') {
+        const orig = d.origVol;
+        if (d.handle === 'top-h') {
+          const curZ = this._raycastVertPlane(e, d.anchorThree);
+          if (curZ === null || d.startZ === null) return;
+          const origDims = eng.getEffectiveDims(orig, state.useGross);
+          let newTotalH = Math.max(1.5, Math.min(24, origDims.totalHeight + (curZ - d.startZ)));
+          if (state.layers.snap !== false) {
+            let bestErr = 0.45, bestTop = null;
+            const rawTop = orig.zBase + newTotalH;
+            for (const v of state.volumes) {
+              if (v.id === orig.id) continue;
+              const vd = eng.getEffectiveDims(v, state.useGross);
+              for (const tz of [v.zBase, v.zBase + vd.totalHeight]) {
+                const err = Math.abs(rawTop - tz);
+                if (err < bestErr) { bestErr = err; bestTop = tz; }
+              }
+            }
+            if (bestTop !== null) newTotalH = Math.max(1.5, bestTop - orig.zBase);
+          }
+          const floors = Math.max(1, orig.floors || 1);
+          const newFH = Math.max(1.2, Math.round((newTotalH / floors) * 10) / 10);
+          this.api.updateVolume(orig.id, { floorHeight: newFH }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+        const wp = this._raycastHorizPlane(e, d.planeZ);
+        if (!wp) return;
+        if (d.handle === 'rot') {
+          const curAng = Math.atan2(wp.y - orig.y, wp.x - orig.x);
+          let nextRot = (orig.rot || 0) + (curAng - d.startAng);
+          if (e.shiftKey) {
+            const step = Math.PI / 12;
+            nextRot = Math.round(nextRot / step) * step;
+          } else if (state.layers.snap !== false) {
+            for (const v of state.volumes) {
+              if (v.id === orig.id) continue;
+              const diff = Math.atan2(Math.sin(nextRot - (v.rot || 0)), Math.cos(nextRot - (v.rot || 0)));
+              const snap90 = Math.round(diff / (Math.PI * 0.5)) * (Math.PI * 0.5);
+              if (Math.abs(diff - snap90) < 0.09) { nextRot = (v.rot || 0) + snap90; break; }
+            }
+          }
+          this.api.updateVolume(orig.id, { rot: nextRot }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+        // Single-sided or Alt-symmetric edge/corner stretch (matching Plan view exact math!)
+        const origDims = eng.getEffectiveDims(orig, state.useGross);
+        const lin = Math.sqrt(origDims.grossFactor);
+        const floors = Math.max(1, orig.floors || 1);
+        const footprintArea = orig.area / floors;
+        const locked = window.GROUNDWORK_PROGRAM.isAreaLocked(orig);
+        const h = d.handle;
+        const symmetric = !!(e.altKey || d.altStart);
+        const dx = wp.x - orig.x, dy = wp.y - orig.y;
+        const c = Math.cos(orig.rot || 0), s = Math.sin(orig.rot || 0);
+        let lx = dx * c + dy * s;
+        let ly = -dx * s + dy * c;
+
+        // Magnetic face snapping against neighbor masses/pads/slabs while stretching in 3D!
+        if (state.layers.snap !== false) {
+          const tol = 0.85;
+          for (const v of state.volumes) {
+            if (v.id === orig.id) continue;
+            const vd = eng.getEffectiveDims(v, state.useGross);
+            const rx = (v.x - orig.x) * c + (v.y - orig.y) * s;
+            const ry = -(v.x - orig.x) * s + (v.y - orig.y) * c;
+            const rel = (v.rot || 0) - (orig.rot || 0);
+            const ca = Math.abs(Math.cos(rel)), sa = Math.abs(Math.sin(rel));
+            const hBx = (vd.w * ca + vd.d * sa) * 0.5;
+            const hBy = (vd.w * sa + vd.d * ca) * 0.5;
+            if (h.includes('e') || h.includes('w')) {
+              for (const tx of [rx - hBx, rx + hBx]) {
+                if (Math.abs(lx - tx) < tol) { lx = tx; break; }
+              }
+            }
+            if (h.includes('n') || h.includes('s')) {
+              for (const ty of [ry - hBy, ry + hBy]) {
+                if (Math.abs(ly - ty) < tol) { ly = ty; break; }
+              }
+            }
+          }
+        }
+
+        const uW0 = -origDims.w * 0.5, uE0 = origDims.w * 0.5;
+        const vS0 = -origDims.d * 0.5, vN0 = origDims.d * 0.5;
+        let rawEffW = origDims.w, rawEffD = origDims.d;
+        if (symmetric) {
+          if (h.includes('e') || h.includes('w')) rawEffW = Math.abs(lx) * 2;
+          if (h.includes('n') || h.includes('s')) rawEffD = Math.abs(ly) * 2;
+        } else {
+          if (h.includes('e')) rawEffW = lx - uW0;
+          else if (h.includes('w')) rawEffW = uE0 - lx;
+          if (h.includes('n')) rawEffD = ly - vS0;
+          else if (h.includes('s')) rawEffD = vN0 - ly;
+        }
+        let newW = orig.w, newD = orig.d;
+        if (!locked) {
+          if (h.includes('e') || h.includes('w')) newW = Math.max(0.8, rawEffW / lin);
+          if (h.includes('n') || h.includes('s')) newD = Math.max(0.8, rawEffD / lin);
+        } else {
+          const minSide = Math.min(1.5, Math.max(0.5, Math.sqrt(footprintArea) * 0.5));
+          const maxSide = footprintArea / minSide;
+          const hasU = h.includes('e') || h.includes('w');
+          const hasV = h.includes('n') || h.includes('s');
+          const driveU = hasU && (!hasV || Math.abs(rawEffW - origDims.w) >= Math.abs(rawEffD - origDims.d));
+          if (driveU) {
+            newW = Math.max(minSide, Math.min(maxSide, rawEffW / lin));
+            newD = footprintArea / newW;
+          } else {
+            newD = Math.max(minSide, Math.min(maxSide, rawEffD / lin));
+            newW = footprintArea / newD;
+          }
+        }
+        const finalEffW = newW * lin, finalEffD = newD * lin;
+        let cu = 0, cv = 0;
+        if (!symmetric) {
+          if (h.includes('e')) cu = uW0 + finalEffW * 0.5;
+          else if (h.includes('w')) cu = uE0 - finalEffW * 0.5;
+          if (h.includes('n')) cv = vS0 + finalEffD * 0.5;
+          else if (h.includes('s')) cv = vN0 - finalEffD * 0.5;
+        }
+        const nx = orig.x + cu * c - cv * s;
+        const ny = orig.y + cu * s + cv * c;
+        const patch = { x: nx, y: ny, w: newW, d: newD };
+        if (!locked) patch.area = Math.round(newW * newD * floors * 10) / 10;
+        this.api.updateVolume(orig.id, patch, { silentUndo: true, sourceView: '3d' });
+        return;
+      }
+
+      // 2. Pad / Slab / Canopy Isolated Editing (Vertex, Edge stretch, Elevation, Rotate)
+      if (d.isoKind === 'terrain' || d.isoKind === 'slab' || d.isoKind === 'canopy') {
+        const upd = d.isoKind === 'terrain' ? this.api.updateTerrainMod : (d.isoKind === 'slab' ? this.api.updateSlab : this.api.updateCanopy);
+        const orig = d.origItem;
+        if (d.handle === 'elev') {
+          const curZ = this._raycastVertPlane(e, d.anchorThree);
+          if (curZ === null || d.startZ === null) return;
+          const dz = curZ - d.startZ;
+          if (d.isoKind === 'slab') {
+            upd(orig.id, { zTop: Math.round((orig.zTop + dz) * 100) / 100 }, { silentUndo: true, sourceView: '3d' });
+          } else if (d.isoKind === 'canopy') {
+            upd(orig.id, { autoHeight: false, zEave: Math.round((d.origZEave + dz) * 100) / 100 }, { silentUndo: true, sourceView: '3d' });
+          } else {
+            const p = orig.mode === 'offset'
+              ? { deltaZ: Math.round(((orig.deltaZ || 0) + dz) * 100) / 100 }
+              : { targetZ: Math.round((orig.targetZ + dz) * 100) / 100 };
+            upd(orig.id, p, { silentUndo: true, sourceView: '3d' });
+          }
+          return;
+        }
+        const wp = this._raycastHorizPlane(e, d.planeZ);
+        if (!wp || !d.startW) return;
+        if (d.handle === 'rot') {
+          const curAng = Math.atan2(wp.y - d.origOBB.cy, wp.x - d.origOBB.cx);
+          let dRot = curAng - d.startAng;
+          if (e.shiftKey) dRot = Math.round(dRot / (Math.PI / 12)) * (Math.PI / 12);
+          const cR = Math.cos(dRot), sR = Math.sin(dRot);
+          const pts = orig.pts.map(p => {
+            const rx = p.x - d.origOBB.cx, ry = p.y - d.origOBB.cy;
+            return { x: Math.round((d.origOBB.cx + rx * cR - ry * sR) * 100) / 100, y: Math.round((d.origOBB.cy + rx * sR + ry * cR) * 100) / 100 };
+          });
+          upd(orig.id, { pts, rotDeg: Math.round(((orig.rotDeg || 0) + (dRot * 180) / Math.PI) * 10) / 10 }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+        if (d.handle === 'vertex') {
+          const pts = orig.pts.map((p, i) => i === d.idx ? { x: Math.round(wp.x * 100) / 100, y: Math.round(wp.y * 100) / 100 } : { x: p.x, y: p.y });
+          upd(orig.id, { shape: 'poly', pts }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+        if (d.handle === 'edge') {
+          const shift = (wp.x - d.startW.x) * d.nx + (wp.y - d.startW.y) * d.ny;
+          const pts = orig.pts.map((p, i) => (i === d.aIdx || i === d.bIdx)
+            ? { x: Math.round((p.x + d.nx * shift) * 100) / 100, y: Math.round((p.y + d.ny * shift) * 100) / 100 }
+            : { x: p.x, y: p.y });
+          upd(orig.id, { pts }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+      }
+
+      // 3. Circulation (Ramp/Stair) Isolated Editing
+      if (d.isoKind === 'circulation') {
+        const orig = d.origCirc;
+        const wp = this._raycastHorizPlane(e, d.planeZ);
+        if (!wp) return;
+        if (d.handle === 'rot') {
+          const curAng = Math.atan2(wp.y - orig.y, wp.x - orig.x);
+          let nextRot = (orig.rot || 0) + (curAng - d.startAng);
+          if (e.shiftKey) nextRot = Math.round(nextRot / (Math.PI / 12)) * (Math.PI / 12);
+          this.api.updateCirculation(orig.id, { rot: nextRot }, { silentUndo: true, sourceView: '3d' });
+          return;
+        }
+        const c = Math.cos(orig.rot || 0), s = Math.sin(orig.rot || 0);
+        const lx = (wp.x - orig.x) * c + (wp.y - orig.y) * s;
+        const ly = -(wp.x - orig.x) * s + (wp.y - orig.y) * c;
+        let newL = orig.length, newW = orig.width, cu = 0, cv = 0;
+        const uW0 = -orig.length * 0.5, uE0 = orig.length * 0.5;
+        const vS0 = -orig.width * 0.5, vN0 = orig.width * 0.5;
+        if (d.handle === 'e') { newL = Math.max(1.2, lx - uW0); cu = uW0 + newL * 0.5; }
+        else if (d.handle === 'w') { newL = Math.max(1.2, uE0 - lx); cu = uE0 - newL * 0.5; }
+        else if (d.handle === 'n') { newW = Math.max(0.9, ly - vS0); cv = vS0 + newW * 0.5; }
+        else if (d.handle === 's') { newW = Math.max(0.9, vN0 - ly); cv = vN0 - newW * 0.5; }
+        this.api.updateCirculation(orig.id, {
+          x: orig.x + cu * c - cv * s,
+          y: orig.y + cu * s + cv * c,
+          length: Math.round(newL * 100) / 100,
+          width: Math.round(newW * 100) / 100
+        }, { silentUndo: true, sourceView: '3d' });
+      }
     }
 
     _esc(str) {
