@@ -73,6 +73,15 @@
       refImagesVisible: true,
       refImagesToolbarOpen: false,
       selectedRefImageId: null,
+      dimStyle: {
+        tick: 'slash',
+        lineStyle: 'solid',
+        textPos: 'above',
+        fontSize: 11,
+        color: 'ink',
+        precision: 2,
+        extLines: true
+      },
       savedViews: { plan: [], view3d: [], section: [] },
       layerColors: {},
       layers: {
@@ -253,7 +262,8 @@
       selectedIds: Array.isArray(s.selectedIds) ? s.selectedIds : [],
       selectedItem: s.selectedItem && s.selectedItem.kind ? s.selectedItem : null,
       multiSelected: { ...emptyMultiSelected(), ...(s.multiSelected || {}) },
-      dimensions: Array.isArray(s.dimensions) ? s.dimensions : [],
+      dimensions: Array.isArray(s.dimensions) ? s.dimensions.map(normalizeDimension) : [],
+      dimStyle: normalizeDimStyle(s.dimStyle),
       annotations: Array.isArray(s.annotations) ? s.annotations : [],
       terrainMods: Array.isArray(s.terrainMods) ? s.terrainMods.map(m => siteTools.normalizeTerrainMod(m)) : [],
       circulations: Array.isArray(s.circulations) ? s.circulations.map(c => siteTools.normalizeCirculation(c)) : [],
@@ -275,6 +285,29 @@
     };
   }
 
+  function normalizeDimStyle(raw) {
+    const validTicks = ['slash', 'arrow', 'dot', 'pipe'];
+    const validPos = ['above', 'center'];
+    return {
+      tick: (raw && validTicks.includes(raw.tick)) ? raw.tick : 'slash',
+      lineStyle: (raw && raw.lineStyle === 'dashed') ? 'dashed' : 'solid',
+      textPos: (raw && validPos.includes(raw.textPos)) ? raw.textPos : 'above',
+      fontSize: (raw && Number.isFinite(Number(raw.fontSize))) ? Math.max(8, Math.min(20, Math.round(Number(raw.fontSize)))) : 11,
+      color: (raw && typeof raw.color === 'string' && raw.color) ? raw.color : 'ink',
+      precision: (raw && [0, 1, 2].includes(Number(raw.precision))) ? Number(raw.precision) : 2,
+      extLines: raw && raw.extLines !== undefined ? !!raw.extLines : true
+    };
+  }
+
+  function normalizeDimension(raw) {
+    if (!raw) return raw;
+    const st = normalizeDimStyle(raw.style || raw);
+    return {
+      ...raw,
+      style: st
+    };
+  }
+
   function normalizeRefImage(raw) {
     const view = raw && raw.view === 'section' ? 'section' : 'plan';
     const natW = Math.max(1, Number(raw && raw.naturalW) || 1000);
@@ -289,7 +322,7 @@
       name: (raw && raw.name) || (view === 'section' ? 'Section Case Study' : 'Plan Case Study'),
       view,
       planeId: (raw && raw.planeId) || null,
-      src: (raw && raw.src) || '',
+      src: (raw && (raw.src || raw.dataUrl)) || '',
       naturalW: natW,
       naturalH: natH,
       x: Number.isFinite(Number(raw && raw.x)) ? Number(raw.x) : 0,
@@ -299,10 +332,11 @@
       widthM: Math.round(widthM * 100) / 100,
       heightM: Math.round(heightM * 100) / 100,
       rotDeg: Number.isFinite(Number(raw && raw.rotDeg)) ? Number(raw.rotDeg) : 0,
-      opacity: Number.isFinite(Number(raw && raw.opacity)) ? Math.max(0.05, Math.min(1, Number(raw.opacity))) : 0.72,
+      opacity: Number.isFinite(Number(raw && raw.opacity)) ? Math.max(0, Math.min(1, Number(raw.opacity))) : 0.72,
       visible: raw && raw.visible !== undefined ? !!raw.visible : true,
       locked: !!(raw && raw.locked),
       front: !!(raw && raw.front),
+      zOrder: Number.isFinite(Number(raw && raw.zOrder)) ? Number(raw.zOrder) : 0,
       scaleNote: (raw && raw.scaleNote) || ''
     };
   }
@@ -966,6 +1000,118 @@
       toast('Alt-Copied Tree');
       return { kind: 'tree', id: copy.id, item: copy };
     }
+
+    if (kind === 'text' || kind === 'line' || kind === 'annotation') {
+      const srcIds = Array.isArray(req.ids) && req.ids.length ? req.ids : (req.id ? [req.id] : ((state.multiSelected && state.multiSelected.annotation) || []));
+      const srcList = srcIds.map(id => (state.annotations || []).find(a => a.id === id)).filter(Boolean);
+      if (!srcList.length) return null;
+      const copies = srcList.map(src => {
+        const c = JSON.parse(JSON.stringify(src));
+        c.id = uid('ann');
+        state.annotations.push(c);
+        return c;
+      });
+      const newIds = copies.map(c => c.id);
+      state.selectedIds = [];
+      state.selectedItem = copies.length === 1 ? { kind: copies[0].type, id: copies[0].id } : null;
+      state.multiSelected = { ...emptyMultiSelected(), annotation: newIds };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(copies.length > 1 ? `Alt-Copied ${copies.length} annotations` : `Alt-Copied ${copies[0].type === 'text' ? 'Text' : 'Line'}`);
+      return { kind: copies.length === 1 ? copies[0].type : 'annotation', id: copies[0].id, ids: newIds, item: copies[0], items: copies };
+    }
+
+    if (kind === 'dim') {
+      const srcIds = Array.isArray(req.ids) && req.ids.length ? req.ids : (req.id ? [req.id] : ((state.multiSelected && state.multiSelected.dim) || []));
+      const srcList = srcIds.map(id => (state.dimensions || []).find(d => d.id === id)).filter(Boolean);
+      if (!srcList.length) return null;
+      const copies = srcList.map(src => {
+        const c = normalizeDimension(JSON.parse(JSON.stringify(src)));
+        c.id = uid('dim');
+        state.dimensions.push(c);
+        return c;
+      });
+      const newIds = copies.map(c => c.id);
+      state.selectedIds = [];
+      state.selectedItem = copies.length === 1 ? { kind: 'dim', id: copies[0].id } : null;
+      state.multiSelected = { ...emptyMultiSelected(), dim: newIds };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(copies.length > 1 ? `Alt-Copied ${copies.length} dimensions` : 'Alt-Copied Dimension');
+      return { kind: 'dim', id: copies[0].id, ids: newIds, item: copies[0], items: copies };
+    }
+
+    if (kind === 'section') {
+      const src = (req.id ? state.planes.find(p => p.id === req.id) : null) || getActivePlane();
+      if (!src) return null;
+      const usedNames = new Set(state.planes.map(p => String(p.name || '').toUpperCase()));
+      let code = 'B';
+      for (let i = 0; i < 26; i++) {
+        const ch = String.fromCharCode(65 + i);
+        if (!usedNames.has(ch)) { code = ch; break; }
+      }
+      if (usedNames.has(code)) code = `S${state.planes.length + 1}`;
+      const copy = {
+        ...JSON.parse(JSON.stringify(src)),
+        id: uid('sec'),
+        name: code
+      };
+      state.planes.push(copy);
+      state.activePlaneId = copy.id;
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'section', id: copy.id };
+      state.multiSelected = emptyMultiSelected();
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied Section ${copy.name}–${copy.name}'`);
+      return { kind: 'section', id: copy.id, item: copy };
+    }
+
+    if (kind === 'waternode') {
+      const src = (state.waterNodes || []).find(n => n.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeWaterNode({ ...src, id: uid('wn'), name: `${src.name || src.kind} Copy` });
+      state.waterNodes.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'waternode', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), waternode: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'waternode', id: copy.id, item: copy };
+    }
+
+    if (kind === 'waterway') {
+      const src = (state.waterways || []).find(w => w.id === req.id);
+      if (!src) return null;
+      const copy = siteTools.normalizeWaterway({
+        ...src,
+        id: uid('ww'),
+        name: `${src.name || src.kind} Copy`,
+        pts: (src.pts || []).map(p => ({ x: p.x, y: p.y }))
+      });
+      state.waterways.push(copy);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'waterway', id: copy.id };
+      state.multiSelected = { ...emptyMultiSelected(), waterway: [copy.id] };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied ${copy.name}`);
+      return { kind: 'waterway', id: copy.id, item: copy };
+    }
+
+    if (kind === 'refimage') {
+      const src = (state.refImages || []).find(im => im.id === req.id);
+      if (!src) return null;
+      const copy = normalizeRefImage({
+        ...src,
+        id: uid('img'),
+        name: `${src.name || 'Image'} Copy`,
+        zOrder: (state.refImages || []).reduce((m, x) => Math.max(m, x.zOrder || 0), 0) + 1
+      });
+      state.refImages.push(copy);
+      state.selectedRefImageId = copy.id;
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'refimage', id: copy.id };
+      refreshAll({ silentUndo: true, forceSidebar: true });
+      toast(`Alt-Copied Image "${copy.name}"`);
+      return { kind: 'refimage', id: copy.id, item: copy };
+    }
     return null;
   }
 
@@ -1485,12 +1631,13 @@
 
   function addDimension(view, p1, p2) {
     pushUndo();
-    const dim = {
+    const dim = normalizeDimension({
       id: 'dim-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       view,
       p1,
-      p2
-    };
+      p2,
+      style: { ...normalizeDimStyle(state.dimStyle) }
+    });
     state.dimensions.push(dim);
     refreshAll();
     return dim;
@@ -1498,15 +1645,16 @@
 
   function addSectionDimension(planeId, s1, z1, s2, z2) {
     pushUndo();
-    const dim = {
+    const dim = normalizeDimension({
       id: 'dim-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       view: 'section',
       planeId,
       s1,
       z1,
       s2,
-      z2
-    };
+      z2,
+      style: { ...normalizeDimStyle(state.dimStyle) }
+    });
     state.dimensions.push(dim);
     refreshAll();
     return dim;
@@ -1516,7 +1664,130 @@
     const dim = state.dimensions.find(d => d.id === id);
     if (!dim) return;
     if (!opts.silentUndo) pushUndo();
-    Object.assign(dim, patch);
+    if (patch && patch.style) {
+      dim.style = normalizeDimStyle({ ...(dim.style || {}), ...patch.style });
+      const { style: _s, ...rest } = patch;
+      Object.assign(dim, rest);
+    } else {
+      Object.assign(dim, patch);
+    }
+    refreshAll(opts);
+  }
+
+  function updateDimensionsBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (const dim of state.dimensions) {
+      if (!idSet.has(dim.id)) continue;
+      if (patch && patch.style) {
+        dim.style = normalizeDimStyle({ ...(dim.style || {}), ...patch.style });
+        const { style: _s, ...rest } = patch;
+        Object.assign(dim, rest);
+      } else {
+        Object.assign(dim, patch);
+      }
+    }
+    refreshAll(opts);
+  }
+
+  function updateAnnotationsBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (const ann of (state.annotations || [])) {
+      if (!idSet.has(ann.id)) continue;
+      Object.assign(ann, patch);
+    }
+    refreshAll(opts);
+  }
+
+  function updateTerrainModsBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.terrainMods || []).length; i++) {
+      const m = state.terrainMods[i];
+      if (!idSet.has(m.id)) continue;
+      const p = typeof patch === 'function' ? patch(m) : patch;
+      state.terrainMods[i] = siteTools.normalizeTerrainMod({ ...m, ...p, id: m.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updateSlabsBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.slabs || []).length; i++) {
+      const s = state.slabs[i];
+      if (!idSet.has(s.id)) continue;
+      const p = typeof patch === 'function' ? patch(s) : patch;
+      state.slabs[i] = siteTools.normalizeSlab({ ...s, ...p, id: s.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updateCanopiesBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.canopies || []).length; i++) {
+      const c = state.canopies[i];
+      if (!idSet.has(c.id)) continue;
+      const p = typeof patch === 'function' ? patch(c) : patch;
+      state.canopies[i] = siteTools.normalizeCanopy({ ...c, ...p, id: c.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updateCirculationsBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.circulations || []).length; i++) {
+      const c = state.circulations[i];
+      if (!idSet.has(c.id)) continue;
+      const p = typeof patch === 'function' ? patch(c) : patch;
+      state.circulations[i] = siteTools.normalizeCirculation({ ...c, ...p, id: c.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updatePlacedTreesBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.placedTrees || []).length; i++) {
+      const t = state.placedTrees[i];
+      if (!idSet.has(t.id)) continue;
+      const p = typeof patch === 'function' ? patch(t) : patch;
+      state.placedTrees[i] = siteTools.normalizePlacedTree({ ...t, ...p, id: t.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updateWaterwaysBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.waterways || []).length; i++) {
+      const w = state.waterways[i];
+      if (!idSet.has(w.id)) continue;
+      state.waterways[i] = siteTools.normalizeWaterway({ ...w, ...patch, id: w.id });
+    }
+    refreshAll(opts);
+  }
+
+  function updateWaterNodesBatch(ids, patch, opts = {}) {
+    const idSet = new Set(ids || []);
+    if (!idSet.size) return;
+    if (!opts.silentUndo) pushUndo();
+    for (let i = 0; i < (state.waterNodes || []).length; i++) {
+      const n = state.waterNodes[i];
+      if (!idSet.has(n.id)) continue;
+      state.waterNodes[i] = siteTools.normalizeWaterNode({ ...n, ...patch, id: n.id });
+    }
     refreshAll(opts);
   }
 
@@ -1890,6 +2161,7 @@
   function addRefImage(raw) {
     pushUndo();
     const activePlane = getActivePlane();
+    const maxZ = (state.refImages || []).reduce((m, x) => Math.max(m, Number(x.zOrder) || 0), 0);
     const base = {
       x: planView ? planView.cam.cx : 0,
       y: planView ? planView.cam.cy : -15,
@@ -1897,6 +2169,7 @@
       z: sectionView ? sectionView.cam.cz : 1978,
       rotDeg: -(state.planRotationDeg || 0),
       planeId: activePlane ? activePlane.id : null,
+      zOrder: maxZ + 1,
       ...raw
     };
     const img = normalizeRefImage(base);
@@ -1908,6 +2181,79 @@
     refreshAll({ forceSidebar: true });
     toast(`Imported ${img.view === 'section' ? 'Section' : 'Plan'} image "${img.name}" (${img.scaleNote || img.widthM + 'm'})`);
     return img;
+  }
+
+  function importRefImageFile(file, view = 'plan', dropPos = null) {
+    if (!file) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const src = String(reader.result || '');
+        const imgEl = new Image();
+        imgEl.onload = () => {
+          const nw = imgEl.naturalWidth || 1000;
+          const nh = imgEl.naturalHeight || 700;
+          const auto = _detectAutoScaleForImage(file.name, imgEl, nw, nh, view);
+          const cleanName = String(file.name || 'Image').replace(/\.[^.]+$/, '');
+          const raw = {
+            name: cleanName,
+            view: view === 'section' ? 'section' : 'plan',
+            src,
+            naturalW: nw,
+            naturalH: nh,
+            widthM: auto.widthM,
+            scaleNote: auto.scaleNote
+          };
+          if (dropPos) {
+            if (view === 'section') {
+              if (Number.isFinite(dropPos.s)) raw.s = Math.round(dropPos.s * 100) / 100;
+              if (Number.isFinite(dropPos.z)) raw.z = Math.round(dropPos.z * 100) / 100;
+            } else {
+              if (Number.isFinite(dropPos.x)) raw.x = Math.round(dropPos.x * 100) / 100;
+              if (Number.isFinite(dropPos.y)) raw.y = Math.round(dropPos.y * 100) / 100;
+            }
+          }
+          const created = addRefImage(raw);
+          resolve(created);
+        };
+        imgEl.onerror = () => resolve(null);
+        imgEl.src = src;
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function bringRefImageFront(id) {
+    const list = state.refImages || [];
+    const idx = list.findIndex(x => x.id === id);
+    if (idx < 0) return false;
+    pushUndo();
+    const maxZ = list.reduce((m, x) => Math.max(m, Number(x.zOrder) || 0), 0);
+    const [im] = list.splice(idx, 1);
+    im.front = true;
+    im.zOrder = maxZ + 1;
+    list.push(im);
+    state.selectedRefImageId = im.id;
+    refreshAll({ forceSidebar: true });
+    toast(`Brought "${im.name}" to front`);
+    return true;
+  }
+
+  function sendRefImageBack(id) {
+    const list = state.refImages || [];
+    const idx = list.findIndex(x => x.id === id);
+    if (idx < 0) return false;
+    pushUndo();
+    const minZ = list.reduce((m, x) => Math.min(m, Number(x.zOrder) || 0), 0);
+    const [im] = list.splice(idx, 1);
+    im.front = false;
+    im.zOrder = minZ - 1;
+    list.unshift(im);
+    state.selectedRefImageId = im.id;
+    refreshAll({ forceSidebar: true });
+    toast(`Sent "${im.name}" to back`);
+    return true;
   }
 
   function updateRefImage(id, patch, opts = {}) {
@@ -2063,11 +2409,10 @@
       lockBtn.textContent = cur.locked ? 'Locked' : 'Unlock';
       lockBtn.classList.toggle('active', !!cur.locked);
     }
-    const layerBtn = document.getElementById('btnRefImgLayer');
-    if (layerBtn) {
-      layerBtn.textContent = cur.front ? 'Front' : 'Back';
-      layerBtn.classList.toggle('active', !!cur.front);
-    }
+    const frontBtn = document.getElementById('btnRefImgFront');
+    if (frontBtn) frontBtn.classList.toggle('active', !!cur.front);
+    const backBtn = document.getElementById('btnRefImgBack');
+    if (backBtn) backBtn.classList.toggle('active', !cur.front);
   }
 
   // ==================== SAVED VIEWS (PLAN, 3D & SECTION) ====================
@@ -2580,10 +2925,23 @@
     addRefImage,
     updateRefImage,
     deleteRefImage,
+    bringRefImageFront,
+    sendRefImageBack,
+    importRefImageFile,
     autoScaleRefImage,
     applyRefImageCalibration,
     startCalibrateRefImage,
     renderImageToolbar,
+    normalizeDimStyle,
+    updateDimensionsBatch,
+    updateAnnotationsBatch,
+    updateTerrainModsBatch,
+    updateSlabsBatch,
+    updateCanopiesBatch,
+    updateCirculationsBatch,
+    updatePlacedTreesBatch,
+    updateWaterwaysBatch,
+    updateWaterNodesBatch,
     set3DProjection,
     saveViewportView,
     applyViewportView,
@@ -2999,6 +3357,11 @@
     const dz = isSec ? (dim.z2 - dim.z1) : (dim.p2.z - dim.p1.z);
     const totalDist = isSec ? Math.hypot(dHoriz, dz) : dHoriz;
     const slope = dHoriz > 0.1 ? (Math.abs(dz) / dHoriz) * 100 : 0;
+    const st = normalizeDimStyle(dim.style || state.dimStyle);
+    const swatches = prog.ANNOTATION_SWATCHES.map(c => {
+      const bg = c === 'ink' ? 'var(--ink)' : c;
+      return `<button type="button" class="swatch-btn ${st.color === c ? 'active' : ''}" data-dimcol="${c}" style="background:${bg};" title="${c}"></button>`;
+    }).join('');
 
     body.innerHTML = `
       <div class="panel-section">
@@ -3006,11 +3369,63 @@
           <span>Selected Dimension (${isSec ? 'Section' : dim.view.toUpperCase()})</span>
         </div>
         <div class="earth-box">
-          <div class="earth-stat"><div class="k">${isSec ? 'Section Dist' : 'Plan Dist'}</div><div class="v">${totalDist.toFixed(2)} m</div></div>
-          <div class="earth-stat"><div class="k">Slope · ΔZ</div><div class="v" style="font-size:11px;">${dz >= 0 ? '+' : ''}${dz.toFixed(2)}m (${slope.toFixed(0)}%)</div></div>
+          <div class="earth-stat"><div class="k">${isSec ? 'Section Dist' : 'Plan Dist'}</div><div class="v">${totalDist.toFixed(st.precision)} m</div></div>
+          <div class="earth-stat"><div class="k">Slope · ΔZ</div><div class="v" style="font-size:11px;">${dz >= 0 ? '+' : ''}${dz.toFixed(st.precision)}m (${slope.toFixed(0)}%)</div></div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>End Ticks</label>
+            <select id="selDimTick">
+              <option value="slash" ${st.tick === 'slash' ? 'selected' : ''}>Arch Slash (/)</option>
+              <option value="arrow" ${st.tick === 'arrow' ? 'selected' : ''}>Arrowhead (◄►)</option>
+              <option value="dot" ${st.tick === 'dot' ? 'selected' : ''}>Dot (●)</option>
+              <option value="pipe" ${st.tick === 'pipe' ? 'selected' : ''}>Pipe Tick (|)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Line Style</label>
+            <select id="selDimLineStyle">
+              <option value="solid" ${st.lineStyle === 'solid' ? 'selected' : ''}>Solid</option>
+              <option value="dashed" ${st.lineStyle === 'dashed' ? 'selected' : ''}>Dashed</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Text Placement</label>
+            <select id="selDimTextPos">
+              <option value="above" ${st.textPos === 'above' ? 'selected' : ''}>Above Line (Parallel)</option>
+              <option value="center" ${st.textPos === 'center' ? 'selected' : ''}>Centered (Parallel)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Text Size (px)</label>
+            <select id="selDimFontSize">
+              ${[9, 10, 11, 12, 14, 16].map(sz => `<option value="${sz}" ${st.fontSize === sz ? 'selected' : ''}>${sz} px</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>Decimals</label>
+            <select id="selDimPrec">
+              <option value="2" ${st.precision === 2 ? 'selected' : ''}>0.00 m</option>
+              <option value="1" ${st.precision === 1 ? 'selected' : ''}>0.0 m</option>
+              <option value="0" ${st.precision === 0 ? 'selected' : ''}>0 m</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>&nbsp;</label>
+            <label class="kw-check-row" style="border:1px solid var(--border);border-radius:4px;padding:3px 6px;background:var(--surface);">
+              <span class="kw-check-left"><input type="checkbox" id="chkDimExt" ${st.extLines ? 'checked' : ''} /><span>Ext. Ticks</span></span>
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label>Color</label>
+          <div class="swatch-row">${swatches}</div>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn subtle" id="btnDimMakeDefault" style="flex:1">Use as Default Style</button>
         </div>
         <div class="note-box">
-          Drag either circular endpoint handle on the canvas to adjust endpoints, or drag the dimension text box to reposition it.
+          Drag endpoint handles to adjust, drag text to move, or Alt+Drag to copy.
         </div>
         <div class="row-between">
           <button class="btn" id="btnDoneItemSel" style="flex:1">Done</button>
@@ -3018,6 +3433,21 @@
         </div>
       </div>
     `;
+    const patchStyle = (p) => updateDimension(dim.id, { style: { ...st, ...p } }, { forceSidebar: true });
+    document.getElementById('selDimTick').addEventListener('change', (e) => patchStyle({ tick: e.target.value }));
+    document.getElementById('selDimLineStyle').addEventListener('change', (e) => patchStyle({ lineStyle: e.target.value }));
+    document.getElementById('selDimTextPos').addEventListener('change', (e) => patchStyle({ textPos: e.target.value }));
+    document.getElementById('selDimFontSize').addEventListener('change', (e) => patchStyle({ fontSize: parseInt(e.target.value, 10) || 11 }));
+    document.getElementById('selDimPrec').addEventListener('change', (e) => patchStyle({ precision: parseInt(e.target.value, 10) }));
+    document.getElementById('chkDimExt').addEventListener('change', (e) => patchStyle({ extLines: e.target.checked }));
+    body.querySelectorAll('[data-dimcol]').forEach(btn => {
+      btn.addEventListener('click', () => patchStyle({ color: btn.dataset.dimcol }));
+    });
+    document.getElementById('btnDimMakeDefault').addEventListener('click', () => {
+      state.dimStyle = { ...normalizeDimStyle(dim.style) };
+      persistAutoNow();
+      toast('Saved as default Dimension style');
+    });
     document.getElementById('btnDoneItemSel').addEventListener('click', clearSelection);
     document.getElementById('btnDelSelectedDim').addEventListener('click', () => deleteDimension(dim.id));
   }
@@ -4325,9 +4755,431 @@
     return true;
   }
 
+  function renderSelectedRefImage(body, im) {
+    const p = document.createElement('div');
+    p.className = 'panel-section';
+    const opPct = Math.round((Number(im.opacity) || 0) * 100);
+    p.innerHTML = `
+      <div class="panel-title">
+        <span>Case-Study Image (${im.view === 'section' ? 'Section' : 'Plan'})</span>
+        <span>${im.widthM.toFixed(1)}×${im.heightM.toFixed(1)}m</span>
+      </div>
+      <div class="field">
+        <label>Name</label>
+        <input type="text" id="inSbImgName" value="${escapeHtml(im.name || 'Image')}" />
+      </div>
+      <div class="field">
+        <div class="row-between">
+          <label>Opacity / Transparency</label>
+          <span id="lblSbImgOp" style="font-size:10.5px;font-family:var(--mono);color:var(--ink-muted);">${opPct}%</span>
+        </div>
+        <input type="range" id="rngSbImgOp" min="0" max="1" step="0.05" value="${Number(im.opacity).toFixed(2)}" />
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label>Width (m)</label>
+          <input type="number" id="inSbImgW" step="0.5" min="0.5" max="800" value="${im.widthM.toFixed(1)}" />
+        </div>
+        ${im.view === 'plan' ? `
+          <div class="field">
+            <label>Rotation (°)</label>
+            <input type="number" id="inSbImgRot" step="1" min="-180" max="180" value="${Math.round(im.rotDeg || 0)}" />
+          </div>` : `
+          <div class="field">
+            <label>Height (m)</label>
+            <input type="text" disabled value="${im.heightM.toFixed(1)} m" />
+          </div>`}
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn ${im.front ? 'active' : 'subtle'}" id="btnSbImgFront" style="flex:1">Bring Front</button>
+        <button type="button" class="btn ${!im.front ? 'active' : 'subtle'}" id="btnSbImgBack" style="flex:1">Send Back</button>
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn" id="btnSbImgCal" style="flex:1">Manual 2-Pt Scale</button>
+        <button type="button" class="btn" id="btnSbImgAuto" style="flex:1">Auto Scale</button>
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn subtle" id="btnSbImgVis" style="flex:1">${im.visible ? 'Hide' : 'Show'}</button>
+        <button type="button" class="btn subtle" id="btnSbImgLock" style="flex:1">${im.locked ? 'Unlock' : 'Lock'}</button>
+        <button type="button" class="btn danger" id="btnSbImgDel">Delete</button>
+      </div>
+    `;
+    body.appendChild(p);
+    p.querySelector('#inSbImgName').addEventListener('change', (e) => updateRefImage(im.id, { name: e.target.value }, { forceSidebar: true }));
+    p.querySelector('#rngSbImgOp').addEventListener('input', (e) => {
+      const v = parseFloat(e.target.value);
+      const lbl = p.querySelector('#lblSbImgOp');
+      if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+      updateRefImage(im.id, { opacity: v }, { silentUndo: true });
+    });
+    p.querySelector('#inSbImgW').addEventListener('change', (e) => {
+      const v = parseFloat(e.target.value);
+      if (Number.isFinite(v) && v >= 0.5) updateRefImage(im.id, { widthM: v, scaleNote: `Manual (${v.toFixed(1)}m)` }, { forceSidebar: true });
+    });
+    const rotIn = p.querySelector('#inSbImgRot');
+    if (rotIn) rotIn.addEventListener('change', (e) => updateRefImage(im.id, { rotDeg: parseFloat(e.target.value) || 0 }, { forceSidebar: true }));
+    p.querySelector('#btnSbImgFront').addEventListener('click', () => bringRefImageFront(im.id));
+    p.querySelector('#btnSbImgBack').addEventListener('click', () => sendRefImageBack(im.id));
+    p.querySelector('#btnSbImgCal').addEventListener('click', () => startCalibrateRefImage(im.id));
+    p.querySelector('#btnSbImgAuto').addEventListener('click', () => autoScaleRefImage(im.id, 'auto'));
+    p.querySelector('#btnSbImgVis').addEventListener('click', () => updateRefImage(im.id, { visible: !im.visible }, { forceSidebar: true }));
+    p.querySelector('#btnSbImgLock').addEventListener('click', () => updateRefImage(im.id, { locked: !im.locked }, { forceSidebar: true }));
+    p.querySelector('#btnSbImgDel').addEventListener('click', () => deleteRefImage(im.id));
+  }
+
+  function renderSameTypeBatchOverridePanel(body) {
+    const ms = state.multiSelected || emptyMultiSelected();
+    const nonEmptyKeys = Object.keys(ms).filter(k => Array.isArray(ms[k]) && ms[k].length > 0);
+    if (nonEmptyKeys.length !== 1) return false;
+    const onlyKey = nonEmptyKeys[0];
+    const ids = ms[onlyKey];
+    if (!ids || ids.length < 2 || onlyKey === 'volumes') return false;
+
+    const p = document.createElement('div');
+    p.className = 'panel-section';
+
+    if (onlyKey === 'annotation') {
+      const items = ids.map(id => (state.annotations || []).find(a => a.id === id)).filter(Boolean);
+      if (items.length < 2) return false;
+      const texts = items.filter(a => a.type === 'text');
+      const lines = items.filter(a => a.type === 'line');
+      const titleLbl = texts.length === items.length
+        ? `Batch Override · ${items.length} Texts`
+        : (lines.length === items.length ? `Batch Override · ${items.length} Lines` : `Batch Override · ${items.length} Annotations`);
+      const swatches = prog.ANNOTATION_SWATCHES.map(c => {
+        const bg = c === 'ink' ? 'var(--ink)' : c;
+        return `<button type="button" class="swatch-btn" data-banncol="${c}" style="background:${bg};" title="${c}"></button>`;
+      }).join('');
+      const caps = [['none', 'None'], ['arrow', 'Arrow'], ['open-arrow', 'Open Arrow'], ['dot', 'Dot'], ['tick', 'Tick / Slash']];
+      const capOpts = caps.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('');
+
+      p.innerHTML = `
+        <div class="panel-title"><span>${titleLbl}</span><span>Override All</span></div>
+        <div class="field">
+          <label>Color (Apply to All)</label>
+          <div class="swatch-row">${swatches}</div>
+        </div>
+        ${texts.length > 0 ? `
+          <div class="field-grid">
+            <div class="field">
+              <label>Text Size (px)</label>
+              <select id="selBatchTxtFs">
+                <option value="">Set Size…</option>
+                ${[10, 12, 14, 16, 20].map(sz => `<option value="${sz}">${sz} px</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label>Box Frame</label>
+              <div class="row-between" style="gap:3px;">
+                <button type="button" class="btn subtle" id="btnBatchTxtBoxOn" style="flex:1;">Box On</button>
+                <button type="button" class="btn subtle" id="btnBatchTxtBoxOff" style="flex:1;">Off</button>
+              </div>
+            </div>
+          </div>` : ''}
+        ${lines.length > 0 ? `
+          <div class="field-grid">
+            <div class="field">
+              <label>Start Cap</label>
+              <select id="selBatchLineS"><option value="">Keep…</option>${capOpts}</select>
+            </div>
+            <div class="field">
+              <label>End Cap</label>
+              <select id="selBatchLineE"><option value="">Keep…</option>${capOpts}</select>
+            </div>
+            <div class="field">
+              <label>Stroke Width</label>
+              <select id="selBatchLineW">
+                <option value="">Keep…</option>
+                ${[1, 1.5, 2.2, 3, 4].map(w => `<option value="${w}">${w} px</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label>Line Style</label>
+              <div class="row-between" style="gap:3px;">
+                <button type="button" class="btn subtle" id="btnBatchLineSolid" style="flex:1;">Solid</button>
+                <button type="button" class="btn subtle" id="btnBatchLineDash" style="flex:1;">Dash</button>
+              </div>
+            </div>
+          </div>` : ''}
+      `;
+      body.appendChild(p);
+      p.querySelectorAll('[data-banncol]').forEach(btn => {
+        btn.addEventListener('click', () => updateAnnotationsBatch(ids, { color: btn.dataset.banncol }, { forceSidebar: true }));
+      });
+      const selFs = p.querySelector('#selBatchTxtFs');
+      if (selFs) selFs.addEventListener('change', (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (v) updateAnnotationsBatch(texts.map(x => x.id), { fontSize: v }, { forceSidebar: true });
+      });
+      const bOn = p.querySelector('#btnBatchTxtBoxOn');
+      if (bOn) bOn.addEventListener('click', () => updateAnnotationsBatch(texts.map(x => x.id), { boxed: true }, { forceSidebar: true }));
+      const bOff = p.querySelector('#btnBatchTxtBoxOff');
+      if (bOff) bOff.addEventListener('click', () => updateAnnotationsBatch(texts.map(x => x.id), { boxed: false }, { forceSidebar: true }));
+      const selLS = p.querySelector('#selBatchLineS');
+      if (selLS) selLS.addEventListener('change', (e) => { if (e.target.value) updateAnnotationsBatch(lines.map(x => x.id), { startCap: e.target.value }, { forceSidebar: true }); });
+      const selLE = p.querySelector('#selBatchLineE');
+      if (selLE) selLE.addEventListener('change', (e) => { if (e.target.value) updateAnnotationsBatch(lines.map(x => x.id), { endCap: e.target.value }, { forceSidebar: true }); });
+      const selLW = p.querySelector('#selBatchLineW');
+      if (selLW) selLW.addEventListener('change', (e) => { const v = parseFloat(e.target.value); if (v) updateAnnotationsBatch(lines.map(x => x.id), { strokeWidth: v }, { forceSidebar: true }); });
+      const bSol = p.querySelector('#btnBatchLineSolid');
+      if (bSol) bSol.addEventListener('click', () => updateAnnotationsBatch(lines.map(x => x.id), { dashed: false }, { forceSidebar: true }));
+      const bDsh = p.querySelector('#btnBatchLineDash');
+      if (bDsh) bDsh.addEventListener('click', () => updateAnnotationsBatch(lines.map(x => x.id), { dashed: true }, { forceSidebar: true }));
+      return true;
+    }
+
+    if (onlyKey === 'dim') {
+      const swatches = prog.ANNOTATION_SWATCHES.map(c => {
+        const bg = c === 'ink' ? 'var(--ink)' : c;
+        return `<button type="button" class="swatch-btn" data-bdimcol="${c}" style="background:${bg};" title="${c}"></button>`;
+      }).join('');
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${ids.length} Dimensions</span><span>Style All</span></div>
+        <div class="field-grid">
+          <div class="field">
+            <label>End Ticks</label>
+            <select id="selBatchDimTick">
+              <option value="">Keep…</option>
+              <option value="slash">Arch Slash (/)</option>
+              <option value="arrow">Arrowhead (◄►)</option>
+              <option value="dot">Dot (●)</option>
+              <option value="pipe">Pipe Tick (|)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Line Style</label>
+            <select id="selBatchDimLs">
+              <option value="">Keep…</option>
+              <option value="solid">Solid</option>
+              <option value="dashed">Dashed</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Text Position</label>
+            <select id="selBatchDimPos">
+              <option value="">Keep…</option>
+              <option value="above">Above (Parallel)</option>
+              <option value="center">Centered (Parallel)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Text Size (px)</label>
+            <select id="selBatchDimFs">
+              <option value="">Keep…</option>
+              ${[9, 10, 11, 12, 14, 16].map(sz => `<option value="${sz}">${sz} px</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label>Color (Apply to All)</label>
+          <div class="swatch-row">${swatches}</div>
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelector('#selBatchDimTick').addEventListener('change', (e) => { if (e.target.value) updateDimensionsBatch(ids, { style: { tick: e.target.value } }, { forceSidebar: true }); });
+      p.querySelector('#selBatchDimLs').addEventListener('change', (e) => { if (e.target.value) updateDimensionsBatch(ids, { style: { lineStyle: e.target.value } }, { forceSidebar: true }); });
+      p.querySelector('#selBatchDimPos').addEventListener('change', (e) => { if (e.target.value) updateDimensionsBatch(ids, { style: { textPos: e.target.value } }, { forceSidebar: true }); });
+      p.querySelector('#selBatchDimFs').addEventListener('change', (e) => { const v = parseInt(e.target.value, 10); if (v) updateDimensionsBatch(ids, { style: { fontSize: v } }, { forceSidebar: true }); });
+      p.querySelectorAll('[data-bdimcol]').forEach(btn => btn.addEventListener('click', () => updateDimensionsBatch(ids, { style: { color: btn.dataset.bdimcol } }, { forceSidebar: true })));
+      return true;
+    }
+
+    if (onlyKey === 'terrain') {
+      const mods = ids.map(id => (state.terrainMods || []).find(m => m.id === id)).filter(Boolean);
+      const avgZ = mods.reduce((s, m) => s + (m.targetZ || 1975), 0) / Math.max(1, mods.length);
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${mods.length} Pads</span><span>Override All</span></div>
+        <div class="field">
+          <label>Target Elevation for All (m MSL)</label>
+          <div class="row-between">
+            <input type="number" id="inBatchPadZ" step="0.2" value="${avgZ.toFixed(1)}" style="flex:1;" />
+            <button type="button" class="btn" id="btnBatchPadZ">Apply</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Retaining Walls</label>
+          <div class="row-between" style="gap:4px;">
+            <button type="button" class="btn subtle" id="btnBatchPadWallOn" style="flex:1;">Walls ON</button>
+            <button type="button" class="btn subtle" id="btnBatchPadWallOff" style="flex:1;">Walls OFF</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Wall Placement</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn" data-bpadalign="inward" style="flex:1;">Inward</button>
+            <button type="button" class="seg-btn" data-bpadalign="center" style="flex:1;">Center</button>
+            <button type="button" class="seg-btn" data-bpadalign="outward" style="flex:1;">Outward</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Parapet Lip (m)</label>
+            <div class="row-between"><input type="number" id="inBatchPadPar" step="0.05" min="0" max="2.5" value="0.00" style="flex:1;" /><button type="button" class="btn" id="btnBatchPadPar">Set</button></div>
+          </div>
+          <div class="field">
+            <label>Plantation</label>
+            <div class="row-between" style="gap:3px;">
+              <button type="button" class="btn subtle" id="btnBatchPadPlantOn" style="flex:1;">On</button>
+              <button type="button" class="btn subtle" id="btnBatchPadPlantOff" style="flex:1;">Off</button>
+            </div>
+          </div>
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelector('#btnBatchPadZ').addEventListener('click', () => {
+        const v = parseFloat(p.querySelector('#inBatchPadZ').value);
+        if (Number.isFinite(v)) updateTerrainModsBatch(ids, { mode: 'flatten', targetZ: v }, { forceSidebar: true });
+      });
+      p.querySelector('#btnBatchPadWallOn').addEventListener('click', () => updateTerrainModsBatch(ids, { retainingWalls: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchPadWallOff').addEventListener('click', () => updateTerrainModsBatch(ids, { retainingWalls: false }, { forceSidebar: true }));
+      p.querySelectorAll('[data-bpadalign]').forEach(b => b.addEventListener('click', () => updateTerrainModsBatch(ids, { wallAlign: b.dataset.bpadalign }, { forceSidebar: true })));
+      p.querySelector('#btnBatchPadPar').addEventListener('click', () => {
+        const v = parseFloat(p.querySelector('#inBatchPadPar').value);
+        if (Number.isFinite(v)) updateTerrainModsBatch(ids, { parapetHeight: Math.max(0, v) }, { forceSidebar: true });
+      });
+      p.querySelector('#btnBatchPadPlantOn').addEventListener('click', () => updateTerrainModsBatch(ids, { planted: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchPadPlantOff').addEventListener('click', () => updateTerrainModsBatch(ids, { planted: false }, { forceSidebar: true }));
+      return true;
+    }
+
+    if (onlyKey === 'slab') {
+      const slabs = ids.map(id => (state.slabs || []).find(s => s.id === id)).filter(Boolean);
+      const avgZ = slabs.reduce((s, x) => s + (x.zTop || 1978), 0) / Math.max(1, slabs.length);
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${slabs.length} Slabs</span><span>Override All</span></div>
+        <div class="field-grid">
+          <div class="field"><label>Top Z (m MSL)</label><div class="row-between"><input type="number" id="inBatchSlZ" step="0.2" value="${avgZ.toFixed(1)}" style="flex:1;" /><button type="button" class="btn" id="btnBatchSlZ">Set</button></div></div>
+          <div class="field"><label>Thickness (m)</label><div class="row-between"><input type="number" id="inBatchSlT" step="0.05" min="0.15" max="1.5" value="0.35" style="flex:1;" /><button type="button" class="btn" id="btnBatchSlT">Set</button></div></div>
+        </div>
+        <div class="field">
+          <label>Support System</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn" data-bslsup="cantilever" style="flex:1;">Cantilever</button>
+            <button type="button" class="seg-btn" data-bslsup="columns" style="flex:1;">Columns</button>
+            <button type="button" class="seg-btn" data-bslsup="wall-core" style="flex:1;">Wall Core</button>
+          </div>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn subtle" id="btnBatchSlRailOn" style="flex:1;">Railings ON</button>
+          <button type="button" class="btn subtle" id="btnBatchSlRailOff" style="flex:1;">Railings OFF</button>
+          <input type="color" id="inBatchSlCol" value="#c4bcb0" title="Override Slab Color" />
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelector('#btnBatchSlZ').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchSlZ').value); if (Number.isFinite(v)) updateSlabsBatch(ids, { zTop: v }, { forceSidebar: true }); });
+      p.querySelector('#btnBatchSlT').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchSlT').value); if (Number.isFinite(v)) updateSlabsBatch(ids, { thickness: v }, { forceSidebar: true }); });
+      p.querySelectorAll('[data-bslsup]').forEach(b => b.addEventListener('click', () => updateSlabsBatch(ids, { supportMode: b.dataset.bslsup }, { forceSidebar: true })));
+      p.querySelector('#btnBatchSlRailOn').addEventListener('click', () => updateSlabsBatch(ids, { railing: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchSlRailOff').addEventListener('click', () => updateSlabsBatch(ids, { railing: false }, { forceSidebar: true }));
+      p.querySelector('#inBatchSlCol').addEventListener('change', (e) => updateSlabsBatch(ids, { color: e.target.value }, { forceSidebar: true }));
+      return true;
+    }
+
+    if (onlyKey === 'canopy') {
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${ids.length} Canopies</span><span>Override All</span></div>
+        <div class="field">
+          <label>Style</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn" data-bcnst="louvre" style="flex:1;">Louvre</button>
+            <button type="button" class="seg-btn" data-bcnst="pergola" style="flex:1;">Pergola</button>
+            <button type="button" class="seg-btn" data-bcnst="solid" style="flex:1;">Solid</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>Roof Form</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn" data-bcnrf="flat" style="flex:1;">Flat</button>
+            <button type="button" class="seg-btn" data-bcnrf="skillion" style="flex:1;">Skillion</button>
+            <button type="button" class="seg-btn" data-bcnrf="gable" style="flex:1;">Gable</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label>Clear H (m)</label><div class="row-between"><input type="number" id="inBatchCnH" step="0.2" min="1.8" max="10" value="3.2" style="flex:1;" /><button type="button" class="btn" id="btnBatchCnH">Set</button></div></div>
+          <div class="field"><label>Color</label><input type="color" id="inBatchCnCol" value="#9b8266" style="width:100%;height:26px;" /></div>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn subtle" id="btnBatchCnPostOn" style="flex:1;">Posts ON</button>
+          <button type="button" class="btn subtle" id="btnBatchCnPostOff" style="flex:1;">Posts OFF</button>
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelectorAll('[data-bcnst]').forEach(b => b.addEventListener('click', () => updateCanopiesBatch(ids, { style: b.dataset.bcnst }, { forceSidebar: true })));
+      p.querySelectorAll('[data-bcnrf]').forEach(b => b.addEventListener('click', () => updateCanopiesBatch(ids, { roofType: b.dataset.bcnrf }, { forceSidebar: true })));
+      p.querySelector('#btnBatchCnH').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchCnH').value); if (Number.isFinite(v)) updateCanopiesBatch(ids, { clearHeight: v }, { forceSidebar: true }); });
+      p.querySelector('#inBatchCnCol').addEventListener('change', (e) => updateCanopiesBatch(ids, { color: e.target.value }, { forceSidebar: true }));
+      p.querySelector('#btnBatchCnPostOn').addEventListener('click', () => updateCanopiesBatch(ids, { hasPosts: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchCnPostOff').addEventListener('click', () => updateCanopiesBatch(ids, { hasPosts: false }, { forceSidebar: true }));
+      return true;
+    }
+
+    if (onlyKey === 'circulation') {
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${ids.length} Ramps/Stairs</span><span>Override All</span></div>
+        <div class="field">
+          <label>Width for All (m)</label>
+          <div class="row-between"><input type="number" id="inBatchCircW" step="0.1" min="0.9" max="10" value="2.2" style="flex:1;" /><button type="button" class="btn" id="btnBatchCircW">Apply</button></div>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn subtle" id="btnBatchCircRailOn" style="flex:1;">Rails ON</button>
+          <button type="button" class="btn subtle" id="btnBatchCircRailOff" style="flex:1;">Rails OFF</button>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn subtle" id="btnBatchCircCutOn" style="flex:1;">Cut Soil ON</button>
+          <button type="button" class="btn subtle" id="btnBatchCircCutOff" style="flex:1;">Cut Soil OFF</button>
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelector('#btnBatchCircW').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchCircW').value); if (Number.isFinite(v)) updateCirculationsBatch(ids, { width: Math.max(0.9, v) }, { forceSidebar: true }); });
+      p.querySelector('#btnBatchCircRailOn').addEventListener('click', () => updateCirculationsBatch(ids, { railing: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchCircRailOff').addEventListener('click', () => updateCirculationsBatch(ids, { railing: false }, { forceSidebar: true }));
+      p.querySelector('#btnBatchCircCutOn').addEventListener('click', () => updateCirculationsBatch(ids, { cutSoil: true }, { forceSidebar: true }));
+      p.querySelector('#btnBatchCircCutOff').addEventListener('click', () => updateCirculationsBatch(ids, { cutSoil: false }, { forceSidebar: true }));
+      return true;
+    }
+
+    if (onlyKey === 'tree') {
+      p.innerHTML = `
+        <div class="panel-title"><span>Batch Override · ${ids.length} Trees</span><span>Override All</span></div>
+        <div class="field">
+          <label>Species / Form</label>
+          <div class="segmented" style="display:flex;">
+            <button type="button" class="seg-btn" data-btrkind="canopy" style="flex:1;">Canopy</button>
+            <button type="button" class="seg-btn" data-btrkind="conifer" style="flex:1;">Conifer</button>
+            <button type="button" class="seg-btn" data-btrkind="palm" style="flex:1;">Palm</button>
+            <button type="button" class="seg-btn" data-btrkind="shrub" style="flex:1;">Shrub</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label>Radius (m)</label><div class="row-between"><input type="number" id="inBatchTrR" step="0.2" min="0.5" max="12" value="3.4" style="flex:1;" /><button type="button" class="btn" id="btnBatchTrR">Set</button></div></div>
+          <div class="field"><label>Height (m)</label><div class="row-between"><input type="number" id="inBatchTrH" step="0.5" min="0.8" max="28" value="8.5" style="flex:1;" /><button type="button" class="btn" id="btnBatchTrH">Set</button></div></div>
+        </div>
+        <div class="row-between">
+          <input type="color" id="inBatchTrCol" value="#6c8a62" title="Override Foliage Color" />
+          <button type="button" class="btn" id="btnBatchTrSnapG" style="flex:1;">Snap All to Ground</button>
+        </div>
+      `;
+      body.appendChild(p);
+      p.querySelectorAll('[data-btrkind]').forEach(b => b.addEventListener('click', () => updatePlacedTreesBatch(ids, { kind: b.dataset.btrkind }, { forceSidebar: true })));
+      p.querySelector('#btnBatchTrR').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchTrR').value); if (Number.isFinite(v)) updatePlacedTreesBatch(ids, { radius: v }, { forceSidebar: true }); });
+      p.querySelector('#btnBatchTrH').addEventListener('click', () => { const v = parseFloat(p.querySelector('#inBatchTrH').value); if (Number.isFinite(v)) updatePlacedTreesBatch(ids, { height: v }, { forceSidebar: true }); });
+      p.querySelector('#inBatchTrCol').addEventListener('change', (e) => updatePlacedTreesBatch(ids, { color: e.target.value }, { forceSidebar: true }));
+      p.querySelector('#btnBatchTrSnapG').addEventListener('click', () => {
+        updatePlacedTreesBatch(ids, (t) => ({ z: Math.round((eng.getSupportSurfaceZ ? eng.getSupportSurfaceZ(t.x, t.y) : eng.getGroundZ(t.x, t.y)) * 100) / 100 }), { forceSidebar: true });
+      });
+      return true;
+    }
+
+    return false;
+  }
+
   function renderTabSelected(body) {
     if (state.selectedItem) {
-      if (state.selectedItem.kind === 'dim') {
+      if (state.selectedItem.kind === 'refimage') {
+        const im = (state.refImages || []).find(x => x.id === state.selectedItem.id);
+        if (im) { renderSelectedRefImage(body, im); return; }
+        state.selectedItem = null;
+      } else if (state.selectedItem.kind === 'dim') {
         const dim = state.dimensions.find(d => d.id === state.selectedItem.id);
         if (dim) { renderSelectedDim(body, dim); return; }
         state.selectedItem = null;
@@ -4375,9 +5227,10 @@
     }
 
     const showedFilter = renderSelectionFilterPanel(body);
+    const showedBatch = renderSameTypeBatchOverridePanel(body);
 
     if (state.selectedIds.length === 0) {
-      if (showedFilter) return;
+      if (showedFilter || showedBatch) return;
       body.innerHTML = `
         <div class="panel-section">
           <div class="panel-title">Site &amp; Program Summary</div>
@@ -4468,6 +5321,20 @@
               <button class="btn" id="sbApplyBatchRoof">Apply</button>
             </div>
           </div>
+          <div class="field">
+            <label>Set Foundation for All</label>
+            <div class="segmented" style="display:flex;">
+              <button type="button" class="seg-btn" id="sbBatchFndFill" style="flex:1;">Soil Fill</button>
+              <button type="button" class="seg-btn" id="sbBatchFndPosts" style="flex:1;">Lifted (Posts)</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Set Floors for All</label>
+            <div class="row-between">
+              <input type="number" id="sbBatchFloors" step="1" min="1" max="6" value="1" style="flex:1" />
+              <button class="btn" id="sbApplyBatchFloors">Apply</button>
+            </div>
+          </div>
           <div class="row-between">
             <button class="btn" id="sbBatchSnapZ" style="flex:1">Snap All Z to Ground</button>
             <button class="btn danger" id="sbBatchRemove">Remove</button>
@@ -4493,6 +5360,20 @@
           roofAngle: ang,
           roofOverhang: rt === 'flat' ? 0 : (v.roofOverhang > 0 ? v.roofOverhang : 0.5)
         })));
+      });
+      document.getElementById('sbBatchFndFill').addEventListener('click', () => {
+        updateVolumesBatch(selVols.map(v => ({ id: v.id, foundationMode: 'fill' })), { forceSidebar: true });
+      });
+      document.getElementById('sbBatchFndPosts').addEventListener('click', () => {
+        updateVolumesBatch(selVols.map(v => ({ id: v.id, foundationMode: 'posts' })), { forceSidebar: true });
+      });
+      document.getElementById('sbApplyBatchFloors').addEventListener('click', () => {
+        const nf = Math.max(1, Math.min(6, parseInt(document.getElementById('sbBatchFloors').value, 10) || 1));
+        updateVolumesBatch(selVols.map(v => {
+          const curF = Math.max(1, v.floors || 1);
+          const scale = Math.sqrt(curF / nf);
+          return { id: v.id, floors: nf, w: Math.max(0.8, v.w * scale), d: Math.max(0.8, v.d * scale) };
+        }), { forceSidebar: true });
       });
       document.getElementById('sbBatchSnapZ').addEventListener('click', () => {
         updateVolumesBatch(selVols.map(v => ({ id: v.id, zBase: Math.round(eng.getGroundZ(v.x, v.y) * 100) / 100 })));
@@ -5172,6 +6053,129 @@
       `).join('') + `</div>`;
     body.appendChild(layerPanel);
 
+    // Case-Study Reference Images Section in Right Sidebar Toolbar
+    const imgPanel = document.createElement('div');
+    imgPanel.className = 'panel-section';
+    imgPanel.id = 'sidebarImagesPanel';
+    const refImgs = state.refImages || [];
+    const activeIm = refImgs.find(x => x.id === state.selectedRefImageId) || refImgs[refImgs.length - 1] || null;
+    imgPanel.innerHTML = `
+      <div class="panel-title">
+        <span>Case-Study Images (${refImgs.length})</span>
+        <button type="button" class="btn ${state.refImagesVisible !== false ? 'active' : 'subtle'}" id="btnSideImgAllVis" style="padding:1px 6px;font-size:10px;">${state.refImagesVisible !== false ? 'All Shown' : 'All Hidden'}</button>
+      </div>
+      <div class="sidebar-img-dropzone" id="sideImgDropzone">
+        Drag &amp; drop PNG/JPG onto Plan, Section, or here
+        <div class="row-between" style="margin-top:5px;gap:4px;">
+          <button type="button" class="btn" id="btnSideImpPlanImg" style="flex:1;">+ Plan Img</button>
+          <button type="button" class="btn" id="btnSideImpSecImg" style="flex:1;">+ Section Img</button>
+        </div>
+      </div>
+      ${refImgs.length > 0 ? `
+        <div style="display:flex;flex-direction:column;gap:3px;max-height:110px;overflow-y:auto;">
+          ${refImgs.map(im => `
+            <div class="sidebar-img-row ${activeIm && im.id === activeIm.id ? 'active' : ''}" data-sideimg="${escapeHtml(im.id)}">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">
+                <strong>[${im.view === 'section' ? 'SEC' : 'PLN'}]</strong> ${escapeHtml(im.name)} (${im.widthM.toFixed(1)}m)
+              </span>
+              <button type="button" class="btn subtle" data-sideimgvis="${escapeHtml(im.id)}" style="padding:1px 5px;font-size:9.5px;">${im.visible ? 'Hide' : 'Show'}</button>
+              <button type="button" class="btn subtle danger" data-sideimgdel="${escapeHtml(im.id)}" style="padding:1px 5px;font-size:9.5px;">×</button>
+            </div>
+          `).join('')}
+        </div>
+        ${activeIm ? `
+          <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:5px;">
+            <div class="field">
+              <div class="row-between">
+                <label>Transparency / Opacity</label>
+                <span id="lblSideRefImgOp" style="font-size:10px;font-family:var(--mono);">${Math.round((Number(activeIm.opacity) || 0) * 100)}%</span>
+              </div>
+              <input type="range" id="rngSideRefImgOp" min="0" max="1" step="0.05" value="${Number(activeIm.opacity).toFixed(2)}" />
+            </div>
+            <div class="row-between" style="gap:4px;">
+              <button type="button" class="btn ${activeIm.front ? 'active' : 'subtle'}" id="btnSideImgFront" style="flex:1;">Bring Front</button>
+              <button type="button" class="btn ${!activeIm.front ? 'active' : 'subtle'}" id="btnSideImgBack" style="flex:1;">Send Back</button>
+            </div>
+            <div class="row-between" style="gap:4px;">
+              <button type="button" class="btn" id="btnSideImgCal" style="flex:1;">Manual 2-Pt</button>
+              <button type="button" class="btn" id="btnSideImgAuto" style="flex:1;">Auto Scale</button>
+              <button type="button" class="btn subtle" id="btnSideImgLock">${activeIm.locked ? 'Unlock' : 'Lock'}</button>
+            </div>
+          </div>
+        ` : ''}
+      ` : ''}
+    `;
+    body.appendChild(imgPanel);
+
+    imgPanel.querySelector('#btnSideImgAllVis').addEventListener('click', () => {
+      state.refImagesVisible = state.refImagesVisible === false;
+      refreshAll({ forceSidebar: true });
+    });
+    imgPanel.querySelector('#btnSideImpPlanImg').addEventListener('click', () => {
+      const fIn = document.getElementById('fileImportRefImg');
+      if (fIn) { _pendingImportImgView = 'plan'; fIn.value = ''; fIn.click(); }
+    });
+    imgPanel.querySelector('#btnSideImpSecImg').addEventListener('click', () => {
+      const fIn = document.getElementById('fileImportRefImg');
+      if (fIn) { _pendingImportImgView = 'section'; fIn.value = ''; fIn.click(); }
+    });
+    const dz = imgPanel.querySelector('#sideImgDropzone');
+    if (dz) {
+      dz.addEventListener('dragover', (ev) => { ev.preventDefault(); dz.classList.add('drag-over'); });
+      dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+      dz.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        dz.classList.remove('drag-over');
+        const files = ev.dataTransfer && ev.dataTransfer.files;
+        if (files && files.length) {
+          for (const f of files) {
+            if (f.type && f.type.startsWith('image/')) importRefImageFile(f, 'plan', null);
+          }
+        }
+      });
+    }
+    imgPanel.querySelectorAll('[data-sideimg]').forEach(row => {
+      row.addEventListener('click', (ev) => {
+        if (ev.target && ev.target.closest('button')) return;
+        state.selectedRefImageId = row.dataset.sideimg;
+        refreshAll({ forceSidebar: true });
+      });
+    });
+    imgPanel.querySelectorAll('[data-sideimgvis]').forEach(btn => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const im = (state.refImages || []).find(x => x.id === btn.dataset.sideimgvis);
+        if (im) updateRefImage(im.id, { visible: !im.visible }, { forceSidebar: true });
+      });
+    });
+    imgPanel.querySelectorAll('[data-sideimgdel]').forEach(btn => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        deleteRefImage(btn.dataset.sideimgdel);
+      });
+    });
+    if (activeIm) {
+      const rngOp = imgPanel.querySelector('#rngSideRefImgOp');
+      if (rngOp) {
+        rngOp.addEventListener('input', (ev) => {
+          const v = parseFloat(ev.target.value);
+          const lbl = imgPanel.querySelector('#lblSideRefImgOp');
+          if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+          updateRefImage(activeIm.id, { opacity: v }, { silentUndo: true });
+        });
+      }
+      const bF = imgPanel.querySelector('#btnSideImgFront');
+      if (bF) bF.addEventListener('click', () => bringRefImageFront(activeIm.id));
+      const bB = imgPanel.querySelector('#btnSideImgBack');
+      if (bB) bB.addEventListener('click', () => sendRefImageBack(activeIm.id));
+      const bC = imgPanel.querySelector('#btnSideImgCal');
+      if (bC) bC.addEventListener('click', () => startCalibrateRefImage(activeIm.id));
+      const bA = imgPanel.querySelector('#btnSideImgAuto');
+      if (bA) bA.addEventListener('click', () => autoScaleRefImage(activeIm.id, 'auto'));
+      const bL = imgPanel.querySelector('#btnSideImgLock');
+      if (bL) bL.addEventListener('click', () => updateRefImage(activeIm.id, { locked: !activeIm.locked }, { forceSidebar: true }));
+    }
+
     perfPanel.querySelectorAll('[data-rmode]').forEach(btn => {
       btn.addEventListener('click', () => setRenderMode(btn.dataset.rmode));
     });
@@ -5781,28 +6785,7 @@
     fileRefImg.addEventListener('change', (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const src = String(reader.result || '');
-        const imgEl = new Image();
-        imgEl.onload = () => {
-          const nw = imgEl.naturalWidth || 1000;
-          const nh = imgEl.naturalHeight || 700;
-          const auto = _detectAutoScaleForImage(f.name, imgEl, nw, nh, _pendingImportImgView);
-          const cleanName = f.name.replace(/\.[^.]+$/, '');
-          addRefImage({
-            name: cleanName,
-            view: _pendingImportImgView,
-            src,
-            naturalW: nw,
-            naturalH: nh,
-            widthM: auto.widthM,
-            scaleNote: auto.scaleNote
-          });
-        };
-        imgEl.src = src;
-      };
-      reader.readAsDataURL(f);
+      importRefImageFile(f, _pendingImportImgView, null);
     });
   }
   const btnMasterImgVis = document.getElementById('btnRefImgMasterVis');
@@ -5875,11 +6858,16 @@
       if (im) updateRefImage(im.id, { locked: !im.locked });
     });
   }
-  const btnRefLayer = document.getElementById('btnRefImgLayer');
-  if (btnRefLayer) {
-    btnRefLayer.addEventListener('click', () => {
-      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId);
-      if (im) updateRefImage(im.id, { front: !im.front });
+  const btnRefFront = document.getElementById('btnRefImgFront');
+  if (btnRefFront) {
+    btnRefFront.addEventListener('click', () => {
+      if (state.selectedRefImageId) bringRefImageFront(state.selectedRefImageId);
+    });
+  }
+  const btnRefBack = document.getElementById('btnRefImgBack');
+  if (btnRefBack) {
+    btnRefBack.addEventListener('click', () => {
+      if (state.selectedRefImageId) sendRefImageBack(state.selectedRefImageId);
     });
   }
   const btnRefDel = document.getElementById('btnRefImgDelete');
@@ -6409,10 +7397,28 @@
     addRefImage,
     updateRefImage,
     deleteRefImage,
+    bringRefImageFront,
+    sendRefImageBack,
+    importRefImageFile,
     autoScaleRefImage,
     applyRefImageCalibration,
     startCalibrateRefImage,
     toggleImageToolbar,
+    normalizeDimStyle,
+    updateDimensionsBatch,
+    updateAnnotationsBatch,
+    updateTerrainModsBatch,
+    updateSlabsBatch,
+    updateCanopiesBatch,
+    updateCirculationsBatch,
+    updatePlacedTreesBatch,
+    updateWaterwaysBatch,
+    updateWaterNodesBatch,
+    addDimension,
+    addSectionDimension,
+    updateDimension,
+    addAnnotation,
+    updateAnnotation,
     set3DProjection,
     saveViewportView,
     applyViewportView,

@@ -1350,10 +1350,18 @@
 
         if (this.transformOrig.itemKind === 'tree') {
           const wp = this.fromThree(grp.position);
+          const supZ = eng.getSupportSurfaceZ
+            ? eng.getSupportSurfaceZ(wp.x, wp.y)
+            : (eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y));
+          let nextZ = supZ;
+          if (activeAxis === 'Y') {
+            nextZ = Math.abs(wp.z - supZ) <= 0.55 ? supZ : wp.z;
+          }
+          grp.position.y = nextZ - this.zDatum;
           this.api.updatePlacedTree(this.transformOrig.itemId, {
             x: Math.round(wp.x * 100) / 100,
             y: Math.round(wp.y * 100) / 100,
-            z: Math.round(wp.z * 100) / 100
+            z: Math.round(nextZ * 100) / 100
           }, { silentUndo: true, skip3DTransformSync: true, sourceView: '3d' });
           return;
         }

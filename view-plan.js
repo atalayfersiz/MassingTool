@@ -246,6 +246,52 @@
         }
       });
 
+      // Drag-and-drop Case-Study image files directly onto Plan viewport
+      const vpPlanEl = this.canvas.parentElement;
+      if (vpPlanEl) {
+        let dragDepth = 0;
+        const hasImageFiles = (dt) => {
+          if (!dt) return false;
+          if (dt.items && dt.items.length) {
+            return [...dt.items].some(it => it.kind === 'file' && (!it.type || it.type.startsWith('image/')));
+          }
+          return dt.types && [...dt.types].includes('Files');
+        };
+        vpPlanEl.addEventListener('dragenter', (ev) => {
+          if (!hasImageFiles(ev.dataTransfer)) return;
+          ev.preventDefault();
+          dragDepth++;
+          vpPlanEl.classList.add('img-drag-over');
+        });
+        vpPlanEl.addEventListener('dragover', (ev) => {
+          if (!hasImageFiles(ev.dataTransfer)) return;
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+          vpPlanEl.classList.add('img-drag-over');
+        });
+        vpPlanEl.addEventListener('dragleave', () => {
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0) vpPlanEl.classList.remove('img-drag-over');
+        });
+        vpPlanEl.addEventListener('drop', (ev) => {
+          const files = ev.dataTransfer && ev.dataTransfer.files;
+          if (!files || !files.length) return;
+          const imgFiles = [...files].filter(f => !f.type || f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name || ''));
+          if (!imgFiles.length) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          dragDepth = 0;
+          vpPlanEl.classList.remove('img-drag-over');
+          const pos = this._getPointerPos(ev);
+          const world = this.screenToWorld(pos.x, pos.y);
+          for (const f of imgFiles) {
+            if (this.api.importRefImageFile) {
+              this.api.importRefImageFile(f, 'plan', { x: world.x, y: world.y });
+            }
+          }
+        });
+      }
+
       this.canvas.addEventListener('pointerdown', (e) => {
         const pos = this._getPointerPos(e);
         const world = this.screenToWorld(pos.x, pos.y);
@@ -489,11 +535,17 @@
           const secHandle = this._hitTestSectionHandles(pos.x, pos.y, true);
           if (secHandle) {
             this.api.pushUndo();
+            let altCopied = false;
+            if (e.altKey && (secHandle === 'center' || secHandle === 'body') && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'section', id: state.activePlaneId, skipUndo: true });
+              if (dup && dup.item) altCopied = true;
+            }
             this.dragState = {
               type: (secHandle === 'center' || secHandle === 'body') ? 'sec-move' : 'sec-rotate',
               handle: secHandle,
               startWorld: world,
-              origPlane: { ...this.api.getActivePlane() }
+              origPlane: { ...this.api.getActivePlane() },
+              altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
             return;
@@ -615,19 +667,44 @@
           return;
         }
 
-        // 5. Dimension text box -> select & allow drag to move whole dimension
+        // 5. Dimension text box -> select & drag (Shift multi-select, Alt+Drag copies!)
         const dimBoxHit = this._hitTestDimTextBox(pos.x, pos.y);
         if (dimBoxHit) {
           const dim = state.dimensions.find(d => d.id === dimBoxHit.id);
           if (dim) {
-            this.api.selectItem('dim', dim.id);
+            if (e.shiftKey) {
+              this.api.toggleSelectItem('dim', dim.id);
+              this.render();
+              return;
+            }
+            const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('dim', dim.id);
+            if (!alreadyInSel) this.api.selectItem('dim', dim.id);
+            let stNow = this.api.getState();
+            let dragDimIds = (stNow.multiSelected && stNow.multiSelected.dim && stNow.multiSelected.dim.length) ? stNow.multiSelected.dim.slice() : [dim.id];
             this.api.pushUndo();
+            let altCopied = false;
+            if (e.altKey && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'dim', ids: dragDimIds, skipUndo: true });
+              if (dup && dup.ids && dup.ids.length) {
+                dragDimIds = dup.ids;
+                altCopied = true;
+              }
+            }
+            const stUse = this.api.getState();
+            const origDims = {};
+            for (const did of dragDimIds) {
+              const dm = stUse.dimensions.find(x => x.id === did && x.view === 'plan');
+              if (dm) origDims[did] = { p1: { ...dm.p1 }, p2: { ...dm.p2 } };
+            }
             this.dragState = {
               type: 'dim-move',
-              dimId: dim.id,
+              dimId: dragDimIds[0],
+              dimIds: dragDimIds,
+              origDims,
               startWorld: world,
               origP1: { ...dim.p1 },
-              origP2: { ...dim.p2 }
+              origP2: { ...dim.p2 },
+              altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
             this.render();
@@ -635,21 +712,48 @@
           }
         }
 
-        // 6. Annotations (Text & Line/Arrow) when visible
+        // 6. Annotations (Text & Line/Arrow) when visible — Shift multi-select, Alt+Drag copies!
         if (state.layers.annotations) {
           const annHit = this._hitTestAnnotations(pos.x, pos.y);
           if (annHit) {
             const ann = annHit.ann;
-            this.api.selectItem(ann.type, ann.id);
+            if (e.shiftKey) {
+              this.api.toggleSelectItem(ann.type, ann.id);
+              this.render();
+              return;
+            }
+            const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id);
+            if (!alreadyInSel) this.api.selectItem(ann.type, ann.id);
+            let stNow = this.api.getState();
+            let dragAnnIds = (stNow.multiSelected && stNow.multiSelected.annotation && stNow.multiSelected.annotation.length) ? stNow.multiSelected.annotation.slice() : [ann.id];
             this.api.pushUndo();
+            let altCopied = false;
+            if (e.altKey && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'annotation', ids: dragAnnIds, skipUndo: true });
+              if (dup && dup.ids && dup.ids.length) {
+                dragAnnIds = dup.ids;
+                altCopied = true;
+              }
+            }
+            const stUse = this.api.getState();
+            const origAnns = {};
+            for (const aid of dragAnnIds) {
+              const a = (stUse.annotations || []).find(x => x.id === aid && x.view === 'plan');
+              if (a) {
+                origAnns[aid] = a.type === 'text'
+                  ? { type: 'text', x: a.x, y: a.y }
+                  : { type: 'line', p1: { ...a.p1 }, p2: { ...a.p2 } };
+              }
+            }
             this.dragState = {
               type: 'ann-move',
-              annId: ann.id,
+              annId: dragAnnIds[0],
+              annIds: dragAnnIds,
+              origAnns,
               kind: ann.type,
               startWorld: world,
-              orig: ann.type === 'text'
-                ? { x: ann.x, y: ann.y }
-                : { p1: { ...ann.p1 }, p2: { ...ann.p2 } }
+              orig: ann.type === 'text' ? { x: ann.x, y: ann.y } : { p1: { ...ann.p1 }, p2: { ...ann.p2 } },
+              altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
             this.render();
@@ -657,27 +761,33 @@
           }
         }
 
-        // 7. Unselected / any section plane clickable ONLY from its text box
+        // 7. Unselected / any section plane clickable ONLY from its text box (Alt+Drag copies Section!)
         const secBoxHit = this._hitTestSectionTextBoxes(pos.x, pos.y);
         if (secBoxHit) {
           if (this.api.setActivePlane && secBoxHit.planeId !== state.activePlaneId) {
             this.api.setActivePlane(secBoxHit.planeId, true);
           }
-          const plane = this.api.getActivePlane();
+          let plane = this.api.getActivePlane();
           this.api.selectItem('section', plane ? plane.id : secBoxHit.planeId);
+          let altCopied = false;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'section', id: plane ? plane.id : secBoxHit.planeId });
+            if (dup && dup.item) { plane = dup.item; altCopied = true; }
+          }
           this.dragState = {
-            type: (secBoxHit.handle === 'a' || secBoxHit.handle === 'b') ? 'sec-rotate' : 'sec-move',
+            type: (!altCopied && (secBoxHit.handle === 'a' || secBoxHit.handle === 'b')) ? 'sec-rotate' : 'sec-move',
             handle: secBoxHit.handle,
             startPos: pos,
             startWorld: world,
-            origPlane: { ...this.api.getActivePlane() }
+            origPlane: { ...(plane || this.api.getActivePlane()) },
+            altCopied
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
         }
 
-        // 7b. Water Nodes & Selected Waterway Vertex Handles
+        // 7b. Water Nodes & Selected Waterway Vertex Handles (Alt+Drag copies Water Node!)
         if (state.selectedItem && state.selectedItem.kind === 'waterway') {
           const wvHit = this._hitTestWaterwayVertex(pos.x, pos.y);
           if (wvHit) {
@@ -693,11 +803,23 @@
         }
         const wnHit = this._hitTestWaterNode(pos.x, pos.y);
         if (wnHit) {
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('waternode', wnHit.id);
+            this.render();
+            return;
+          }
           this.api.selectItem('waternode', wnHit.id);
           this.api.pushUndo();
+          let targetWnId = wnHit.id;
+          let altCopied = false;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'waternode', id: wnHit.id, skipUndo: true });
+            if (dup && dup.id) { targetWnId = dup.id; altCopied = true; }
+          }
           this.dragState = {
             type: 'wn-move',
-            wnId: wnHit.id
+            wnId: targetWnId,
+            altCopied
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
@@ -942,9 +1064,14 @@
           return;
         }
 
-        // 8d. Placed Tree hit -> select & move (Alt+Drag copies!)
+        // 8d. Placed Tree hit -> select & move (Shift multi-select, Alt+Drag copies, auto-snaps to terrain/pad/slab!)
         const hitTree = this._hitTestPlacedTree(pos.x, pos.y);
         if (hitTree) {
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('tree', hitTree.id);
+            this.render();
+            return;
+          }
           this.api.selectItem('tree', hitTree.id);
           this.api.pushUndo();
           let targetTreeId = hitTree.id;
@@ -959,26 +1086,54 @@
           return;
         }
 
-        // 8e. Drawn Waterway body hit -> select
+        // 8e. Drawn Waterway body hit -> select & drag (Shift multi-select, Alt+Drag copies!)
         const hitWw = this._hitTestWaterwayBody(world.x, world.y);
         if (hitWw) {
+          if (e.shiftKey) {
+            this.api.toggleSelectItem('waterway', hitWw.id);
+            this.render();
+            return;
+          }
           this.api.selectItem('waterway', hitWw.id);
+          this.api.pushUndo();
+          let targetWw = hitWw;
+          let altCopied = false;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'waterway', id: hitWw.id, skipUndo: true });
+            if (dup && dup.item) { targetWw = dup.item; altCopied = true; }
+          }
+          this.dragState = {
+            type: 'ww-move',
+            wwId: targetWw.id,
+            startWorld: world,
+            origPts: (targetWw.pts || []).map(p => ({ x: p.x, y: p.y })),
+            altCopied
+          };
+          this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
         }
 
-        // 8f. Unlocked Case-Study Plan Reference Image body hit -> select & move
+        // 8f. Unlocked Case-Study Plan Reference Image body hit -> select & move (Alt+Drag copies!)
         const hitRefImg = this._hitTestRefImageBody(world.x, world.y);
         if (hitRefImg) {
+          let targetImg = hitRefImg;
+          let altCopied = false;
           state.selectedRefImageId = hitRefImg.id;
-          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+          this.api.selectItem('refimage', hitRefImg.id, false);
           this.api.pushUndo();
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'refimage', id: hitRefImg.id, skipUndo: true });
+            if (dup && dup.item) { targetImg = dup.item; altCopied = true; }
+          }
+          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
           this.dragState = {
             type: 'refimg-move',
-            imgId: hitRefImg.id,
+            imgId: targetImg.id,
             startWorld: world,
-            origX: hitRefImg.x,
-            origY: hitRefImg.y
+            origX: targetImg.x,
+            origY: targetImg.y,
+            altCopied
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
@@ -1087,7 +1242,23 @@
         }
 
         if (this.dragState.type === 'tree-move') {
-          this.api.updatePlacedTree(this.dragState.treeId, { x: world.x, y: world.y }, { silentUndo: true, sourceView: 'plan' });
+          const eng = window.GROUNDWORK_ENGINE;
+          const supZ = eng.getSupportSurfaceZ
+            ? eng.getSupportSurfaceZ(world.x, world.y)
+            : (eng.getPadGroundZ ? eng.getPadGroundZ(world.x, world.y) : eng.getGroundZ(world.x, world.y));
+          this.api.updatePlacedTree(this.dragState.treeId, {
+            x: world.x,
+            y: world.y,
+            z: Math.round(supZ * 100) / 100
+          }, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'ww-move') {
+          const dx = world.x - this.dragState.startWorld.x;
+          const dy = world.y - this.dragState.startWorld.y;
+          const pts = (this.dragState.origPts || []).map(p => ({ x: p.x + dx, y: p.y + dy }));
+          this.api.updateWaterway(this.dragState.wwId, { pts }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
 
@@ -1115,14 +1286,26 @@
         if (this.dragState.type === 'dim-move') {
           const dx = world.x - this.dragState.startWorld.x;
           const dy = world.y - this.dragState.startWorld.y;
-          const p1x = this.dragState.origP1.x + dx;
-          const p1y = this.dragState.origP1.y + dy;
-          const p2x = this.dragState.origP2.x + dx;
-          const p2y = this.dragState.origP2.y + dy;
-          this.api.updateDimension(this.dragState.dimId, {
-            p1: { x: p1x, y: p1y, z: window.GROUNDWORK_ENGINE.getGroundZ(p1x, p1y) },
-            p2: { x: p2x, y: p2y, z: window.GROUNDWORK_ENGINE.getGroundZ(p2x, p2y) }
-          }, { silentUndo: true });
+          const entries = Object.entries(this.dragState.origDims || {});
+          if (entries.length > 1) {
+            for (const [did, o] of entries) {
+              const p1x = o.p1.x + dx, p1y = o.p1.y + dy;
+              const p2x = o.p2.x + dx, p2y = o.p2.y + dy;
+              this.api.updateDimension(did, {
+                p1: { x: p1x, y: p1y, z: window.GROUNDWORK_ENGINE.getGroundZ(p1x, p1y) },
+                p2: { x: p2x, y: p2y, z: window.GROUNDWORK_ENGINE.getGroundZ(p2x, p2y) }
+              }, { silentUndo: true, sourceView: 'plan' });
+            }
+          } else {
+            const p1x = this.dragState.origP1.x + dx;
+            const p1y = this.dragState.origP1.y + dy;
+            const p2x = this.dragState.origP2.x + dx;
+            const p2y = this.dragState.origP2.y + dy;
+            this.api.updateDimension(this.dragState.dimId, {
+              p1: { x: p1x, y: p1y, z: window.GROUNDWORK_ENGINE.getGroundZ(p1x, p1y) },
+              p2: { x: p2x, y: p2y, z: window.GROUNDWORK_ENGINE.getGroundZ(p2x, p2y) }
+            }, { silentUndo: true });
+          }
           return;
         }
 
@@ -1138,7 +1321,19 @@
         if (this.dragState.type === 'ann-move') {
           const dx = world.x - this.dragState.startWorld.x;
           const dy = world.y - this.dragState.startWorld.y;
-          if (this.dragState.kind === 'text') {
+          const entries = Object.entries(this.dragState.origAnns || {});
+          if (entries.length > 1) {
+            for (const [aid, o] of entries) {
+              if (o.type === 'text') {
+                this.api.updateAnnotation(aid, { x: o.x + dx, y: o.y + dy }, { silentUndo: true, sourceView: 'plan' });
+              } else {
+                this.api.updateAnnotation(aid, {
+                  p1: { x: o.p1.x + dx, y: o.p1.y + dy },
+                  p2: { x: o.p2.x + dx, y: o.p2.y + dy }
+                }, { silentUndo: true, sourceView: 'plan' });
+              }
+            }
+          } else if (this.dragState.kind === 'text') {
             this.api.updateAnnotation(this.dragState.annId, {
               x: this.dragState.orig.x + dx,
               y: this.dragState.orig.y + dy
@@ -1283,10 +1478,14 @@
           let lx = dx * c + dy * s;
           let ly = -dx * s + dy * c;
 
+          let snappedU = false;
+          let snappedV = false;
           if (state.layers.snap !== false) {
             const rzs = this._computeResizeSnap(orig, origDims, h, lx, ly, symmetric, state);
             lx = rzs.lx;
             ly = rzs.ly;
+            snappedU = !!rzs.snappedU;
+            snappedV = !!rzs.snappedV;
             this.snapGuides = rzs.guides || [];
           } else {
             this.snapGuides = [];
@@ -1319,7 +1518,11 @@
             const maxSide = footprintArea / minSide;
             const hasU = h.includes('e') || h.includes('w');
             const hasV = h.includes('n') || h.includes('s');
-            const driveU = hasU && (!hasV || Math.abs(rawEffW - origDims.w) >= Math.abs(rawEffD - origDims.d));
+            let driveU = hasU && (!hasV || Math.abs(rawEffW - origDims.w) >= Math.abs(rawEffD - origDims.d));
+            if (hasU && hasV) {
+              if (snappedU && !snappedV) driveU = true;
+              else if (snappedV && !snappedU) driveU = false;
+            }
             if (driveU) {
               newW = Math.max(minSide, Math.min(maxSide, rawEffW / lin));
               newD = footprintArea / newW;
@@ -1648,7 +1851,7 @@
             } else if (tk === 'canopy') {
               this.api.addCanopy({ shape: 'rect', pts, rotDeg });
             } else {
-              this.api.addTerrainMod({ shape: 'rect', pts, rotDeg, mode: 'flatten', retainingWalls: true });
+              this.api.addTerrainMod({ shape: 'rect', pts, rotDeg, mode: 'flatten', retainingWalls: false });
             }
             this.api.setTool('select');
           }
@@ -1854,7 +2057,15 @@
     _hitTestDimTextBox(sx, sy) {
       for (let i = this.dimHitBoxes.length - 1; i >= 0; i--) {
         const b = this.dimHitBoxes[i];
-        if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) return b;
+        if (b.ang !== undefined && b.cx !== undefined && b.cy !== undefined) {
+          const dx = sx - b.cx, dy = sy - b.cy;
+          const c = Math.cos(-b.ang), s = Math.sin(-b.ang);
+          const lx = dx * c - dy * s;
+          const ly = dx * s + dy * c;
+          if (Math.abs(lx) <= b.w * 0.5 + 3 && Math.abs(ly) <= b.h * 0.5 + 3) return b;
+        } else if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
+          return b;
+        }
       }
       return null;
     }
@@ -2434,7 +2645,8 @@
 
       // Saved Plan dimensions + draft
       for (const dim of state.dimensions.filter(d => d.view === 'plan')) {
-        const isSelDim = !!(state.selectedItem && state.selectedItem.kind === 'dim' && state.selectedItem.id === dim.id);
+        const isSelDim = !!(state.selectedItem && state.selectedItem.kind === 'dim' && state.selectedItem.id === dim.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('dim', dim.id));
         this._drawDimension(ctx, dim, false, isSelDim, pal);
       }
       if (this.dimDraft) {
@@ -2444,7 +2656,8 @@
       // Plan Annotations (Lines/Arrows & Text)
       if (state.layers.annotations) {
         for (const ann of (state.annotations || []).filter(a => a.view === 'plan')) {
-          const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id);
+          const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id) ||
+            !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id));
           if (ann.type === 'line') this._drawLineAnnotation(ctx, ann, false, isSelAnn, pal);
           else if (ann.type === 'text') this._drawTextAnnotation(ctx, ann, isSelAnn, pal);
         }
@@ -2957,53 +3170,169 @@
       const s1 = this.worldToScreen(p1.x, p1.y);
       const s2 = this.worldToScreen(p2.x, p2.y);
       const dHoriz = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-      const dz = p2.z - p1.z;
+      const dz = (p2.z || 0) - (p1.z || 0);
       const slope = dHoriz > 0.1 ? (Math.abs(dz) / dHoriz) * 100 : 0;
-      const screenDist = Math.hypot(s2.x - s1.x, s2.y - s1.y);
+      const dx = s2.x - s1.x;
+      const dy = s2.y - s1.y;
+      const screenDist = Math.hypot(dx, dy);
+
+      const st = this.api.normalizeDimStyle
+        ? this.api.normalizeDimStyle(dim.style || this.api.getState().dimStyle)
+        : { tick: 'slash', lineStyle: 'solid', textPos: 'above', fontSize: 11, color: 'ink', precision: 2, extLines: true };
+      const col = isDraft ? pal.dimDraft : this._resolveAnnColor(st.color, pal);
 
       ctx.save();
-      ctx.strokeStyle = isDraft ? pal.dimDraft : pal.dimStroke;
+      ctx.strokeStyle = col;
+      ctx.fillStyle = col;
       ctx.lineWidth = isSelected ? 1.9 : 1.25;
-      if (isDraft) ctx.setLineDash([4, 3]);
+      if (isDraft || st.lineStyle === 'dashed') ctx.setLineDash([5, 3]);
       ctx.beginPath();
       ctx.moveTo(s1.x, s1.y);
       ctx.lineTo(s2.x, s2.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (const s of [s1, s2]) {
-        ctx.fillStyle = isSelected ? pal.handleFill : pal.dimStroke;
-        ctx.strokeStyle = isDraft ? pal.dimDraft : pal.dimStroke;
-        ctx.lineWidth = isSelected ? 1.7 : 1.1;
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, isSelected ? 5.2 : 2.8, 0, Math.PI * 2);
-        ctx.fill();
-        if (isSelected) ctx.stroke();
+      // Endpoint ticks / arrowheads / dots / extension witness lines
+      if (screenDist > 2) {
+        const ux = dx / screenDist, uy = dy / screenDist;
+        const nx = -uy, ny = ux;
+        if (st.extLines) {
+          ctx.lineWidth = 0.9;
+          ctx.globalAlpha = 0.72;
+          for (const s of [s1, s2]) {
+            ctx.beginPath();
+            ctx.moveTo(s.x - nx * 6, s.y - ny * 6);
+            ctx.lineTo(s.x + nx * 6, s.y + ny * 6);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = isSelected ? 1.8 : 1.35;
+        if (st.tick === 'arrow') {
+          this._drawCap(ctx, s1, -ux, -uy, 'arrow', 1.3, col);
+          this._drawCap(ctx, s2, ux, uy, 'arrow', 1.3, col);
+        } else if (st.tick === 'dot') {
+          for (const s of [s1, s2]) {
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, 3.0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (st.tick === 'pipe') {
+          for (const s of [s1, s2]) {
+            ctx.beginPath();
+            ctx.moveTo(s.x - nx * 5.5, s.y - ny * 5.5);
+            ctx.lineTo(s.x + nx * 5.5, s.y + ny * 5.5);
+            ctx.stroke();
+          }
+        } else {
+          // Architectural 45° slash
+          const rx = (ux + nx) * 0.7071 * 5.5;
+          const ry = (uy + ny) * 0.7071 * 5.5;
+          for (const s of [s1, s2]) {
+            ctx.beginPath();
+            ctx.moveTo(s.x - rx, s.y - ry);
+            ctx.lineTo(s.x + rx, s.y + ry);
+            ctx.stroke();
+          }
+        }
       }
 
-      // Auto-hide dimension text box when zoomed out enough (unless selected or draft)
-      const showBox = isDraft || isSelected || (this.cam.pxPerM >= 4.6 && screenDist >= 54);
+      if (isSelected) {
+        for (const s of [s1, s2]) {
+          ctx.fillStyle = pal.handleFill;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // Parallel rotated dimension label (always oriented cleanly left-to-right / bottom-up along dim line!)
+      const showBox = isDraft || isSelected || (this.cam.pxPerM >= 4.0 && screenDist >= 42);
       if (showBox) {
         const mx = (s1.x + s2.x) * 0.5;
         const my = (s1.y + s2.y) * 0.5;
-        const label = `${dHoriz.toFixed(2)} m · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(2)} m (${slope.toFixed(0)}%)`;
-        ctx.font = '500 10.5px ui-monospace, monospace';
+        let ang = screenDist > 1 ? Math.atan2(dy, dx) : 0;
+        if (ang > Math.PI * 0.5) ang -= Math.PI;
+        else if (ang < -Math.PI * 0.5) ang += Math.PI;
+
+        const prec = st.precision;
+        const label = `${dHoriz.toFixed(prec)} m · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(prec)}m (${slope.toFixed(0)}%)`;
+        const fs = st.fontSize || 11;
+        ctx.font = `600 ${fs}px ui-monospace, monospace`;
         const tw = ctx.measureText(label).width + 10;
-        const bx = mx - tw * 0.5;
-        const by = my - 18;
-        const bh = 17;
+        const bh = fs + 6;
+        const offY = st.textPos === 'center' ? 0 : -(bh * 0.5 + 5);
+
+        ctx.save();
+        ctx.translate(mx, my);
+        ctx.rotate(ang);
         ctx.fillStyle = pal.dimBg;
-        ctx.strokeStyle = isSelected ? pal.ink : pal.dimBorder;
-        ctx.lineWidth = isSelected ? 1.6 : 1;
-        ctx.fillRect(bx, by, tw, bh);
-        ctx.strokeRect(bx, by, tw, bh);
-        ctx.fillStyle = pal.ink;
+        ctx.strokeStyle = isSelected ? col : pal.dimBorder;
+        ctx.lineWidth = isSelected ? 1.5 : 0.9;
+        this._roundRect(ctx, -tw * 0.5, offY - bh * 0.5, tw, bh, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = col;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, mx, by + bh * 0.5);
+        ctx.fillText(label, 0, offY + 0.5);
+        ctx.restore();
+
         if (!isDraft && dim.id) {
-          this.dimHitBoxes.push({ id: dim.id, x: bx, y: by, w: tw, h: bh });
+          const cxBox = mx - Math.sin(ang) * offY;
+          const cyBox = my + Math.cos(ang) * offY;
+          this.dimHitBoxes.push({ id: dim.id, cx: cxBox, cy: cyBox, x: cxBox - tw * 0.5, y: cyBox - bh * 0.5, w: tw, h: bh, ang });
         }
+      }
+      ctx.restore();
+    }
+
+    _drawPolyObjectDims(ctx, pts, pal, isSelected = false) {
+      if (!pts || pts.length < 3) return;
+      const n = pts.length;
+      // Compute CCW orientation so outward normal points cleanly outside the object
+      let signed2 = 0;
+      for (let i = 0; i < n; i++) {
+        const a = pts[i], b = pts[(i + 1) % n];
+        signed2 += a.x * b.y - b.x * a.y;
+      }
+      const ccw = signed2 >= 0 ? 1 : -1;
+      // For rectangles (4 pts), label the first 2 adjacent sides (W & D) to avoid clutter; for polygons, label all edges >= 1.5m
+      const maxEdges = n === 4 ? 2 : n;
+      ctx.save();
+      ctx.font = '600 9px ui-monospace, monospace';
+      for (let i = 0; i < maxEdges; i++) {
+        const a = pts[i], b = pts[(i + 1) % n];
+        const wLen = Math.hypot(b.x - a.x, b.y - a.y);
+        if (wLen < 1.2) continue;
+        const sa = this.worldToScreen(a.x, a.y);
+        const sb = this.worldToScreen(b.x, b.y);
+        const sLen = Math.hypot(sb.x - sa.x, sb.y - sa.y);
+        if (!isSelected && sLen < 34) continue;
+        const tx = (b.x - a.x) / wLen, ty = (b.y - a.y) / wLen;
+        const outWx = ccw > 0 ? ty : -ty;
+        const outWy = ccw > 0 ? -tx : tx;
+        const midW = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+        const offM = 10 / Math.max(1, this.cam.pxPerM);
+        const pOut = this.worldToScreen(midW.x + outWx * offM, midW.y + outWy * offM);
+        let ang = Math.atan2(sb.y - sa.y, sb.x - sa.x);
+        if (ang > Math.PI * 0.5) ang -= Math.PI;
+        else if (ang < -Math.PI * 0.5) ang += Math.PI;
+        const txt = `${Number(wLen.toFixed(1))} m`;
+        ctx.save();
+        ctx.translate(pOut.x, pOut.y);
+        ctx.rotate(ang);
+        const tw = ctx.measureText(txt).width + 6;
+        ctx.fillStyle = pal.dimBg;
+        ctx.fillRect(-tw * 0.5, -6, tw, 12);
+        ctx.fillStyle = isSelected ? pal.ink : pal.inkSoft;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(txt, 0, 0.5);
+        ctx.restore();
       }
       ctx.restore();
     }
@@ -3412,16 +3741,18 @@
         if (dragIds.has(m.id)) continue;
         if (m.pts && m.pts.length >= 3) {
           const obb = window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(m);
-          targets.push({
-            id: m.id,
-            ref: m.name,
-            x: obb.cx,
-            y: obb.cy,
-            w: obb.w,
-            d: obb.d,
-            rot: obb.rot
-          });
+          targets.push({ id: m.id, ref: m.name, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot });
         }
+      }
+      for (const s of (state.slabs || [])) {
+        if (dragIds.has(s.id) || !s.pts || s.pts.length < 3) continue;
+        const obb = window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(s);
+        targets.push({ id: s.id, ref: s.name, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot });
+      }
+      for (const cn of (state.canopies || [])) {
+        if (dragIds.has(cn.id) || !cn.pts || cn.pts.length < 3) continue;
+        const obb = window.GROUNDWORK_SITE_TOOLS.getTerrainModOBB(cn);
+        targets.push({ id: cn.id, ref: cn.name, x: obb.cx, y: obb.cy, w: obb.w, d: obb.d, rot: obb.rot });
       }
 
       let bestU = null;
@@ -3646,7 +3977,9 @@
 
     _computeResizeSnap(orig, origDims, handle, lx, ly, symmetric, state) {
       const eng = window.GROUNDWORK_ENGINE;
-      const snapTol = Math.max(0.18, Math.min(0.45, 5 / Math.max(0.5, this.cam.pxPerM)));
+      // Tiered screen-adaptive tolerance: strong magnetic catch for adjacent masses, refined catch for mid-range flush alignment
+      const nearTol = Math.max(0.45, Math.min(1.15, 10 / Math.max(0.5, this.cam.pxPerM)));
+      const flushTol = Math.max(0.35, Math.min(0.65, 6.5 / Math.max(0.5, this.cam.pxPerM)));
       const rot = orig.rot || 0;
       const c = Math.cos(rot), s = Math.sin(rot);
       const wantU = handle.includes('e') || handle.includes('w');
@@ -3654,36 +3987,50 @@
 
       const uHalf0 = origDims.w * 0.5;
       const vHalf0 = origDims.d * 0.5;
-      const startU = handle.includes('e') ? uHalf0 : (handle.includes('w') ? -uHalf0 : 0);
-      const startV = handle.includes('n') ? vHalf0 : (handle.includes('s') ? -vHalf0 : 0);
 
       let bestU = null;
       let bestV = null;
 
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const resizeTargets = [];
+      const addTarget = (pts, targetRot, name) => {
+        if (!pts || pts.length < 2) return;
+        const dRot = (targetRot || 0) - rot;
+        const isOrtho = Math.abs(Math.sin(dRot)) <= 0.12 || Math.abs(Math.cos(dRot)) <= 0.12;
+        resizeTargets.push({ pts, isOrtho, name: name || '' });
+      };
+
       for (const B of state.volumes) {
         if (B.id === orig.id) continue;
-        if (Math.abs(Math.sin((B.rot || 0) - rot)) > 0.08) continue;
-        resizeTargets.push(eng.getFootprintCorners(B, state.useGross));
+        addTarget(eng.getFootprintCorners(B, state.useGross), B.rot || 0, B.ref || B.short);
       }
       for (const m of (state.terrainMods || [])) {
         if (m.id === orig.id || !m.pts || m.pts.length < 3) continue;
         const obb = siteTools.getTerrainModOBB(m);
-        if (Math.abs(Math.sin((obb.rot || 0) - rot)) > 0.08 && Math.abs(Math.cos((obb.rot || 0) - rot)) > 0.08) continue;
-        resizeTargets.push(m.pts);
+        addTarget(m.pts, obb.rot || 0, m.name);
+      }
+      for (const sl of (state.slabs || [])) {
+        if (sl.id === orig.id || !sl.pts || sl.pts.length < 3) continue;
+        const obb = siteTools.getTerrainModOBB(sl);
+        addTarget(sl.pts, obb.rot || 0, sl.name);
+      }
+      for (const cn of (state.canopies || [])) {
+        if (cn.id === orig.id || !cn.pts || cn.pts.length < 3) continue;
+        const obb = siteTools.getTerrainModOBB(cn);
+        addTarget(cn.pts, obb.rot || 0, cn.name);
       }
       for (const cItem of (state.circulations || [])) {
         if (cItem.id === orig.id) continue;
-        if (Math.abs(Math.sin((cItem.rot || 0) - rot)) > 0.08) continue;
-        resizeTargets.push(siteTools.getCirculationCorners(cItem));
+        addTarget(siteTools.getCirculationCorners(cItem), cItem.rot || 0, cItem.name);
       }
 
-      for (const corners of resizeTargets) {
+      for (const tgt of resizeTargets) {
         let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
-        for (const pt of corners) {
+        const localPts = [];
+        for (const pt of tgt.pts) {
           const u = (pt.x - orig.x) * c + (pt.y - orig.y) * s;
           const v = -(pt.x - orig.x) * s + (pt.y - orig.y) * c;
+          localPts.push({ u, v });
           if (u < minU) minU = u;
           if (u > maxU) maxU = u;
           if (v < minV) minV = v;
@@ -3691,27 +4038,49 @@
         }
         const gapU = Math.max(0, minU - uHalf0, -uHalf0 - maxU);
         const gapV = Math.max(0, minV - vHalf0, -vHalf0 - maxV);
-        if (gapU > 12 || gapV > 12) continue;
+        if (gapU > 18 || gapV > 18) continue;
 
         if (wantU) {
-          for (const targetU of [minU, maxU]) {
-            if (handle.includes('e') && targetU < (symmetric ? 0.4 : -uHalf0 + 0.8)) continue;
-            if (handle.includes('w') && targetU > (symmetric ? -0.4 : uHalf0 - 0.8)) continue;
-            if (Math.abs(targetU - startU) < 0.25) continue;
-            const err = Math.abs(lx - targetU);
-            if (err < snapTol && (!bestU || err < bestU.err)) {
-              bestU = { err, targetU, minV: Math.min(minV, -vHalf0), maxV: Math.max(maxV, vHalf0) };
+          const isAdjU = gapV <= 4.0;
+          const uTol = tgt.isOrtho ? (isAdjU ? nearTol : flushTol) : (gapV <= 2.5 && gapU <= 6.0 ? nearTol * 0.7 : 0);
+          if (uTol > 0) {
+            const uCands = tgt.isOrtho
+              ? [
+                  { val: minU, kind: isAdjU ? 'Snap Edge' : 'Align Edge' },
+                  { val: maxU, kind: isAdjU ? 'Snap Edge' : 'Align Edge' }
+                ]
+              : localPts.map(lp => ({ val: lp.u, kind: 'Corner' }));
+            for (const uc of uCands) {
+              const targetU = uc.val;
+              if (handle.includes('e') && targetU < (symmetric ? 0.4 : -uHalf0 + 0.6)) continue;
+              if (handle.includes('w') && targetU > (symmetric ? -0.4 : uHalf0 - 0.6)) continue;
+              const err = Math.abs(lx - targetU);
+              const score = err + gapV * 0.015;
+              if (err < uTol && (!bestU || score < bestU.score)) {
+                bestU = { err, score, targetU, label: uc.kind, minV: Math.min(minV, -vHalf0), maxV: Math.max(maxV, vHalf0) };
+              }
             }
           }
         }
         if (wantV) {
-          for (const targetV of [minV, maxV]) {
-            if (handle.includes('n') && targetV < (symmetric ? 0.4 : -vHalf0 + 0.8)) continue;
-            if (handle.includes('s') && targetV > (symmetric ? -0.4 : vHalf0 - 0.8)) continue;
-            if (Math.abs(targetV - startV) < 0.25) continue;
-            const err = Math.abs(ly - targetV);
-            if (err < snapTol && (!bestV || err < bestV.err)) {
-              bestV = { err, targetV, minU: Math.min(minU, -uHalf0), maxU: Math.max(maxU, uHalf0) };
+          const isAdjV = gapU <= 4.0;
+          const vTol = tgt.isOrtho ? (isAdjV ? nearTol : flushTol) : (gapU <= 2.5 && gapV <= 6.0 ? nearTol * 0.7 : 0);
+          if (vTol > 0) {
+            const vCands = tgt.isOrtho
+              ? [
+                  { val: minV, kind: isAdjV ? 'Snap Edge' : 'Align Edge' },
+                  { val: maxV, kind: isAdjV ? 'Snap Edge' : 'Align Edge' }
+                ]
+              : localPts.map(lp => ({ val: lp.v, kind: 'Corner' }));
+            for (const vc of vCands) {
+              const targetV = vc.val;
+              if (handle.includes('n') && targetV < (symmetric ? 0.4 : -vHalf0 + 0.6)) continue;
+              if (handle.includes('s') && targetV > (symmetric ? -0.4 : vHalf0 - 0.6)) continue;
+              const err = Math.abs(ly - targetV);
+              const score = err + gapU * 0.015;
+              if (err < vTol && (!bestV || score < bestV.score)) {
+                bestV = { err, score, targetV, label: vc.kind, minU: Math.min(minU, -uHalf0), maxU: Math.max(maxU, uHalf0) };
+              }
             }
           }
         }
@@ -3726,13 +4095,13 @@
       let outLy = ly;
       if (bestU) {
         outLx = bestU.targetU;
-        guides.push({ kind: 'line', p1: toW(outLx, bestU.minV - 2), p2: toW(outLx, bestU.maxV + 2), label: 'Align Edge' });
+        guides.push({ kind: 'line', p1: toW(outLx, bestU.minV - 2), p2: toW(outLx, bestU.maxV + 2), label: bestU.label || 'Snap Edge' });
       }
       if (bestV) {
         outLy = bestV.targetV;
-        guides.push({ kind: 'line', p1: toW(bestV.minU - 2, outLy), p2: toW(bestV.maxU + 2, outLy), label: 'Align Edge' });
+        guides.push({ kind: 'line', p1: toW(bestV.minU - 2, outLy), p2: toW(bestV.maxU + 2, outLy), label: bestV.label || 'Snap Edge' });
       }
-      return { lx: outLx, ly: outLy, guides };
+      return { lx: outLx, ly: outLy, snappedU: !!bestU, snappedV: !!bestV, guides };
     }
 
     _drawSnapGuides(ctx, pal, isDark) {
@@ -3800,7 +4169,7 @@
           shape: 'poly',
           pts,
           mode: 'flatten',
-          retainingWalls: true
+          retainingWalls: false
         });
       }
       this.api.setTool('select');
@@ -4220,6 +4589,11 @@
         ctx.stroke();
         ctx.setLineDash([]);
 
+        // Show outer dimensions on Terrain Pad when Dims toggle is active
+        if (state.layers.rectDims && (isSel || this.cam.pxPerM >= 4.2)) {
+          this._drawPolyObjectDims(ctx, mod.pts, pal, isSel);
+        }
+
         // Pad label
         const sc = this.worldToScreen(ew.cx, ew.cy);
         const lbl = mod.mode === 'offset'
@@ -4354,6 +4728,12 @@
         ctx.stroke();
 
         ctx.restore();
+
+        // Show outer dimensions on Ramp / Stair when Dims toggle is active
+        if (state.layers.rectDims && (isSel || this.cam.pxPerM >= 4.2)) {
+          const corners = siteTools.getCirculationCorners(circ);
+          this._drawPolyObjectDims(ctx, corners, pal, isSel);
+        }
 
         // Compact readout label
         const lbl = circ.kind === 'stair'
@@ -5189,6 +5569,11 @@
           }
         }
 
+        // Show outer dimensions on Cantilever Slab when Dims toggle is active
+        if (state.layers.rectDims && (isSel || this.cam.pxPerM >= 4.2)) {
+          this._drawPolyObjectDims(ctx, slab.pts, pal, isSel);
+        }
+
         const cp = this.worldToScreen(stats.cx, stats.cy);
         ctx.font = '600 9px ui-monospace, monospace';
         ctx.fillStyle = pal.ink;
@@ -5277,6 +5662,11 @@
             ctx.arc(sp.x, sp.y, 2.5, 0, Math.PI * 2);
             ctx.fill();
           }
+        }
+
+        // Show outer dimensions on Shade Canopy when Dims toggle is active
+        if (state.layers.rectDims && (isSel || this.cam.pxPerM >= 4.2)) {
+          this._drawPolyObjectDims(ctx, cn.pts, pal, isSel);
         }
 
         const cp = this.worldToScreen(stats.cx, stats.cy);
@@ -5392,7 +5782,9 @@
 
     _drawRefImages(ctx, state, frontLayer, pal) {
       if (state.refImagesVisible === false) return;
-      const list = (state.refImages || []).filter(im => im.view === 'plan' && im.visible && !!im.front === !!frontLayer);
+      const list = (state.refImages || [])
+        .filter(im => im.view === 'plan' && im.visible && !!im.front === !!frontLayer)
+        .sort((a, b) => (Number(a.zOrder) || 0) - (Number(b.zOrder) || 0));
       if (!list.length) return;
       const planR = this._planRotRad();
       for (const im of list) {
@@ -5402,10 +5794,11 @@
         const ph = im.heightM * this.cam.pxPerM;
         const rad = ((im.rotDeg || 0) * Math.PI) / 180;
         const isSel = state.selectedRefImageId === im.id && !im.locked;
+        const imgAlpha = Number.isFinite(Number(im.opacity)) ? Math.max(0, Math.min(1, Number(im.opacity))) : 0.72;
         ctx.save();
         ctx.translate(center.x, center.y);
         ctx.rotate(-rad - planR);
-        ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(im.opacity) || 0.72));
+        ctx.globalAlpha = imgAlpha;
         if (el) {
           ctx.drawImage(el, -pw * 0.5, -ph * 0.5, pw, ph);
         } else {
@@ -5413,7 +5806,8 @@
           ctx.fillRect(-pw * 0.5, -ph * 0.5, pw, ph);
         }
         ctx.globalAlpha = 1;
-        if (isSel && state.refImagesToolbarOpen) {
+        const showBox = isSel && (state.refImagesToolbarOpen || (state.selectedItem && state.selectedItem.kind === 'refimage' && state.selectedItem.id === im.id));
+        if (showBox) {
           ctx.strokeStyle = '#2f6f9e';
           ctx.lineWidth = 1.6;
           ctx.setLineDash([5, 3]);

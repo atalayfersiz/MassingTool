@@ -654,3 +654,72 @@ body[data-theme="dark"] .marquee-3d-box.crossing {
   opacity: 0; pointer-events: none; transition: opacity 0.2s;
 }
 .toast.show { opacity: 1; }
+
+/* Divider between Object Tools and Section/Annotation Tools in Topbar */
+.tool-sub-sep {
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--border-strong);
+  align-self: center;
+  flex-shrink: 0;
+}
+
+/* Drag-and-drop Image Overlay for Plan & Section viewports */
+.img-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 60;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent, #b85d43);
+  border-radius: 8px;
+  background: rgba(246, 244, 239, 0.78);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+[data-theme="dark"] .img-drop-overlay {
+  background: rgba(24, 23, 21, 0.80);
+}
+.viewport.img-drag-over .img-drop-overlay {
+  display: flex;
+}
+
+/* Right Sidebar Case-Study Images Dropzone & List */
+.sidebar-img-dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 8px;
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  background: var(--bg);
+  transition: border-color 0.15s, background 0.15s;
+}
+.sidebar-img-dropzone.drag-over {
+  border-color: var(--accent, #b85d43);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.sidebar-img-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  cursor: pointer;
+  font-size: 10.5px;
+}
+.sidebar-img-row.active {
+  border-color: var(--ink);
+  background: var(--surface-2);
+}

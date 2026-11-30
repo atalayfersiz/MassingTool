@@ -188,7 +188,7 @@
       mode,
       targetZ,
       deltaZ,
-      retainingWalls: raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : true,
+      retainingWalls: raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : false,
       wallAlign: _cleanWallAlign(raw && raw.wallAlign),
       wallThickness: raw && Number.isFinite(Number(raw.wallThickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.wallThickness))) : 0.35,
       parapetHeight: (raw && raw.parapetHeight !== undefined && raw.parapetHeight !== '' && Number.isFinite(Number(raw.parapetHeight))) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,

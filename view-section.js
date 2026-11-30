@@ -179,6 +179,52 @@
         }
       });
 
+      // Drag-and-drop Case-Study image files directly onto Section viewport
+      const vpSecEl = this.canvas.parentElement;
+      if (vpSecEl) {
+        let dragDepth = 0;
+        const hasImageFiles = (dt) => {
+          if (!dt) return false;
+          if (dt.items && dt.items.length) {
+            return [...dt.items].some(it => it.kind === 'file' && (!it.type || it.type.startsWith('image/')));
+          }
+          return dt.types && [...dt.types].includes('Files');
+        };
+        vpSecEl.addEventListener('dragenter', (ev) => {
+          if (!hasImageFiles(ev.dataTransfer)) return;
+          ev.preventDefault();
+          dragDepth++;
+          vpSecEl.classList.add('img-drag-over');
+        });
+        vpSecEl.addEventListener('dragover', (ev) => {
+          if (!hasImageFiles(ev.dataTransfer)) return;
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+          vpSecEl.classList.add('img-drag-over');
+        });
+        vpSecEl.addEventListener('dragleave', () => {
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0) vpSecEl.classList.remove('img-drag-over');
+        });
+        vpSecEl.addEventListener('drop', (ev) => {
+          const files = ev.dataTransfer && ev.dataTransfer.files;
+          if (!files || !files.length) return;
+          const imgFiles = [...files].filter(f => !f.type || f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(f.name || ''));
+          if (!imgFiles.length) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          dragDepth = 0;
+          vpSecEl.classList.remove('img-drag-over');
+          const pos = this._getPointerPos(ev);
+          const sec = this.screenToSec(pos.x, pos.y);
+          for (const f of imgFiles) {
+            if (this.api.importRefImageFile) {
+              this.api.importRefImageFile(f, 'section', { s: sec.s, z: sec.z });
+            }
+          }
+        });
+      }
+
       this.canvas.addEventListener('pointerdown', (e) => {
         const pos = this._getPointerPos(e);
         const sec = this.screenToSec(pos.x, pos.y);
@@ -348,18 +394,31 @@
           return;
         }
 
-        // 3. Dimension text box click/drag
+        // 3. Dimension text box click/drag (Shift multi-select, Alt+Drag copies!)
         const dimBoxHit = this._hitTestDimTextBox(pos.x, pos.y);
         if (dimBoxHit) {
           const dim = state.dimensions.find(d => d.id === dimBoxHit.id);
           if (dim) {
-            this.api.selectItem('dim', dim.id);
+            if (e.shiftKey) {
+              this.api.toggleSelectItem('dim', dim.id);
+              this.render();
+              return;
+            }
+            const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('dim', dim.id);
+            if (!alreadyInSel) this.api.selectItem('dim', dim.id);
             this.api.pushUndo();
+            let targetDim = dim;
+            let altCopied = false;
+            if (e.altKey && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: 'dim', id: dim.id, skipUndo: true });
+              if (dup && dup.item) { targetDim = dup.item; altCopied = true; }
+            }
             this.dragState = {
               type: 'dim-move',
-              dimId: dim.id,
+              dimId: targetDim.id,
               startSec: sec,
-              orig: { s1: dim.s1, z1: dim.z1, s2: dim.s2, z2: dim.z2 }
+              orig: { s1: targetDim.s1, z1: targetDim.z1, s2: targetDim.s2, z2: targetDim.z2 },
+              altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
             this.render();
@@ -367,21 +426,34 @@
           }
         }
 
-        // 4. Annotations (Text & Line/Arrow)
+        // 4. Annotations (Text & Line/Arrow) — Shift multi-select, Alt+Drag copies!
         if (state.layers.annotations) {
           const annHit = this._hitTestAnnotations(pos.x, pos.y);
           if (annHit) {
             const ann = annHit.ann;
-            this.api.selectItem(ann.type, ann.id);
+            if (e.shiftKey) {
+              this.api.toggleSelectItem(ann.type, ann.id);
+              this.render();
+              return;
+            }
+            const alreadyInSel = this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id);
+            if (!alreadyInSel) this.api.selectItem(ann.type, ann.id);
             this.api.pushUndo();
+            let targetAnn = ann;
+            let altCopied = false;
+            if (e.altKey && this.api.duplicateForAltCopy) {
+              const dup = this.api.duplicateForAltCopy({ kind: ann.type, id: ann.id, skipUndo: true });
+              if (dup && dup.item) { targetAnn = dup.item; altCopied = true; }
+            }
             this.dragState = {
               type: 'ann-move',
-              annId: ann.id,
-              kind: ann.type,
+              annId: targetAnn.id,
+              kind: targetAnn.type,
               startSec: sec,
-              orig: ann.type === 'text'
-                ? { s: ann.s, z: ann.z }
-                : { p1: { ...ann.p1 }, p2: { ...ann.p2 } }
+              orig: targetAnn.type === 'text'
+                ? { s: targetAnn.s, z: targetAnn.z }
+                : { p1: { ...targetAnn.p1 }, p2: { ...targetAnn.p2 } },
+              altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
             this.render();
@@ -600,39 +672,59 @@
           return;
         }
 
-        // 5d. Placed Tree click & slide along Section plane
+        // 5d. Placed Tree click & slide along Section plane (Shift multi-select, Alt+Drag copies, auto-snaps Z!)
         const treeHit = this._hitTestPlacedTree(pos.x, pos.y);
         if (treeHit) {
+          if (e.shiftKey && this.api.toggleSelectItem) {
+            this.api.toggleSelectItem('tree', treeHit.tree.id);
+            this.render();
+            return;
+          }
           this.api.selectItem('tree', treeHit.tree.id);
           this.api.pushUndo();
+          let targetTree = treeHit.tree;
+          let altCopied = false;
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'tree', id: treeHit.tree.id, skipUndo: true });
+            if (dup && dup.item) { targetTree = dup.item; altCopied = true; }
+          }
           const eng = window.GROUNDWORK_ENGINE;
           const basis = eng.getPlaneBasis(plane);
-          const lp = eng.worldToPlane(treeHit.tree.x, treeHit.tree.y, basis);
+          const lp = eng.worldToPlane(targetTree.x, targetTree.y, basis);
           this.dragState = {
             type: 'tree-move',
-            treeId: treeHit.tree.id,
+            treeId: targetTree.id,
             startS: sec.s,
             origS: lp.s,
             origDepth: lp.depth,
-            basis
+            basis,
+            altCopied
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
           return;
         }
 
-        // 5e. Unlocked Case-Study Section Reference Image body click & drag
+        // 5e. Unlocked Case-Study Section Reference Image body click & drag (Alt+Drag copies!)
         const secImgHit = this._hitTestRefImageBody(sec.s, sec.z);
         if (secImgHit) {
+          let targetImg = secImgHit;
+          let altCopied = false;
           state.selectedRefImageId = secImgHit.id;
-          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
+          this.api.selectItem('refimage', secImgHit.id, false);
           this.api.pushUndo();
+          if (e.altKey && this.api.duplicateForAltCopy) {
+            const dup = this.api.duplicateForAltCopy({ kind: 'refimage', id: secImgHit.id, skipUndo: true });
+            if (dup && dup.item) { targetImg = dup.item; altCopied = true; }
+          }
+          if (this.api.renderImageToolbar) this.api.renderImageToolbar();
           this.dragState = {
             type: 'refimg-move',
-            imgId: secImgHit.id,
+            imgId: targetImg.id,
             startSec: sec,
-            origS: secImgHit.s,
-            origZ: secImgHit.z
+            origS: targetImg.s,
+            origZ: targetImg.z,
+            altCopied
           };
           this.canvas.setPointerCapture(e.pointerId);
           this.render();
@@ -928,10 +1020,15 @@
         if (this.dragState.type === 'tree-move') {
           const d = this.dragState;
           const ds = sec.s - d.startS;
-          const wp = window.GROUNDWORK_ENGINE.planeToWorld(d.origS + ds, d.origDepth, d.basis);
+          const eng = window.GROUNDWORK_ENGINE;
+          const wp = eng.planeToWorld(d.origS + ds, d.origDepth, d.basis);
+          const supZ = eng.getSupportSurfaceZ
+            ? eng.getSupportSurfaceZ(wp.x, wp.y)
+            : (eng.getPadGroundZ ? eng.getPadGroundZ(wp.x, wp.y) : eng.getGroundZ(wp.x, wp.y));
           this.api.updatePlacedTree(d.treeId, {
             x: Math.round(wp.x * 100) / 100,
-            y: Math.round(wp.y * 100) / 100
+            y: Math.round(wp.y * 100) / 100,
+            z: Math.round(supZ * 100) / 100
           }, { silentUndo: true, sourceView: 'section' });
           return;
         }
@@ -993,7 +1090,8 @@
               pts,
               mode: 'level',
               targetZ: Math.round(d.currSec.z * 100) / 100,
-              rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10
+              rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10,
+              retainingWalls: false
             });
           }
         }
@@ -1054,7 +1152,7 @@
               }
               for (const dm of (st.dimensions || [])) {
                 if (dm.view !== 'section' || dm.planeId !== pl.id) continue;
-                if (dm.p1 && dm.p2 && matchBox(dm.p1.s, dm.p2.s, dm.p1.z, dm.p2.z)) hits.dim.push(dm.id);
+                if (Number.isFinite(dm.s1) && Number.isFinite(dm.s2) && matchBox(dm.s1, dm.s2, dm.z1, dm.z2)) hits.dim.push(dm.id);
               }
             }
             const totalHits = Object.values(hits).reduce((acc, arr) => acc + arr.length, 0);
@@ -1141,7 +1239,15 @@
     _hitTestDimTextBox(sx, sy) {
       for (let i = this.dimHitBoxes.length - 1; i >= 0; i--) {
         const b = this.dimHitBoxes[i];
-        if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) return b;
+        if (b.ang !== undefined && b.cx !== undefined && b.cy !== undefined) {
+          const dx = sx - b.cx, dy = sy - b.cy;
+          const c = Math.cos(-b.ang), s = Math.sin(-b.ang);
+          const lx = dx * c - dy * s;
+          const ly = dx * s + dy * c;
+          if (Math.abs(lx) <= b.w * 0.5 + 3 && Math.abs(ly) <= b.h * 0.5 + 3) return b;
+        } else if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
+          return b;
+        }
       }
       return null;
     }
@@ -1753,7 +1859,8 @@
 
       // 6. Section dimensions + draft
       for (const dim of state.dimensions.filter(d => d.view === 'section' && d.planeId === plane.id)) {
-        const isSelDim = !!(state.selectedItem && state.selectedItem.kind === 'dim' && state.selectedItem.id === dim.id);
+        const isSelDim = !!(state.selectedItem && state.selectedItem.kind === 'dim' && state.selectedItem.id === dim.id) ||
+          !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('dim', dim.id));
         this._drawSectionDimension(ctx, dim, false, isSelDim, pal);
       }
       if (this.dimDraft && this.dimDraft.planeId === plane.id) {
@@ -1763,7 +1870,8 @@
       // 7. Section Annotations (Lines/Arrows & Text)
       if (state.layers.annotations) {
         for (const ann of (state.annotations || []).filter(a => a.view === 'section' && a.planeId === plane.id)) {
-          const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id);
+          const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id) ||
+            !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id));
           if (ann.type === 'line') this._drawLineAnnotation(ctx, ann, false, isSelAnn, pal);
           else if (ann.type === 'text') this._drawTextAnnotation(ctx, ann, isSelAnn, pal);
         }
@@ -1911,49 +2019,115 @@
       const dz = z2 - z1;
       const dist = Math.hypot(ds, dz);
       const slope = ds > 0.1 ? (Math.abs(dz) / ds) * 100 : 0;
-      const screenDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const dx = p2.x - p1.x;
+      const dy = p2.y - p1.y;
+      const screenDist = Math.hypot(dx, dy);
+
+      const st = this.api.normalizeDimStyle
+        ? this.api.normalizeDimStyle(dim.style || this.api.getState().dimStyle)
+        : { tick: 'slash', lineStyle: 'solid', textPos: 'above', fontSize: 11, color: 'ink', precision: 2, extLines: true };
+      const col = isDraft ? pal.dimDraft : this._resolveAnnColor(st.color, pal);
 
       ctx.save();
-      ctx.strokeStyle = isDraft ? pal.dimDraft : pal.dimStroke;
+      ctx.strokeStyle = col;
+      ctx.fillStyle = col;
       ctx.lineWidth = isSelected ? 1.9 : 1.25;
-      if (isDraft) ctx.setLineDash([4, 3]);
+      if (isDraft || st.lineStyle === 'dashed') ctx.setLineDash([5, 3]);
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
       ctx.lineTo(p2.x, p2.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (const p of [p1, p2]) {
-        ctx.fillStyle = isSelected ? pal.gripFill : pal.dimStroke;
-        ctx.strokeStyle = isDraft ? pal.dimDraft : pal.dimStroke;
-        ctx.lineWidth = isSelected ? 1.6 : 1.1;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, isSelected ? 5.0 : 3.0, 0, Math.PI * 2);
-        ctx.fill();
-        if (isSelected) ctx.stroke();
+      if (screenDist > 2) {
+        const ux = dx / screenDist, uy = dy / screenDist;
+        const nx = -uy, ny = ux;
+        if (st.extLines) {
+          ctx.lineWidth = 0.9;
+          ctx.globalAlpha = 0.72;
+          for (const p of [p1, p2]) {
+            ctx.beginPath();
+            ctx.moveTo(p.x - nx * 6, p.y - ny * 6);
+            ctx.lineTo(p.x + nx * 6, p.y + ny * 6);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = isSelected ? 1.8 : 1.35;
+        if (st.tick === 'arrow') {
+          this._drawCap(ctx, p1, -ux, -uy, 'arrow', 1.3, col);
+          this._drawCap(ctx, p2, ux, uy, 'arrow', 1.3, col);
+        } else if (st.tick === 'dot') {
+          for (const p of [p1, p2]) {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 3.0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (st.tick === 'pipe') {
+          for (const p of [p1, p2]) {
+            ctx.beginPath();
+            ctx.moveTo(p.x - nx * 5.5, p.y - ny * 5.5);
+            ctx.lineTo(p.x + nx * 5.5, p.y + ny * 5.5);
+            ctx.stroke();
+          }
+        } else {
+          const rx = (ux + nx) * 0.7071 * 5.5;
+          const ry = (uy + ny) * 0.7071 * 5.5;
+          for (const p of [p1, p2]) {
+            ctx.beginPath();
+            ctx.moveTo(p.x - rx, p.y - ry);
+            ctx.lineTo(p.x + rx, p.y + ry);
+            ctx.stroke();
+          }
+        }
       }
 
-      const showBox = isDraft || isSelected || (this.cam.pxPerM >= 5.2 && screenDist >= 54);
+      if (isSelected) {
+        for (const p of [p1, p2]) {
+          ctx.fillStyle = pal.gripFill;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 5.0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      const showBox = isDraft || isSelected || (this.cam.pxPerM >= 4.2 && screenDist >= 42);
       if (showBox) {
         const mx = (p1.x + p2.x) * 0.5;
         const my = (p1.y + p2.y) * 0.5;
-        const txt = `${dist.toFixed(2)} m (ΔS ${ds.toFixed(1)} · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(1)}m · ${slope.toFixed(0)}%)`;
-        ctx.font = '500 10px ui-monospace, monospace';
+        let ang = screenDist > 1 ? Math.atan2(dy, dx) : 0;
+        if (ang > Math.PI * 0.5) ang -= Math.PI;
+        else if (ang < -Math.PI * 0.5) ang += Math.PI;
+
+        const prec = st.precision;
+        const txt = `${dist.toFixed(prec)} m (ΔS ${ds.toFixed(1)} · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(1)}m · ${slope.toFixed(0)}%)`;
+        const fs = Math.max(9, (st.fontSize || 11) - 1);
+        ctx.font = `600 ${fs}px ui-monospace, monospace`;
         const tw = ctx.measureText(txt).width + 10;
-        const bx = mx - tw * 0.5;
-        const by = my - 17;
-        const bh = 16;
+        const bh = fs + 6;
+        const offY = st.textPos === 'center' ? 0 : -(bh * 0.5 + 5);
+
+        ctx.save();
+        ctx.translate(mx, my);
+        ctx.rotate(ang);
         ctx.fillStyle = pal.badgeBg;
-        ctx.strokeStyle = isSelected ? pal.ink : pal.badgeBorder;
-        ctx.lineWidth = isSelected ? 1.6 : 1;
-        ctx.fillRect(bx, by, tw, bh);
-        ctx.strokeRect(bx, by, tw, bh);
-        ctx.fillStyle = pal.ink;
+        ctx.strokeStyle = isSelected ? col : pal.badgeBorder;
+        ctx.lineWidth = isSelected ? 1.5 : 0.9;
+        ctx.fillRect(-tw * 0.5, offY - bh * 0.5, tw, bh);
+        ctx.strokeRect(-tw * 0.5, offY - bh * 0.5, tw, bh);
+        ctx.fillStyle = col;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(txt, mx, by + bh * 0.5);
+        ctx.fillText(txt, 0, offY + 0.5);
+        ctx.restore();
+
         if (!isDraft && dim.id) {
-          this.dimHitBoxes.push({ id: dim.id, x: bx, y: by, w: tw, h: bh });
+          const cxBox = mx - Math.sin(ang) * offY;
+          const cyBox = my + Math.cos(ang) * offY;
+          this.dimHitBoxes.push({ id: dim.id, cx: cxBox, cy: cyBox, x: cxBox - tw * 0.5, y: cyBox - bh * 0.5, w: tw, h: bh, ang });
         }
       }
       ctx.restore();
@@ -2591,6 +2765,24 @@
           ctx.strokeRect(pTop.x, pTop.y, ww, wh);
         }
 
+        // Show Pad span & elevation dimension when Dims toggle is ON
+        if (state.layers.rectDims && sl.spans.length > 0 && (isSel || this.cam.pxPerM >= 5.0)) {
+          const sp0 = sl.spans[0];
+          const spanM = Math.abs(sp0.sMax - sp0.sMin);
+          if (spanM >= 1.2) {
+            const pM = this.secToScreen((sp0.sMin + sp0.sMax) * 0.5, padZMid);
+            ctx.font = '600 8.5px ui-monospace, monospace';
+            const dTxt = `${spanM.toFixed(1)}m · Z${padZMid.toFixed(1)}`;
+            const tw = ctx.measureText(dTxt).width + 6;
+            ctx.fillStyle = pal.badgeBg;
+            ctx.fillRect(pM.x - tw * 0.5, pM.y - 19, tw, 12);
+            ctx.fillStyle = isSel ? pal.ink : pal.inkSoft;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(dTxt, pM.x, pM.y - 13);
+          }
+        }
+
         // Pad grip handle for direct Section vertical push/pull + horizontal edge stretch grips
         if (sl.spans.length > 0) {
           const sp0 = sl.spans[0];
@@ -3033,6 +3225,20 @@
 
           // Vertical push/pull grip
           const midX = (pTL.x + pBR.x) * 0.5;
+          if (state.layers.rectDims && (isSel || this.cam.pxPerM >= 5.0)) {
+            const spLen = Math.abs(sp.sMax - sp.sMin);
+            if (spLen >= 1.2) {
+              ctx.font = '600 8.5px ui-monospace, monospace';
+              const dTxt = `${spLen.toFixed(1)}m · t${(slab.thickness || 0.35).toFixed(2)}m`;
+              const tw = ctx.measureText(dTxt).width + 6;
+              ctx.fillStyle = pal.badgeBg;
+              ctx.fillRect(midX - tw * 0.5, pTL.y - 19, tw, 12);
+              ctx.fillStyle = isSel ? pal.ink : pal.inkSoft;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(dTxt, midX, pTL.y - 13);
+            }
+          }
           ctx.fillStyle = isSel ? pal.ink : pal.gripFill;
           ctx.strokeStyle = pal.ink;
           ctx.lineWidth = 1.2;
@@ -3159,7 +3365,7 @@
       const list = (state.refImages || []).filter(im =>
         im.view === 'section' && im.visible && !!im.front === !!frontLayer &&
         (!im.planeId || !plane || im.planeId === plane.id)
-      );
+      ).sort((a, b) => (Number(a.zOrder) || 0) - (Number(b.zOrder) || 0));
       if (!list.length) return;
       for (const im of list) {
         const el = this._getRefImageElement(im);
@@ -3167,8 +3373,9 @@
         const pw = im.widthM * this.cam.pxPerM;
         const ph = im.heightM * this.cam.pxPerM;
         const isSel = state.selectedRefImageId === im.id && !im.locked;
+        const imgAlpha = Number.isFinite(Number(im.opacity)) ? Math.max(0, Math.min(1, Number(im.opacity))) : 0.72;
         ctx.save();
-        ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(im.opacity) || 0.72));
+        ctx.globalAlpha = imgAlpha;
         if (el) {
           ctx.drawImage(el, center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
         } else {
@@ -3176,7 +3383,8 @@
           ctx.fillRect(center.x - pw * 0.5, center.y - ph * 0.5, pw, ph);
         }
         ctx.globalAlpha = 1;
-        if (isSel && state.refImagesToolbarOpen) {
+        const showBox = isSel && (state.refImagesToolbarOpen || (state.selectedItem && state.selectedItem.kind === 'refimage' && state.selectedItem.id === im.id));
+        if (showBox) {
           ctx.strokeStyle = '#2f6f9e';
           ctx.lineWidth = 1.6;
           ctx.setLineDash([5, 3]);

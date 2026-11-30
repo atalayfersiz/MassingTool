@@ -25,13 +25,14 @@
         <div class="sep"></div>
         <div class="segmented" id="toolSwitch">
           <button class="seg-btn active" data-tool="select" title="Select, Move, Resize, Box Select (V)">Select</button>
-          <button class="seg-btn" data-tool="terrain" title="Grade Terrain: Flatten, Lift or Dig with Retaining Walls (P)">Pad</button>
+          <button class="seg-btn" data-tool="terrain" title="Grade Terrain Pad (no walls by default; toggle walls in Inspector) (P)">Pad</button>
           <button class="seg-btn" data-tool="slab" title="Draw Cantilever / Lifted Slab Terrace (Shift+P)">Slab</button>
           <button class="seg-btn" data-tool="canopy" title="Draw Semi-Open Shaded Canopy (Y)">Canopy</button>
           <button class="seg-btn" data-tool="ramp" title="Draw Parametric Ramp Border (K)">Ramp</button>
           <button class="seg-btn" data-tool="stair" title="Draw Parametric Stair Border (J)">Stair</button>
           <button class="seg-btn" data-tool="tree" title="Tree Placer Tool (T)">Tree</button>
           <button class="seg-btn" data-tool="water" title="Draw Waterways &amp; Place Water Nodes (H)">Water</button>
+          <span class="tool-sub-sep" id="toolObjAnnDivider" aria-hidden="true" title="Object Tools | Section &amp; Annotation Tools"></span>
           <button class="seg-btn" data-tool="section" title="Draw a NEW Section Clipping Plane on Plan (C)">Section</button>
           <button class="seg-btn" data-tool="dimension" title="Measure distance &amp; elevation across Plan, 3D, Section (D)">Dim</button>
           <button class="seg-btn" data-tool="line" title="Draw Line / Arrow annotation (L)">Line</button>
@@ -117,10 +118,11 @@
           <option value="match-mass">Match Selected Mass</option>
         </select>
         <label class="img-tb-field" title="True Width in meters">W <input type="number" id="inRefImgWidthM" step="0.5" min="1" max="500" />m</label>
-        <label class="img-tb-field" title="Image Opacity">Op <input type="range" id="rngRefImgOpacity" min="0.1" max="1" step="0.05" value="0.7" style="width:52px;" /></label>
+        <label class="img-tb-field" title="Image Opacity / Transparency">Op <input type="range" id="rngRefImgOpacity" min="0" max="1" step="0.05" value="0.7" style="width:52px;" /></label>
         <label class="img-tb-field" id="wrapRefImgRot" title="Rotation in Plan (degrees)">Rot <input type="number" id="inRefImgRot" step="1" min="-180" max="180" style="width:44px;" />°</label>
         <button type="button" class="btn subtle" id="btnRefImgLock" title="Lock image so clicks pass through when tracing">Unlock</button>
-        <button type="button" class="btn subtle" id="btnRefImgLayer" title="Toggle Behind vs Front of masses">Back</button>
+        <button type="button" class="btn subtle" id="btnRefImgFront" title="Bring image to front (above masses &amp; other images)">Front</button>
+        <button type="button" class="btn subtle" id="btnRefImgBack" title="Send image to back (behind masses &amp; other images)">Back</button>
         <button type="button" class="btn subtle danger" id="btnRefImgDelete" title="Remove selected image">Del</button>
       </div>
       <span id="refImgEmptyHint" style="font-size:10.5px;color:var(--ink-muted);">Import precedent Plan or Section drawings to compare true-to-scale on site.</span>
@@ -133,6 +135,7 @@
         <!-- Plan Viewport -->
         <div class="viewport vp-plan" id="vpPlan">
           <canvas class="vp-canvas" id="planCanvas"></canvas>
+          <div class="img-drop-overlay" id="planImgDropOverlay">Drop Case-Study Image onto Plan View</div>
           <div class="vp-hud">
             <div class="vp-tag">
               <button type="button" class="vp-tag-btn" id="btnPlanViewsTrigger" title="Click to view, switch &amp; save rotated Plan Views">Plan · Massing Diagram ▾</button>
@@ -244,6 +247,7 @@
         <!-- Live Section Viewport -->
         <div class="viewport vp-section" id="vpSection">
           <canvas class="vp-canvas" id="sectionCanvas"></canvas>
+          <div class="img-drop-overlay" id="secImgDropOverlay">Drop Case-Study Image onto Section View</div>
           <div class="vp-hud">
             <div class="vp-tag">
               <button type="button" class="vp-tag-btn" id="btnSecViewsTrigger" title="Click to view, switch &amp; save Section Views"><span id="secHudTitle">Section A–A'</span> ▾</button>
