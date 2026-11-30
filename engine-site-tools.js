@@ -362,10 +362,11 @@
     for (let i = 0; i < n; i++) {
       const j = (i + 1) % n;
       const len = lengths[i];
-      const nSeg = Math.max(2, Math.min(24, Math.ceil(len / 1.0)));
+      const nSeg = Math.max(2, Math.min(36, Math.ceil(len / 0.6)));
       const aC = pts[i], bC = pts[j];
       const aOut = outerPts[i], bOut = outerPts[j];
       const aIn = innerPts[i], bIn = innerPts[j];
+      const copingLift = parapet < 0.01 ? 0.018 : 0;
 
       const zLows = [];
       const zHighs = [];
@@ -373,10 +374,18 @@
         const t = k / nSeg;
         const wx = aC.x + (bC.x - aC.x) * t;
         const wy = aC.y + (bC.y - aC.y) * t;
-        const origZ = e.getOriginalGroundZ(wx, wy);
-        const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
-        zLows.push(Math.min(origZ, modZ) - 0.40);
-        zHighs.push(Math.max(origZ, modZ) + parapet);
+        const ox = aOut.x + (bOut.x - aOut.x) * t;
+        const oy = aOut.y + (bOut.y - aOut.y) * t;
+        const ix = aIn.x + (bIn.x - aIn.x) * t;
+        const iy = aIn.y + (bIn.y - aIn.y) * t;
+        const origC = e.getOriginalGroundZ(wx, wy);
+        const origOut = e.getOriginalGroundZ(ox, oy);
+        const origIn = e.getOriginalGroundZ(ix, iy);
+        const origMin = Math.min(origC, origOut, origIn);
+        const origMax = Math.max(origC, origOut, origIn);
+        const modZ = mod.mode === 'offset' ? (origC + (mod.deltaZ || 0)) : mod.targetZ;
+        zLows.push(Math.min(origMin, modZ) - 0.65);
+        zHighs.push(Math.max(origMax, modZ) + parapet + copingLift);
       }
 
       for (let k = 0; k < nSeg; k++) {

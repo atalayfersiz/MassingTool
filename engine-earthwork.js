@@ -32,7 +32,7 @@
         const py = Array.isArray(p) ? p[1] : p.y;
         return `${(Number(px) || 0).toFixed(3)},${(Number(py) || 0).toFixed(3)}`;
       }).join(';');
-      return `${m.id || ''}|${m.mode || 'flatten'}|${(Number(m.targetZ) || 0).toFixed(3)}|${(Number(m.deltaZ) || 0).toFixed(3)}|${(Number(m.batterSlope) || 0).toFixed(3)}|${pts}`;
+      return `${m.id || ''}|${m.mode || 'flatten'}|${m.retainingWalls !== false ? 1 : 0}|${(Number(m.targetZ) || 0).toFixed(3)}|${(Number(m.deltaZ) || 0).toFixed(3)}|${(Number(m.batterSlope) || 0).toFixed(3)}|${pts}`;
     }).join('||');
   }
 
@@ -311,6 +311,10 @@
 
   function getActiveCircCutouts() {
     return _activeCircCutouts;
+  }
+
+  function getActiveTerrainMods() {
+    return _activeTerrainMods;
   }
 
   function setSceneVolumes(volumes, useGross) {
@@ -1145,6 +1149,7 @@
     getTerrainVersion,
     getPadHeightfieldZ,
     getActiveCircCutouts,
+    getActiveTerrainMods,
     getGradedHeightfieldZ,
     getEffectiveDims,
     getRoofSpec,

@@ -3783,6 +3783,8 @@
 
         const nearY = Math.abs(ry) <= hAy + hBy + snapTol;
         const nearX = Math.abs(rx) <= hAx + hBx + snapTol;
+        const distV = Math.max(0, Math.abs(ry) - (hAy + hBy));
+        const distU = Math.max(0, Math.abs(rx) - (hAx + hBx));
 
         const uCands = [
           { val: 0, edgeLocal: 0, kind: 'Center' },
@@ -3797,9 +3799,11 @@
         }
         for (const uc of uCands) {
           const err = Math.abs(rx - uc.val);
-          if (err < snapTol && (!bestU || err < bestU.err)) {
+          const score = err + distV * 0.025 + (uc.kind === 'Center' ? 0.16 : 0);
+          if (err < snapTol && (!bestU || score < bestU.score)) {
             bestU = {
               err,
+              score,
               B,
               rotB,
               cB,
@@ -3831,9 +3835,11 @@
         }
         for (const vc of vCands) {
           const err = Math.abs(ry - vc.val);
-          if (err < snapTol && (!bestV || err < bestV.err)) {
+          const score = err + distU * 0.025 + (vc.kind === 'Center' ? 0.16 : 0);
+          if (err < snapTol && (!bestV || score < bestV.score)) {
             bestV = {
               err,
+              score,
               B,
               rotB,
               cB,

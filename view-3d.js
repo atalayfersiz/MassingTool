@@ -723,7 +723,118 @@
       }
 
       const cutouts = eng.getActiveCircCutouts ? eng.getActiveCircCutouts() : [];
-      if (cutouts.length === 0) {
+      const rawMods = eng.getActiveTerrainMods ? eng.getActiveTerrainMods() : [];
+
+      // Prepare exact polygon descriptors for sharp terrain pads (batterSlope <= 0.15)
+      const makeEdgePlanes = (polyArr) => {
+        const planes = [];
+        const m = polyArr.length;
+        for (let i = 0; i < m; i++) {
+          const a = polyArr[i];
+          const b = polyArr[(i + 1) % m];
+          const dx = b[0] - a[0];
+          const dy = b[1] - a[1];
+          const len = Math.hypot(dx, dy);
+          if (len < 1e-6) continue;
+          const nx = -dy / len;
+          const ny = dx / len;
+          planes.push((p) => (p[0] - a[0]) * nx + (p[1] - a[1]) * ny);
+        }
+        return planes;
+      };
+      const earClipCCW = (polyArr) => {
+        const idx = polyArr.map((_, i) => i);
+        const tris = [];
+        const cross2 = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        const ptInTri = (p, a, b, c) =>
+          cross2(a, b, p) >= -1e-7 && cross2(b, c, p) >= -1e-7 && cross2(c, a, p) >= -1e-7;
+        let guard = idx.length * idx.length + 10;
+        while (idx.length > 3 && guard-- > 0) {
+          let clipped = false;
+          const m = idx.length;
+          for (let i = 0; i < m; i++) {
+            const iPrev = idx[(i - 1 + m) % m];
+            const iCurr = idx[i];
+            const iNext = idx[(i + 1) % m];
+            const a = polyArr[iPrev], b = polyArr[iCurr], c = polyArr[iNext];
+            if (cross2(a, b, c) <= 1e-7) continue;
+            let anyIn = false;
+            for (let j = 0; j < m; j++) {
+              const k = idx[j];
+              if (k === iPrev || k === iCurr || k === iNext) continue;
+              if (ptInTri(polyArr[k], a, b, c)) { anyIn = true; break; }
+            }
+            if (!anyIn) {
+              tris.push([a, b, c]);
+              idx.splice(i, 1);
+              clipped = true;
+              break;
+            }
+          }
+          if (!clipped) break;
+        }
+        if (idx.length === 3) {
+          tris.push([polyArr[idx[0]], polyArr[idx[1]], polyArr[idx[2]]]);
+        }
+        return tris;
+      };
+
+      const sharpPads = [];
+      const slopedPads = [];
+      for (const mod of rawMods) {
+        if (!mod || !mod.pts || mod.pts.length < 3) continue;
+        if ((Number(mod.batterSlope) || 0) > 0.15) {
+          slopedPads.push(mod);
+          continue;
+        }
+        // Clean duplicate consecutive vertices & ensure CCW winding
+        const pts = [];
+        for (const p of mod.pts) {
+          if (!pts.length || Math.hypot(p.x - pts[pts.length - 1][0], p.y - pts[pts.length - 1][1]) > 1e-4) {
+            pts.push([p.x, p.y]);
+          }
+        }
+        if (pts.length >= 2 && Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) <= 1e-4) {
+          pts.pop();
+        }
+        if (pts.length < 3) continue;
+        let area2 = 0;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < pts.length; i++) {
+          const a = pts[i], b = pts[(i + 1) % pts.length];
+          area2 += a[0] * b[1] - b[0] * a[1];
+          if (a[0] < minX) minX = a[0];
+          if (a[0] > maxX) maxX = a[0];
+          if (a[1] < minY) minY = a[1];
+          if (a[1] > maxY) maxY = a[1];
+        }
+        if (Math.abs(area2) < 1e-5) continue;
+        if (area2 < 0) pts.reverse();
+
+        let isConvex = true;
+        for (let i = 0; i < pts.length; i++) {
+          const a = pts[i], b = pts[(i + 1) % pts.length], c = pts[(i + 2) % pts.length];
+          if ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) < -1e-6) {
+            isConvex = false;
+            break;
+          }
+        }
+        const convexPlaneSets = isConvex
+          ? [makeEdgePlanes(pts)]
+          : earClipCCW(pts).map(tri => makeEdgePlanes(tri));
+
+        sharpPads.push({
+          mod,
+          pts,
+          ptsObj: pts.map(p => ({ x: p[0], y: p[1] })),
+          bbox: { minX, maxX, minY, maxY },
+          convexPlaneSets,
+          hasWalls: mod.retainingWalls !== false,
+          evalZ: (px, py, baseZ) => (mod.mode === 'offset' ? (baseZ + (Number(mod.deltaZ) || 0)) : Number(mod.targetZ))
+        });
+      }
+
+      if (cutouts.length === 0 && sharpPads.length === 0) {
         const adaptive = this._buildAdaptiveTerrainIndices(zArr, null);
         this.terrainMesh.geometry.setIndex(new THREE.Uint32BufferAttribute(adaptive, 1));
         this._terrainIndexFiltered = true;
@@ -732,7 +843,7 @@
         return;
       }
 
-      // Skip heightfield cells overlapping any cutout AABB and rebuild exact clipped sub-triangles + trench banks
+      // Skip heightfield cells overlapping cutouts OR straddling sharp pad boundaries and rebuild exact clipped sub-triangles
       const nCellsX = nx - 1;
       const nCellsY = ny - 1;
       const cellMarked = new Uint8Array(nCellsX * nCellsY);
@@ -748,6 +859,65 @@
           const row = iy * nCellsX;
           for (let ix = ix0; ix <= ix1; ix++) {
             cellMarked[row + ix] = 1;
+          }
+        }
+      }
+
+      const segIntersectsCell = (ax, ay, bx, by, x0, y0, x1, y1) => {
+        if (Math.max(ax, bx) < x0 - 1e-5 || Math.min(ax, bx) > x1 + 1e-5 ||
+            Math.max(ay, by) < y0 - 1e-5 || Math.min(ay, by) > y1 + 1e-5) return false;
+        let t0 = 0, t1 = 1;
+        const dx = bx - ax, dy = by - ay;
+        const checks = [
+          [-dx, ax - x0], [dx, x1 - ax],
+          [-dy, ay - y0], [dy, y1 - ay]
+        ];
+        for (let k = 0; k < 4; k++) {
+          const p = checks[k][0], q = checks[k][1];
+          if (Math.abs(p) < 1e-12) {
+            if (q < -1e-6) return false;
+          } else {
+            const r = q / p;
+            if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+            else { if (r < t0) return false; if (r < t1) t1 = r; }
+          }
+        }
+        return t0 <= t1 + 1e-6;
+      };
+
+      for (const pad of sharpPads) {
+        const bb = pad.bbox;
+        const ix0 = Math.max(0, Math.floor((bb.minX - 0.05 - hf.minX) / cs));
+        const ix1 = Math.min(nCellsX - 1, Math.floor((bb.maxX + 0.05 - hf.minX) / cs));
+        const iy0 = Math.max(0, Math.floor((bb.minY - 0.05 - hf.minY) / cs));
+        const iy1 = Math.min(nCellsY - 1, Math.floor((bb.maxY + 0.05 - hf.minY) / cs));
+        const polyPts = pad.pts;
+        const polyObj = pad.ptsObj;
+        const nP = polyPts.length;
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const y0 = hf.minY + iy * cs;
+          const y1 = y0 + cs;
+          const row = iy * nCellsX;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            if (cellMarked[row + ix]) continue;
+            const x0 = hf.minX + ix * cs;
+            const x1 = x0 + cs;
+            const c0 = eng.pointInPolygon(x0, y0, polyObj) ? 1 : 0;
+            const c1 = eng.pointInPolygon(x1, y0, polyObj) ? 1 : 0;
+            const c2 = eng.pointInPolygon(x1, y1, polyObj) ? 1 : 0;
+            const c3 = eng.pointInPolygon(x0, y1, polyObj) ? 1 : 0;
+            const inCount = c0 + c1 + c2 + c3;
+            if (inCount > 0 && inCount < 4) {
+              cellMarked[row + ix] = 1;
+              continue;
+            }
+            for (let k = 0; k < nP; k++) {
+              const a = polyPts[k], b = polyPts[(k + 1) % nP];
+              if (segIntersectsCell(a[0], a[1], b[0], b[1], x0, y0, x1, y1)) {
+                cellMarked[row + ix] = 1;
+                break;
+              }
+            }
           }
         }
       }
@@ -795,13 +965,7 @@
         return clean;
       };
 
-      const splitConvexByCutout = (poly, co) => {
-        const planes = [
-          (p) => co.halfL - ((p[0] - co.x) * co.cos + (p[1] - co.y) * co.sin),
-          (p) => ((p[0] - co.x) * co.cos + (p[1] - co.y) * co.sin) + co.halfL,
-          (p) => co.halfW - (-(p[0] - co.x) * co.sin + (p[1] - co.y) * co.cos),
-          (p) => (-(p[0] - co.x) * co.sin + (p[1] - co.y) * co.cos) + co.halfW
-        ];
+      const splitConvexByPlanes = (poly, planes) => {
         let rem = poly;
         const outside = [];
         for (const fn of planes) {
@@ -812,6 +976,36 @@
           if (rem.length < 3) break;
         }
         return { inside: rem.length >= 3 ? rem : null, outside };
+      };
+
+      const splitConvexByCutout = (poly, co) => {
+        const planes = [
+          (p) => co.halfL - ((p[0] - co.x) * co.cos + (p[1] - co.y) * co.sin),
+          (p) => ((p[0] - co.x) * co.cos + (p[1] - co.y) * co.sin) + co.halfL,
+          (p) => co.halfW - (-(p[0] - co.x) * co.sin + (p[1] - co.y) * co.cos),
+          (p) => (-(p[0] - co.x) * co.sin + (p[1] - co.y) * co.cos) + co.halfW
+        ];
+        return splitConvexByPlanes(poly, planes);
+      };
+
+      const evalOutsideBaseZ = (px, py) => {
+        let z = eng.getOriginalGroundZ(px, py);
+        for (const sm of slopedPads) {
+          const targetVal = sm.mode === 'offset' ? (z + (Number(sm.deltaZ) || 0)) : Number(sm.targetZ);
+          if (!Number.isFinite(targetVal)) continue;
+          if (eng.pointInPolygon(px, py, sm.pts)) {
+            z = targetVal;
+          } else {
+            const batter = Math.max(0, Number(sm.batterSlope) || 0);
+            const d = eng.distPointToPolygonEdge(px, py, sm.pts);
+            if (d < batter) {
+              const t = d / batter;
+              const u = t * t * (3 - 2 * t);
+              z = targetVal * (1 - u) + z * u;
+            }
+          }
+        }
+        return z;
       };
 
       const patchPos = [];
@@ -836,6 +1030,13 @@
           const y0 = hf.minY + iy * cs;
           const y1 = y0 + cs;
 
+          const hitPadIndices = [];
+          for (let pi = 0; pi < sharpPads.length; pi++) {
+            const bb = sharpPads[pi].bbox;
+            if (x1 >= bb.minX - 0.05 && x0 <= bb.maxX + 0.05 && y1 >= bb.minY - 0.05 && y0 <= bb.maxY + 0.05) {
+              hitPadIndices.push(pi);
+            }
+          }
           const hitIndices = [];
           for (let ci = 0; ci < cutouts.length; ci++) {
             const bb = cutouts[ci].bbox;
@@ -843,13 +1044,25 @@
               hitIndices.push(ci);
             }
           }
-          let pieces = [{ poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], ciList: [] }];
+          let pieces = [{ poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], padIdx: -1, ciList: [] }];
+          for (const pi of hitPadIndices) {
+            const pad = sharpPads[pi];
+            for (const planes of pad.convexPlaneSets) {
+              const nextPieces = [];
+              for (const pc of pieces) {
+                const sp = splitConvexByPlanes(pc.poly, planes);
+                for (const op of sp.outside) nextPieces.push({ poly: op, padIdx: pc.padIdx, ciList: pc.ciList });
+                if (sp.inside) nextPieces.push({ poly: sp.inside, padIdx: pi, ciList: pc.ciList });
+              }
+              pieces = nextPieces;
+            }
+          }
           for (const ci of hitIndices) {
             const nextPieces = [];
             for (const pc of pieces) {
               const sp = splitConvexByCutout(pc.poly, cutouts[ci]);
-              for (const op of sp.outside) nextPieces.push({ poly: op, ciList: pc.ciList });
-              if (sp.inside) nextPieces.push({ poly: sp.inside, ciList: [...pc.ciList, ci] });
+              for (const op of sp.outside) nextPieces.push({ poly: op, padIdx: pc.padIdx, ciList: pc.ciList });
+              if (sp.inside) nextPieces.push({ poly: sp.inside, padIdx: pc.padIdx, ciList: [...pc.ciList, ci] });
             }
             pieces = nextPieces;
           }
@@ -858,7 +1071,11 @@
             const poly = pc.poly;
             if (poly.length < 3) continue;
             const zList = poly.map(([px, py]) => {
-              let z = eng.getPadGroundZ(px, py);
+              let z = evalOutsideBaseZ(px, py);
+              if (pc.padIdx >= 0) {
+                const pz = sharpPads[pc.padIdx].evalZ(px, py, z);
+                if (Number.isFinite(pz)) z = pz;
+              }
               for (const ci of pc.ciList) {
                 const co = cutouts[ci];
                 const u = (px - co.x) * co.cos + (py - co.y) * co.sin;
@@ -876,6 +1093,41 @@
                 shade
               );
             }
+          }
+        }
+      }
+
+      // Crisp vertical earth cut/fill bank skirts along sharp wall-less pad perimeters
+      for (const pad of sharpPads) {
+        if (pad.hasWalls) continue;
+        const pts = pad.pts;
+        const nP = pts.length;
+        for (let i = 0; i < nP; i++) {
+          const a = pts[i];
+          const b = pts[(i + 1) % nP];
+          const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          if (segLen < 1e-4) continue;
+          const nSub = Math.max(2, Math.min(48, Math.ceil(segLen / 0.55)));
+          for (let k = 0; k < nSub; k++) {
+            const t0 = k / nSub;
+            const t1 = (k + 1) / nSub;
+            const ax = a[0] + (b[0] - a[0]) * t0;
+            const ay = a[1] + (b[1] - a[1]) * t0;
+            const bx = a[0] + (b[0] - a[0]) * t1;
+            const by = a[1] + (b[1] - a[1]) * t1;
+            const zOutA = evalOutsideBaseZ(ax, ay);
+            const zOutB = evalOutsideBaseZ(bx, by);
+            const zInA = pad.evalZ(ax, ay, zOutA);
+            const zInB = pad.evalZ(bx, by, zOutB);
+            if (!Number.isFinite(zInA) || !Number.isFinite(zInB)) continue;
+            if (Math.abs(zOutA - zInA) < 0.015 && Math.abs(zOutB - zInB) < 0.015) continue;
+            const zaBot = Math.min(zOutA, zInA), zaTop = Math.max(zOutA, zInA);
+            const zbBot = Math.min(zOutB, zInB), zbTop = Math.max(zOutB, zInB);
+            // Outward face for fill bank (in > out), inward face for cut bank (out > in); emit clean double-visible bank
+            pushTri(ax, zaBot, ay, bx, zbBot, by, bx, zbTop, by, 0.84);
+            pushTri(ax, zaBot, ay, bx, zbTop, by, ax, zaTop, ay, 0.84);
+            pushTri(bx, zbBot, by, ax, zaBot, ay, ax, zaTop, ay, 0.84);
+            pushTri(bx, zbBot, by, ax, zaTop, ay, bx, zbTop, by, 0.84);
           }
         }
       }
@@ -2290,21 +2542,106 @@
 
       const cutPos = [];
       const fillPos = [];
-      const maxSamples = state.renderMode === 'performance' ? 10 : 14;
+      const maxSamples = state.renderMode === 'performance' ? 12 : 20;
 
-      const pushQuad = (arr, ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz) => {
+      const pushTri3 = (arr, ax, ay, az, bx, by, bz, cx, cy, cz) => {
         arr.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-        arr.push(ax, ay, az, cx, cy, cz, dx, dy, dz);
+      };
+
+      // Exact linear-interpolated clipping of a triangle against d = gz - zB = 0
+      const lerpV = (a, b) => {
+        const denom = a.d - b.d;
+        const t = Math.abs(denom) > 1e-9 ? Math.max(0, Math.min(1, a.d / denom)) : 0.5;
+        return {
+          x: a.x + (b.x - a.x) * t,
+          z: a.z + (b.z - a.z) * t,
+          gz: a.gz + (b.gz - a.gz) * t,
+          d: 0
+        };
+      };
+      const clipTriByZero = (v0, v1, v2, keepPos) => {
+        const sgn = keepPos ? 1 : -1;
+        const inp = [v0, v1, v2];
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const a = inp[i];
+          const b = inp[(i + 1) % 3];
+          const inA = a.d * sgn >= -1e-6;
+          const inB = b.d * sgn >= -1e-6;
+          if (inA && inB) {
+            out.push(b);
+          } else if (inA && !inB) {
+            out.push(lerpV(a, b));
+          } else if (!inA && inB) {
+            out.push(lerpV(a, b));
+            out.push(b);
+          }
+        }
+        return out;
+      };
+
+      // Emit exact zero-crossing-clipped outward vertical skirt along CCW perimeter segment A -> B
+      const pushClippedSkirt = (arr, a, b, zB, isCut) => {
+        const sgn = isCut ? 1 : -1;
+        const inA = a.d * sgn > 1e-5;
+        const inB = b.d * sgn > 1e-5;
+        if (!inA && !inB) return;
+        let p0 = a;
+        let p1 = b;
+        if (inA && !inB) {
+          p1 = lerpV(a, b);
+        } else if (!inA && inB) {
+          p0 = lerpV(a, b);
+        }
+        if (Math.hypot(p1.x - p0.x, p1.z - p0.z) < 1e-4) return;
+        const y0Bot = isCut ? zB : p0.gz;
+        const y0Top = isCut ? (p0.gz + 0.012) : (zB - 0.006);
+        const y1Bot = isCut ? zB : p1.gz;
+        const y1Top = isCut ? (p1.gz + 0.012) : (zB - 0.006);
+        if (y0Top - y0Bot > 1e-4 || y1Top - y1Bot > 1e-4) {
+          if (y0Top - y0Bot <= 1e-4) {
+            pushTri3(arr, p0.x, y0Bot, p0.z, p1.x, y1Bot, p1.z, p1.x, y1Top, p1.z);
+          } else if (y1Top - y1Bot <= 1e-4) {
+            pushTri3(arr, p0.x, y0Bot, p0.z, p1.x, y1Bot, p1.z, p0.x, y0Top, p0.z);
+          } else {
+            pushTri3(arr, p0.x, y0Bot, p0.z, p1.x, y1Bot, p1.z, p1.x, y1Top, p1.z);
+            pushTri3(arr, p0.x, y0Bot, p0.z, p1.x, y1Top, p1.z, p0.x, y0Top, p0.z);
+          }
+        }
+      };
+
+      const emitClippedPrismPoly = (arr, poly, zB, isCut) => {
+        if (poly.length < 3) return;
+        for (let k = 1; k < poly.length - 1; k++) {
+          const p0 = poly[0], p1 = poly[k], p2 = poly[k + 1];
+          const maxDepth = isCut
+            ? Math.max(p0.d, p1.d, p2.d)
+            : Math.max(-p0.d, -p1.d, -p2.d);
+          if (maxDepth < 0.005) continue;
+          if (isCut) {
+            // Top terrain-hugging slope (+Y normal) + flat base (-Y normal)
+            pushTri3(arr, p0.x, p0.gz + 0.012, p0.z, p1.x, p1.gz + 0.012, p1.z, p2.x, p2.gz + 0.012, p2.z);
+            pushTri3(arr, p0.x, zB, p0.z, p2.x, zB, p2.z, p1.x, zB, p1.z);
+          } else {
+            // Flat top pad under mass (+Y normal) + terrain-hugging bottom contact (-Y normal)
+            pushTri3(arr, p0.x, zB - 0.006, p0.z, p1.x, zB - 0.006, p1.z, p2.x, zB - 0.006, p2.z);
+            pushTri3(arr, p0.x, p0.gz, p0.z, p2.x, p2.gz, p2.z, p1.x, p1.gz, p1.z);
+          }
+        }
       };
 
       for (const vol of state.volumes) {
         const ew = eng.computeEarthwork(vol, state.useGross, maxSamples);
         const stride = ew.nx + 1;
         const zB = ew.zBase - this.zDatum;
+        const getMask = (ix, iy) => {
+          if (ix < 0 || ix >= ew.nx || iy < 0 || iy >= ew.ny) return 2;
+          return ew.cellMask ? ew.cellMask[iy * ew.nx + ix] : 0;
+        };
 
         for (let iy = 0; iy < ew.ny; iy++) {
           for (let ix = 0; ix < ew.nx; ix++) {
-            const mask = ew.cellMask ? ew.cellMask[iy * ew.nx + ix] : 0;
+            const mask = getMask(ix, iy);
             if (mask === 2) continue;
 
             const i00 = iy * stride + ix;
@@ -2317,42 +2654,32 @@
             const gz11 = ew.cornerGZ[i11] - this.zDatum;
             const gz01 = ew.cornerGZ[i01] - this.zDatum;
 
-            const x00 = ew.cornerX[i00], z00 = -ew.cornerY[i00];
-            const x10 = ew.cornerX[i10], z10 = -ew.cornerY[i10];
-            const x11 = ew.cornerX[i11], z11 = -ew.cornerY[i11];
-            const x01 = ew.cornerX[i01], z01 = -ew.cornerY[i01];
+            const v00 = { x: ew.cornerX[i00], z: -ew.cornerY[i00], gz: gz00, d: gz00 - zB };
+            const v10 = { x: ew.cornerX[i10], z: -ew.cornerY[i10], gz: gz10, d: gz10 - zB };
+            const v11 = { x: ew.cornerX[i11], z: -ew.cornerY[i11], gz: gz11, d: gz11 - zB };
+            const v01 = { x: ew.cornerX[i01], z: -ew.cornerY[i01], gz: gz01, d: gz01 - zB };
 
-            // Cut cell (ground above zBase)
-            const maxD = Math.max(gz00 - zB, gz10 - zB, gz11 - zB, gz01 - zB);
-            if (maxD > 0.03) {
-              const t00 = Math.max(zB, gz00);
-              const t10 = Math.max(zB, gz10);
-              const t11 = Math.max(zB, gz11);
-              const t01 = Math.max(zB, gz01);
-              // Top slope face + flat base
-              pushQuad(cutPos, x00, t00, z00, x10, t10, z10, x11, t11, z11, x01, t01, z01);
-              pushQuad(cutPos, x00, zB, z00, x01, zB, z01, x11, zB, z11, x10, zB, z10);
-              // Perimeter skirts
-              if (ix === 0) pushQuad(cutPos, x00, zB, z00, x00, t00, z00, x01, t01, z01, x01, zB, z01);
-              if (ix === ew.nx - 1) pushQuad(cutPos, x10, zB, z10, x11, zB, z11, x11, t11, z11, x10, t10, z10);
-              if (iy === 0) pushQuad(cutPos, x00, zB, z00, x10, zB, z10, x10, t10, z10, x00, t00, z00);
-              if (iy === ew.ny - 1) pushQuad(cutPos, x01, zB, z01, x01, t01, z01, x11, t11, z11, x11, zB, z11);
+            const maxD = Math.max(v00.d, v10.d, v11.d, v01.d);
+            const minD = Math.min(v00.d, v10.d, v11.d, v01.d);
+
+            // Cut prism (ground above zBase) clipped along exact gz === zBase contour
+            if (maxD > 0.008) {
+              emitClippedPrismPoly(cutPos, clipTriByZero(v00, v10, v11, true), zB, true);
+              emitClippedPrismPoly(cutPos, clipTriByZero(v00, v11, v01, true), zB, true);
+              if (getMask(ix, iy - 1) === 2) pushClippedSkirt(cutPos, v00, v10, zB, true);
+              if (getMask(ix + 1, iy) === 2) pushClippedSkirt(cutPos, v10, v11, zB, true);
+              if (getMask(ix, iy + 1) === 2) pushClippedSkirt(cutPos, v11, v01, zB, true);
+              if (getMask(ix - 1, iy) === 2) pushClippedSkirt(cutPos, v01, v00, zB, true);
             }
 
-            // Fill cell (ground below zBase — suppressed for structural posts & slab-supported masses)
-            const minD = Math.min(gz00 - zB, gz10 - zB, gz11 - zB, gz01 - zB);
-            if (mask === 0 && minD < -0.03) {
-              const b00 = Math.min(zB, gz00);
-              const b10 = Math.min(zB, gz10);
-              const b11 = Math.min(zB, gz11);
-              const b01 = Math.min(zB, gz01);
-              // Top level pad + bottom slope contact
-              pushQuad(fillPos, x00, zB, z00, x10, zB, z10, x11, zB, z11, x01, zB, z01);
-              pushQuad(fillPos, x00, b00, z00, x01, b01, z01, x11, b11, z11, x10, b10, z10);
-              if (ix === 0) pushQuad(fillPos, x00, b00, z00, x00, zB, z00, x01, zB, z01, x01, b01, z01);
-              if (ix === ew.nx - 1) pushQuad(fillPos, x10, b10, z10, x11, b11, z11, x11, zB, z11, x10, zB, z10);
-              if (iy === 0) pushQuad(fillPos, x00, b00, z00, x10, b10, z10, x10, zB, z10, x00, zB, z00);
-              if (iy === ew.ny - 1) pushQuad(fillPos, x01, b01, z01, x01, zB, z01, x11, zB, z11, x11, b11, z11);
+            // Fill prism (ground below zBase) clipped along exact gz === zBase contour
+            if (mask === 0 && minD < -0.008) {
+              emitClippedPrismPoly(fillPos, clipTriByZero(v00, v10, v11, false), zB, false);
+              emitClippedPrismPoly(fillPos, clipTriByZero(v00, v11, v01, false), zB, false);
+              if (getMask(ix, iy - 1) !== 0) pushClippedSkirt(fillPos, v00, v10, zB, false);
+              if (getMask(ix + 1, iy) !== 0) pushClippedSkirt(fillPos, v10, v11, zB, false);
+              if (getMask(ix, iy + 1) !== 0) pushClippedSkirt(fillPos, v11, v01, zB, false);
+              if (getMask(ix - 1, iy) !== 0) pushClippedSkirt(fillPos, v01, v00, zB, false);
             }
           }
         }
@@ -2366,8 +2693,9 @@
           color: new THREE.Color(cutHex),
           roughness: 0.85,
           transparent: true,
-          opacity: 0.60,
-          side: THREE.DoubleSide,
+          opacity: 0.62,
+          side: THREE.FrontSide,
+          depthWrite: true,
           polygonOffset: true,
           polygonOffsetFactor: -1,
           clippingPlanes: this.activeClipPlanes
@@ -2383,8 +2711,9 @@
           color: new THREE.Color(fillHex),
           roughness: 0.85,
           transparent: true,
-          opacity: 0.62,
-          side: THREE.DoubleSide,
+          opacity: 0.78,
+          side: THREE.FrontSide,
+          depthWrite: true,
           polygonOffset: true,
           polygonOffsetFactor: -1,
           clippingPlanes: this.activeClipPlanes
@@ -2869,20 +3198,32 @@
 
           const nearY = Math.abs(ry) <= hAy + hBy + xyTol * 1.6;
           const nearX = Math.abs(rx) <= hAx + hBx + xyTol * 1.6;
-          const uCands = [0, -hBx + hAx, hBx - hAx];
-          if (nearY) uCands.push(-(hBx + hAx), hBx + hAx);
+          const distV = Math.max(0, Math.abs(ry) - (hAy + hBy));
+          const distU = Math.max(0, Math.abs(rx) - (hAx + hBx));
+          const uCands = [
+            { val: 0, isCenter: true },
+            { val: -hBx + hAx, isCenter: false },
+            { val: hBx - hAx, isCenter: false }
+          ];
+          if (nearY) uCands.push({ val: -(hBx + hAx), isCenter: false }, { val: hBx + hAx, isCenter: false });
           for (const uc of uCands) {
-            const err = Math.abs(rx - uc);
-            if (err < xyTol && (!bestU || err < bestU.err)) {
-              bestU = { err, B, cB, sB, targetRx: uc, hBx, hBy, hAx, hAy };
+            const err = Math.abs(rx - uc.val);
+            const score = err + distV * 0.025 + (uc.isCenter ? 0.16 : 0);
+            if (err < xyTol && (!bestU || score < bestU.score)) {
+              bestU = { err, score, B, cB, sB, targetRx: uc.val, hBx, hBy, hAx, hAy };
             }
           }
-          const vCands = [0, -hBy + hAy, hBy - hAy];
-          if (nearX) vCands.push(-(hBy + hAy), hBy + hAy);
+          const vCands = [
+            { val: 0, isCenter: true },
+            { val: -hBy + hAy, isCenter: false },
+            { val: hBy - hAy, isCenter: false }
+          ];
+          if (nearX) vCands.push({ val: -(hBy + hAy), isCenter: false }, { val: hBy + hAy, isCenter: false });
           for (const vc of vCands) {
-            const err = Math.abs(ry - vc);
-            if (err < xyTol && (!bestV || err < bestV.err)) {
-              bestV = { err, B, cB, sB, targetRy: vc, hBx, hBy, hAx, hAy };
+            const err = Math.abs(ry - vc.val);
+            const score = err + distU * 0.025 + (vc.isCenter ? 0.16 : 0);
+            if (err < xyTol && (!bestV || score < bestV.score)) {
+              bestV = { err, score, B, cB, sB, targetRy: vc.val, hBx, hBy, hAx, hAy };
             }
           }
         }
@@ -3183,10 +3524,12 @@
             opacity: mod.planted ? 0.92 : (isSel ? 0.42 : 0.25),
             side: THREE.DoubleSide,
             depthWrite: !!mod.planted,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
             clippingPlanes: this.activeClipPlanes
           });
           const capMesh = new THREE.Mesh(capGeom, capMat);
-          capMesh.position.y = 0.05;
+          capMesh.position.y = 0.025;
           capMesh.userData.itemKind = 'terrain';
           capMesh.userData.itemId = mod.id;
           visualSub.add(capMesh);
