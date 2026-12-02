@@ -21,6 +21,7 @@
       this.dimHitBoxes = [];
       this.sectionTextBoxes = [];
       this.annHitBoxes = [];
+      this._refImgLockBtns = [];
       this.marquee = null;
       this.spaceHeld = false;
       this.cursorWorld = null;
@@ -120,6 +121,22 @@
         if (e.key === 'Enter' && st.tool === 'water' && st.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
           this._commitWaterwayDraft();
         }
+        if ((e.key === 'Backspace' || e.key === 'Delete') && this.penDraft && this.penDraft.anchors.length > 0 && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+          e.preventDefault();
+          this.penDraft.anchors.pop();
+          if (this.penDraft.anchors.length === 0) this.penDraft = null;
+          this.render();
+        }
+        if ((e.key === 'Enter' || e.key === 'Escape') && this.penDraft) {
+          if (e.key === 'Enter' && this.penDraft.anchors.length >= 2) {
+            this._commitPenDraft(false);
+          } else if (e.key === 'Escape' && this.penDraft.anchors.length >= 2) {
+            this._commitPenDraft(false);
+          } else {
+            this.penDraft = null;
+            this.render();
+          }
+        }
       });
       window.addEventListener('keyup', (e) => {
         if (e.code === 'Space') this.spaceHeld = false;
@@ -204,6 +221,15 @@
         }
         if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
           this._commitWaterwayDraft();
+          return;
+        }
+        if (state.tool === 'line' && this.penDraft && this.penDraft.anchors.length >= 2) {
+          // Remove duplicate point added by the 2nd click of dblclick if very close to previous
+          const a = this.penDraft.anchors;
+          if (a.length >= 3 && Math.hypot(a[a.length - 1].x - a[a.length - 2].x, a[a.length - 1].y - a[a.length - 2].y) < 0.35) {
+            a.pop();
+          }
+          this._commitPenDraft(false);
           return;
         }
         if (state.selectedItem && state.selectedItem.kind === 'terrain') {
@@ -365,8 +391,12 @@
 
         // Dimension tool
         if (state.tool === 'dimension') {
-          const z = window.GROUNDWORK_ENGINE.getGroundZ(world.x, world.y);
-          const pt = { x: world.x, y: world.y, z };
+          let wPt = world;
+          if (this.dimDraft && e.shiftKey) {
+            wPt = this._snapAnglePoint(this.dimDraft.p1, world, true);
+          }
+          const z = window.GROUNDWORK_ENGINE.getGroundZ(wPt.x, wPt.y);
+          const pt = { x: wPt.x, y: wPt.y, z };
           if (!this.dimDraft) {
             this.dimDraft = { p1: pt, p2: pt };
           } else {
@@ -378,33 +408,38 @@
           return;
         }
 
-        // Line / Arrow annotation tool (supports click-drag OR click-click)
+        // Illustrator-style Pen Tool (click for corners, click+drag for smooth cubic Bézier curves, click 1st point to close, Enter/Esc/dblclick to finish)
         if (state.tool === 'line') {
-          if (!this.lineDraft) {
-            this.lineDraft = {
-              p1: { x: world.x, y: world.y },
-              p2: { x: world.x, y: world.y },
-              startPos: pos,
-              moved: false
+          if (!this.penDraft) {
+            this.penDraft = {
+              anchors: [{ x: world.x, y: world.y, inX: 0, inY: 0, outX: 0, outY: 0 }],
+              cursor: { x: world.x, y: world.y },
+              draggingHandle: true
             };
-            this.dragState = { type: 'line-draw' };
+            this.dragState = { type: 'pen-handle', idx: 0 };
             this.canvas.setPointerCapture(e.pointerId);
           } else {
-            const p2 = this._snapAnglePoint(this.lineDraft.p1, world, e.shiftKey);
-            if (Math.hypot(p2.x - this.lineDraft.p1.x, p2.y - this.lineDraft.p1.y) > 0.25) {
-              this.api.addAnnotation({
-                type: 'line',
-                view: 'plan',
-                p1: { ...this.lineDraft.p1 },
-                p2,
-                startCap: 'none',
-                endCap: 'arrow',
-                dashed: false,
-                strokeWidth: 1.5,
-                color: 'ink'
-              });
+            const first = this.penDraft.anchors[0];
+            const firstScr = this.worldToScreen(first.x, first.y);
+            if (this.penDraft.anchors.length >= 3 && Math.hypot(pos.x - firstScr.x, pos.y - firstScr.y) <= 11) {
+              this._commitPenDraft(true);
+              return;
             }
-            this.lineDraft = null;
+            const prev = this.penDraft.anchors[this.penDraft.anchors.length - 1];
+            const prevScr = this.worldToScreen(prev.x, prev.y);
+            if (Math.hypot(pos.x - prevScr.x, pos.y - prevScr.y) <= 10) {
+              prev.outX = 0;
+              prev.outY = 0;
+              this.penDraft.draggingHandle = false;
+              this.render();
+              return;
+            }
+            const pt = this._snapAnglePoint(prev, world, e.shiftKey);
+            this.penDraft.anchors.push({ x: pt.x, y: pt.y, inX: 0, inY: 0, outX: 0, outY: 0 });
+            this.penDraft.cursor = { x: pt.x, y: pt.y };
+            this.penDraft.draggingHandle = true;
+            this.dragState = { type: 'pen-handle', idx: this.penDraft.anchors.length - 1 };
+            this.canvas.setPointerCapture(e.pointerId);
           }
           this.render();
           return;
@@ -423,9 +458,13 @@
 
         // Terrain Grading Pad / Cantilever Slab / Shade Canopy tool (Rectangular or Polygonal)
         if (state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') {
+          let targetW = world;
+          if (e.shiftKey && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
+            targetW = this._snapAnglePoint(this.polyDraft[this.polyDraft.length - 1], world, true);
+          }
           const snapRes = (state.layers.snap !== false && !e.altKey)
-            ? this._snapPointToSiteEdges(world, state, { orthoRefs: this.polyDraft.slice(-1) })
-            : { x: world.x, y: world.y, guides: [] };
+            ? this._snapPointToSiteEdges(targetW, state, { orthoRefs: this.polyDraft.slice(-1) })
+            : { x: targetW.x, y: targetW.y, guides: [] };
           this.snapGuides = snapRes.guides || [];
           if (state.terrainDrawShape === 'poly') {
             if (this.polyDraft.length >= 3) {
@@ -470,9 +509,13 @@
 
         // Waterways & Water Nodes drawing tool
         if (state.tool === 'water') {
+          let targetW = world;
+          if (e.shiftKey && state.waterDrawMode !== 'node' && this.waterDraft.length > 0) {
+            targetW = this._snapAnglePoint(this.waterDraft[this.waterDraft.length - 1], world, true);
+          }
           const snapRes = (state.layers.snap !== false && !e.altKey)
-            ? this._snapPointToSiteEdges(world, state, { orthoRefs: this.waterDraft.slice(-1), includeWater: true })
-            : { x: world.x, y: world.y, guides: [] };
+            ? this._snapPointToSiteEdges(targetW, state, { orthoRefs: this.waterDraft.slice(-1), includeWater: true })
+            : { x: targetW.x, y: targetW.y, guides: [] };
           this.snapGuides = snapRes.guides || [];
           if (state.waterDrawMode === 'node') {
             this.api.addWaterNode({
@@ -517,14 +560,16 @@
           return;
         }
 
-        // 2. Selected line annotation endpoints (p1 / p2)
+        // 2. Selected pen / line annotation anchors & Bézier handles
         const lineEpHit = this._hitTestSelectedLineEndpoint(pos.x, pos.y);
         if (lineEpHit) {
           this.api.pushUndo();
           this.dragState = {
             type: 'line-endpoint',
             annId: lineEpHit.ann.id,
-            endpoint: lineEpHit.endpoint
+            endpoint: lineEpHit.endpoint,
+            handleKind: lineEpHit.handleKind,
+            idx: lineEpHit.idx
           };
           this.canvas.setPointerCapture(e.pointerId);
           return;
@@ -651,15 +696,23 @@
           }
         }
 
-        // 4b. Selected Case-Study Reference Image resize / rotate handles
+        // 4b. Selected Case-Study Reference Image resize / rotate / crop / on-canvas lock handles
         const imgHandleHit = this._hitTestRefImageHandles(pos.x, pos.y);
         if (imgHandleHit) {
-          this.api.pushUndo();
           const im = imgHandleHit.img;
+          if (imgHandleHit.kind === 'lock') {
+            this.api.updateRefImage(im.id, { locked: !im.locked }, { forceSidebar: true });
+            return;
+          }
+          this.api.pushUndo();
           this.dragState = {
-            type: imgHandleHit.kind === 'rotate' ? 'refimg-rotate' : 'refimg-resize',
+            type: imgHandleHit.kind === 'rotate'
+              ? 'refimg-rotate'
+              : (imgHandleHit.kind.startsWith('crop-') ? 'refimg-crop' : 'refimg-resize'),
+            handleKind: imgHandleHit.kind,
             imgId: im.id,
             origImg: { ...im },
+            startWorld: world,
             startDist: Math.max(0.2, Math.hypot(world.x - im.x, world.y - im.y)),
             startAng: Math.atan2(world.y - im.y, world.x - im.x)
           };
@@ -742,17 +795,29 @@
               if (a) {
                 origAnns[aid] = a.type === 'text'
                   ? { type: 'text', x: a.x, y: a.y }
-                  : { type: 'line', p1: { ...a.p1 }, p2: { ...a.p2 } };
+                  : {
+                      type: 'line',
+                      p1: { ...a.p1 },
+                      p2: { ...a.p2 },
+                      anchors: a.anchors ? a.anchors.map(pt => ({ ...pt })) : null
+                    };
               }
             }
+            const targetAnn = (stUse.annotations || []).find(x => x.id === dragAnnIds[0]) || ann;
             this.dragState = {
               type: 'ann-move',
               annId: dragAnnIds[0],
               annIds: dragAnnIds,
               origAnns,
-              kind: ann.type,
+              kind: targetAnn.type,
               startWorld: world,
-              orig: ann.type === 'text' ? { x: ann.x, y: ann.y } : { p1: { ...ann.p1 }, p2: { ...ann.p2 } },
+              orig: targetAnn.type === 'text'
+                ? { x: targetAnn.x, y: targetAnn.y }
+                : {
+                    p1: { ...targetAnn.p1 },
+                    p2: { ...targetAnn.p2 },
+                    anchors: targetAnn.anchors ? targetAnn.anchors.map(pt => ({ ...pt })) : null
+                  },
               altCopied
             };
             this.canvas.setPointerCapture(e.pointerId);
@@ -1174,20 +1239,29 @@
             return;
           }
           if ((state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') && state.terrainDrawShape === 'poly' && this.polyDraft.length > 0) {
+            if (e.shiftKey) {
+              this.cursorWorld = this._snapAnglePoint(this.polyDraft[this.polyDraft.length - 1], world, true);
+              this.api.updateCursorReadout(this.cursorWorld);
+            }
             this.render();
             return;
           }
           if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length > 0) {
+            if (e.shiftKey) {
+              this.cursorWorld = this._snapAnglePoint(this.waterDraft[this.waterDraft.length - 1], world, true);
+              this.api.updateCursorReadout(this.cursorWorld);
+            }
             this.render();
             return;
           }
           if (state.tool === 'dimension' && this.dimDraft) {
-            this.dimDraft.p2 = { ...this.cursorWorld };
+            this.dimDraft.p2 = this._snapAnglePoint(this.dimDraft.p1, this.cursorWorld, e.shiftKey);
             this.render();
             return;
           }
-          if (state.tool === 'line' && this.lineDraft) {
-            this.lineDraft.p2 = this._snapAnglePoint(this.lineDraft.p1, world, e.shiftKey);
+          if (state.tool === 'line' && this.penDraft) {
+            const prev = this.penDraft.anchors[this.penDraft.anchors.length - 1];
+            this.penDraft.cursor = this._snapAnglePoint(prev, world, e.shiftKey);
             this.render();
             return;
           }
@@ -1213,11 +1287,53 @@
         }
 
         if (this.dragState.type === 'refimg-move') {
-          const dx = world.x - this.dragState.startWorld.x;
-          const dy = world.y - this.dragState.startWorld.y;
+          const d = this._orthoDelta(world.x - this.dragState.startWorld.x, world.y - this.dragState.startWorld.y, e.shiftKey);
           this.api.updateRefImage(this.dragState.imgId, {
-            x: Math.round((this.dragState.origX + dx) * 100) / 100,
-            y: Math.round((this.dragState.origY + dy) * 100) / 100
+            x: Math.round((this.dragState.origX + d.dx) * 100) / 100,
+            y: Math.round((this.dragState.origY + d.dy) * 100) / 100
+          }, { silentUndo: true, sourceView: 'plan' });
+          return;
+        }
+
+        if (this.dragState.type === 'refimg-crop') {
+          const o = this.dragState.origImg;
+          const hk = this.dragState.handleKind;
+          const cL0 = Number.isFinite(o.cropL) ? o.cropL : 0;
+          const cT0 = Number.isFinite(o.cropT) ? o.cropT : 0;
+          const cR0 = Number.isFinite(o.cropR) ? o.cropR : 1;
+          const cB0 = Number.isFinite(o.cropB) ? o.cropB : 1;
+          const spanU = Math.max(0.04, cR0 - cL0);
+          const spanV = Math.max(0.04, cB0 - cT0);
+          const rad = ((o.rotDeg || 0) * Math.PI) / 180;
+          const c = Math.cos(rad), s = Math.sin(rad);
+          const wx = world.x - this.dragState.startWorld.x;
+          const wy = world.y - this.dragState.startWorld.y;
+          // Local image axes: +u along +X (width), +v downward in draw space (-Y in world)
+          const du = wx * c + wy * s;
+          const dvWorld = -wx * s + wy * c;
+          const dvImg = -dvWorld;
+          const dNormU = du / Math.max(0.2, o.widthM);
+          const dNormV = dvImg / Math.max(0.2, o.heightM);
+          let cL = cL0, cT = cT0, cR = cR0, cB = cB0;
+          if (hk.includes('w')) cL = Math.max(0, Math.min(cR - 0.04, cL0 + dNormU * spanU));
+          if (hk.includes('e')) cR = Math.min(1, Math.max(cL + 0.04, cR0 + dNormU * spanU));
+          if (hk.includes('n')) cT = Math.max(0, Math.min(cB - 0.04, cT0 + dNormV * spanV));
+          if (hk.includes('s')) cB = Math.min(1, Math.max(cT + 0.04, cB0 + dNormV * spanV));
+          const newW = Math.max(0.5, o.widthM * ((cR - cL) / spanU));
+          const newH = Math.max(0.5, o.heightM * ((cB - cT) / spanV));
+          const midUShift = (((cL + cR) * 0.5) - ((cL0 + cR0) * 0.5)) / spanU * o.widthM;
+          const midVWorldShift = -((((cT + cB) * 0.5) - ((cT0 + cB0) * 0.5)) / spanV * o.heightM);
+          const newX = o.x + midUShift * c - midVWorldShift * s;
+          const newY = o.y + midUShift * s + midVWorldShift * c;
+          this.api.updateRefImage(o.id, {
+            cropL: Math.round(cL * 1000) / 1000,
+            cropT: Math.round(cT * 1000) / 1000,
+            cropR: Math.round(cR * 1000) / 1000,
+            cropB: Math.round(cB * 1000) / 1000,
+            widthM: Math.round(newW * 100) / 100,
+            heightM: Math.round(newH * 100) / 100,
+            x: Math.round(newX * 100) / 100,
+            y: Math.round(newY * 100) / 100
           }, { silentUndo: true, sourceView: 'plan' });
           return;
         }
@@ -1262,6 +1378,9 @@
           return;
         }
 
+        if (this.dragState.type === 'pen-handle' && this.penDraft) {
+          this.penDraft.draggingHandle = false;
+        }
         if (this.dragState.type === 'line-draw' && this.lineDraft) {
           if (Math.hypot(pos.x - this.lineDraft.startPos.x, pos.y - this.lineDraft.startPos.y) > 4) {
             this.lineDraft.moved = true;
@@ -1309,9 +1428,52 @@
           return;
         }
 
+        if (this.dragState.type === 'pen-handle' && this.penDraft) {
+          const anchor = this.penDraft.anchors[this.dragState.idx];
+          if (anchor) {
+            const pt = e.shiftKey ? this._snapAnglePoint(anchor, world, true) : world;
+            const ox = pt.x - anchor.x;
+            const oy = pt.y - anchor.y;
+            anchor.outX = ox;
+            anchor.outY = oy;
+            if (!e.altKey) {
+              anchor.inX = -ox;
+              anchor.inY = -oy;
+            }
+            this.penDraft.cursor = { x: pt.x, y: pt.y };
+            this.render();
+          }
+          return;
+        }
+
         if (this.dragState.type === 'line-endpoint') {
           const ann = state.annotations.find(a => a.id === this.dragState.annId);
           if (!ann) return;
+          if (ann.anchors && ann.anchors.length >= 2 && Number.isInteger(this.dragState.idx)) {
+            const anchors = ann.anchors.map(a => ({ ...a }));
+            const cur = anchors[this.dragState.idx];
+            if (!cur) return;
+            if (this.dragState.handleKind === 'anchor') {
+              const refPt = anchors[this.dragState.idx > 0 ? this.dragState.idx - 1 : 1] || cur;
+              const snapped = this._snapAnglePoint(refPt, world, e.shiftKey);
+              cur.x = snapped.x;
+              cur.y = snapped.y;
+            } else if (this.dragState.handleKind === 'out') {
+              cur.outX = world.x - cur.x;
+              cur.outY = world.y - cur.y;
+              if (!e.altKey) { cur.inX = -cur.outX; cur.inY = -cur.outY; }
+            } else if (this.dragState.handleKind === 'in') {
+              cur.inX = world.x - cur.x;
+              cur.inY = world.y - cur.y;
+              if (!e.altKey) { cur.outX = -cur.inX; cur.outY = -cur.inY; }
+            }
+            this.api.updateAnnotation(ann.id, {
+              anchors,
+              p1: { x: anchors[0].x, y: anchors[0].y },
+              p2: { x: anchors[anchors.length - 1].x, y: anchors[anchors.length - 1].y }
+            }, { silentUndo: true });
+            return;
+          }
           const otherPt = this.dragState.endpoint === 'p1' ? ann.p2 : ann.p1;
           const snapped = this._snapAnglePoint(otherPt, world, e.shiftKey);
           this.api.updateAnnotation(ann.id, { [this.dragState.endpoint]: snapped }, { silentUndo: true });
@@ -1319,18 +1481,26 @@
         }
 
         if (this.dragState.type === 'ann-move') {
-          const dx = world.x - this.dragState.startWorld.x;
-          const dy = world.y - this.dragState.startWorld.y;
+          const od = this._orthoDelta(world.x - this.dragState.startWorld.x, world.y - this.dragState.startWorld.y, e.shiftKey);
+          const dx = od.dx;
+          const dy = od.dy;
+          const shiftLine = (o) => {
+            const patch = {
+              p1: { x: o.p1.x + dx, y: o.p1.y + dy },
+              p2: { x: o.p2.x + dx, y: o.p2.y + dy }
+            };
+            if (o.anchors && o.anchors.length) {
+              patch.anchors = o.anchors.map(a => ({ ...a, x: a.x + dx, y: a.y + dy }));
+            }
+            return patch;
+          };
           const entries = Object.entries(this.dragState.origAnns || {});
           if (entries.length > 1) {
             for (const [aid, o] of entries) {
               if (o.type === 'text') {
                 this.api.updateAnnotation(aid, { x: o.x + dx, y: o.y + dy }, { silentUndo: true, sourceView: 'plan' });
               } else {
-                this.api.updateAnnotation(aid, {
-                  p1: { x: o.p1.x + dx, y: o.p1.y + dy },
-                  p2: { x: o.p2.x + dx, y: o.p2.y + dy }
-                }, { silentUndo: true, sourceView: 'plan' });
+                this.api.updateAnnotation(aid, shiftLine(o), { silentUndo: true, sourceView: 'plan' });
               }
             }
           } else if (this.dragState.kind === 'text') {
@@ -1339,10 +1509,7 @@
               y: this.dragState.orig.y + dy
             }, { silentUndo: true });
           } else {
-            this.api.updateAnnotation(this.dragState.annId, {
-              p1: { x: this.dragState.orig.p1.x + dx, y: this.dragState.orig.p1.y + dy },
-              p2: { x: this.dragState.orig.p2.x + dx, y: this.dragState.orig.p2.y + dy }
-            }, { silentUndo: true });
+            this.api.updateAnnotation(this.dragState.annId, shiftLine(this.dragState.orig), { silentUndo: true });
           }
           return;
         }
@@ -1370,8 +1537,9 @@
         }
 
         if (this.dragState.type === 'move') {
-          let dx = world.x - this.dragState.startWorld.x;
-          let dy = world.y - this.dragState.startWorld.y;
+          const od = this._orthoDelta(world.x - this.dragState.startWorld.x, world.y - this.dragState.startWorld.y, e.shiftKey);
+          let dx = od.dx;
+          let dy = od.dy;
           if (Math.hypot(dx, dy) > 0.02) this.dragState.moved = true;
           // Rhino-style mid-drag Alt tap also triggers Copy cleanly
           if (e.altKey && !this.dragState.altCopied && this.dragState.moved && this.api.duplicateForAltCopy) {
@@ -1560,9 +1728,24 @@
         }
 
         if (this.dragState.type === 'tmod-draw-rect') {
+          let tgt = world;
+          if (e.shiftKey) {
+            // Lock exact square along active rotated plan axis
+            const a = this.dragState.startWorld;
+            const r = this._planRotRad();
+            const ux = Math.cos(r), uy = -Math.sin(r);
+            const vx = Math.sin(r), vy = Math.cos(r);
+            const ddx = world.x - a.x, ddy = world.y - a.y;
+            const du = ddx * ux + ddy * uy;
+            const dv = ddx * vx + ddy * vy;
+            const side = Math.max(Math.abs(du), Math.abs(dv));
+            const sdu = (du >= 0 ? 1 : -1) * side;
+            const sdv = (dv >= 0 ? 1 : -1) * side;
+            tgt = { x: a.x + sdu * ux + sdv * vx, y: a.y + sdu * uy + sdv * vy };
+          }
           const snapRes = (state.layers.snap !== false && !e.altKey)
-            ? this._snapPointToSiteEdges(world, state, { orthoRefs: [this.dragState.startWorld] })
-            : { x: world.x, y: world.y, guides: [] };
+            ? this._snapPointToSiteEdges(tgt, state, { orthoRefs: [this.dragState.startWorld] })
+            : { x: tgt.x, y: tgt.y, guides: [] };
           this.dragState.currWorld = { x: snapRes.x, y: snapRes.y };
           this.snapGuides = snapRes.guides || [];
           this.render();
@@ -1667,8 +1850,9 @@
 
         if (this.dragState.type === 'tmod-move') {
           const k = this.dragState.itemKind || 'terrain';
-          let dx = world.x - this.dragState.startWorld.x;
-          let dy = world.y - this.dragState.startWorld.y;
+          const od = this._orthoDelta(world.x - this.dragState.startWorld.x, world.y - this.dragState.startWorld.y, e.shiftKey);
+          let dx = od.dx;
+          let dy = od.dy;
           if (state.layers.snap !== false && !e.altKey) {
             const snap = this._computePadMoveSnap(this.dragState.origPts, this.dragState.origOBB, this.dragState.modId, dx, dy, state);
             dx = snap.dx;
@@ -1685,8 +1869,9 @@
         }
 
         if (this.dragState.type === 'circ-move') {
-          let dx = world.x - this.dragState.startWorld.x;
-          let dy = world.y - this.dragState.startWorld.y;
+          const od = this._orthoDelta(world.x - this.dragState.startWorld.x, world.y - this.dragState.startWorld.y, e.shiftKey);
+          let dx = od.dx;
+          let dy = od.dy;
           const o = this.dragState.orig;
           if (state.layers.snap !== false && !e.altKey) {
             const snap = this._computeMoveSnap(dx, dy, state, {
@@ -1798,6 +1983,9 @@
 
       this.canvas.addEventListener('pointerup', (e) => {
         if (!this.dragState) return;
+        if (this.dragState.type === 'pen-handle' && this.penDraft) {
+          this.penDraft.draggingHandle = false;
+        }
         if (this.dragState.type === 'line-draw' && this.lineDraft) {
           if (this.lineDraft.moved) {
             const p2 = this.lineDraft.p2;
@@ -1953,18 +2141,27 @@
       if (imode === 'trackpad') return 'pan';
       if (imode === 'mouse') return 'zoom';
       const now = performance.now();
-      const activePan = this._wheelSession && this._wheelSession.mode === 'pan' && (now - this._wheelSession.lastTs) < 340;
       const absX = Math.abs(e.deltaX || 0);
-      const absY = Math.abs(e.deltaY || 0);
-      const isDiscreteMouse = e.deltaMode !== 0 || (
-        absX === 0 && absY >= 96 && (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0)
-      );
-      if (!activePan && isDiscreteMouse) {
+      // Mouse scroll wheel (vertical scroll with no horizontal deltaX) ALWAYS zooms in/out cleanly
+      if (e.deltaMode !== 0 || absX < 1.5) {
         this._wheelSession = { mode: 'zoom', lastTs: now };
         return 'zoom';
       }
       this._wheelSession = { mode: 'pan', lastTs: now };
       return 'pan';
+    }
+
+    _orthoDelta(dx, dy, shiftKey) {
+      if (!shiftKey) return { dx, dy };
+      const r = this._planRotRad();
+      const ux = Math.cos(r), uy = -Math.sin(r);
+      const vx = Math.sin(r), vy = Math.cos(r);
+      const du = dx * ux + dy * uy;
+      const dv = dx * vx + dy * vy;
+      if (Math.abs(du) >= Math.abs(dv)) {
+        return { dx: du * ux, dy: du * uy };
+      }
+      return { dx: dv * vx, dy: dv * vy };
     }
 
     _snapAnglePoint(origin, target, shiftKey) {
@@ -1973,7 +2170,7 @@
       const dy = target.y - origin.y;
       const dist = Math.hypot(dx, dy);
       if (dist < 1e-6) return { x: target.x, y: target.y };
-      const step = Math.PI / 12; // 15 deg snap aligned to active rotated Plan drawing axis
+      const step = Math.PI * 0.5; // 90 deg strict Horizontal/Vertical Ortho aligned to active rotated Plan axis
       const baseAng = -this._planRotRad();
       const ang = baseAng + Math.round((Math.atan2(dy, dx) - baseAng) / step) * step;
       return { x: origin.x + Math.cos(ang) * dist, y: origin.y + Math.sin(ang) * dist };
@@ -2070,11 +2267,52 @@
       return null;
     }
 
+    _commitPenDraft(closed = false) {
+      if (!this.penDraft || !this.penDraft.anchors || this.penDraft.anchors.length < 2) {
+        this.penDraft = null;
+        this.render();
+        return;
+      }
+      const anchors = this.penDraft.anchors.map(a => ({ ...a }));
+      this.penDraft = null;
+      const ann = this.api.addAnnotation({
+        type: 'line',
+        view: 'plan',
+        anchors,
+        closed: !!closed,
+        p1: { x: anchors[0].x, y: anchors[0].y },
+        p2: { x: anchors[anchors.length - 1].x, y: anchors[anchors.length - 1].y },
+        startCap: 'none',
+        endCap: closed ? 'none' : 'none',
+        dashed: false,
+        strokeWidth: 1.8,
+        color: 'ink'
+      });
+      if (ann) this.api.selectItem('line', ann.id);
+      this.render();
+    }
+
     _hitTestSelectedLineEndpoint(sx, sy) {
       const state = this.api.getState();
       if (!state.layers.annotations || !state.selectedItem || state.selectedItem.kind !== 'line') return null;
       const ann = state.annotations.find(a => a.id === state.selectedItem.id && a.view === 'plan');
       if (!ann) return null;
+      if (ann.anchors && ann.anchors.length >= 2) {
+        for (let i = 0; i < ann.anchors.length; i++) {
+          const a = ann.anchors[i];
+          if (Math.hypot(a.inX || 0, a.inY || 0) > 0.05) {
+            const si = this.worldToScreen(a.x + a.inX, a.y + a.inY);
+            if (Math.hypot(sx - si.x, sy - si.y) <= 8) return { ann, handleKind: 'in', idx: i };
+          }
+          if (Math.hypot(a.outX || 0, a.outY || 0) > 0.05) {
+            const so = this.worldToScreen(a.x + a.outX, a.y + a.outY);
+            if (Math.hypot(sx - so.x, sy - so.y) <= 8) return { ann, handleKind: 'out', idx: i };
+          }
+          const sp = this.worldToScreen(a.x, a.y);
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) return { ann, handleKind: 'anchor', idx: i };
+        }
+        return null;
+      }
       const s1 = this.worldToScreen(ann.p1.x, ann.p1.y);
       const s2 = this.worldToScreen(ann.p2.x, ann.p2.y);
       if (Math.hypot(sx - s1.x, sy - s1.y) <= 9) return { ann, endpoint: 'p1' };
@@ -2095,6 +2333,42 @@
       const lines = state.annotations.filter(a => a.view === 'plan' && a.type === 'line');
       for (let i = lines.length - 1; i >= 0; i--) {
         const ann = lines[i];
+        if (ann.anchors && ann.anchors.length >= 2) {
+          const nSeg = ann.closed ? ann.anchors.length : ann.anchors.length - 1;
+          const sampledScr = [];
+          for (let k = 0; k < nSeg; k++) {
+            const a = ann.anchors[k];
+            const b = ann.anchors[(k + 1) % ann.anchors.length];
+            const p0 = this.worldToScreen(a.x, a.y);
+            const c1 = this.worldToScreen(a.x + (a.outX || 0), a.y + (a.outY || 0));
+            const c2 = this.worldToScreen(b.x + (b.inX || 0), b.y + (b.inY || 0));
+            const p3 = this.worldToScreen(b.x, b.y);
+            let prev = p0;
+            sampledScr.push(p0);
+            for (let step = 1; step <= 10; step++) {
+              const t = step / 10, mt = 1 - t;
+              const qx = mt * mt * mt * p0.x + 3 * mt * mt * t * c1.x + 3 * mt * t * t * c2.x + t * t * t * p3.x;
+              const qy = mt * mt * mt * p0.y + 3 * mt * mt * t * c1.y + 3 * mt * t * t * c2.y + t * t * t * p3.y;
+              if (this._distPointToSegment(sx, sy, prev.x, prev.y, qx, qy) <= 8) {
+                return { kind: 'line', ann };
+              }
+              prev = { x: qx, y: qy };
+              sampledScr.push(prev);
+            }
+          }
+          if (ann.closed && sampledScr.length >= 3) {
+            let inside = false;
+            for (let p = 0, q = sampledScr.length - 1; p < sampledScr.length; q = p++) {
+              const xi = sampledScr[p].x, yi = sampledScr[p].y;
+              const xj = sampledScr[q].x, yj = sampledScr[q].y;
+              if (((yi > sy) !== (yj > sy)) && (sx < (xj - xi) * (sy - yi) / ((yj - yi) || 1e-9) + xi)) {
+                inside = !inside;
+              }
+            }
+            if (inside) return { kind: 'line', ann };
+          }
+          continue;
+        }
         const s1 = this.worldToScreen(ann.p1.x, ann.p1.y);
         const s2 = this.worldToScreen(ann.p2.x, ann.p2.y);
         if (this._distPointToSegment(sx, sy, s1.x, s1.y, s2.x, s2.y) <= 6) {
@@ -2164,6 +2438,7 @@
 
     _hitTestSectionHandles(sx, sy, onlyWhenActive) {
       const state = this.api.getState();
+      if (state.layers.sectionLines === false) return null;
       if (onlyWhenActive && !this._isSectionActive(state)) return null;
       const plane = this.api.getActivePlane();
       if (!plane) return null;
@@ -2339,6 +2614,7 @@
       this.dimHitBoxes = [];
       this.sectionTextBoxes = [];
       this.annHitBoxes = [];
+      this._refImgLockBtns = [];
 
       ctx.save();
       ctx.scale(dpr, dpr);
@@ -2479,7 +2755,9 @@
 
       // Unselected section lines draw behind bubbles so labels stay uncluttered (draw ALL defined section lines!)
       const secActive = this._isSectionActive(state);
-      this._drawSectionLineAndArrows(ctx, pal, secActive);
+      if (state.layers.sectionLines !== false) {
+        this._drawSectionLineAndArrows(ctx, pal, secActive);
+      }
 
       // Determine focus space for relevance grading (dragged or primary selected or hovered)
       const focusId = (this.dragState && this.dragState.primaryId) ||
@@ -2639,7 +2917,9 @@
 
       // Clipping Planes: always draw active badges (and front line/handles when selected)
       if (secActive) {
+        if (state.layers.sectionLines !== false) {
         this._drawSectionLineAndArrows(ctx, pal, true, true);
+      }
       }
       this._drawSectionBadgesAndHandles(ctx, pal, secActive, w, h);
 
@@ -2662,16 +2942,19 @@
           else if (ann.type === 'text') this._drawTextAnnotation(ctx, ann, isSelAnn, pal);
         }
       }
-      if (this.lineDraft) {
+      if (this.penDraft && this.penDraft.anchors.length > 0) {
+        const draftAnchors = this.penDraft.draggingHandle
+          ? this.penDraft.anchors
+          : [...this.penDraft.anchors, { x: this.penDraft.cursor.x, y: this.penDraft.cursor.y, inX: 0, inY: 0, outX: 0, outY: 0 }];
         this._drawLineAnnotation(ctx, {
-          p1: this.lineDraft.p1,
-          p2: this.lineDraft.p2,
+          anchors: draftAnchors,
+          closed: false,
           startCap: 'none',
-          endCap: 'arrow',
-          dashed: true,
-          strokeWidth: 1.5,
+          endCap: 'none',
+          dashed: false,
+          strokeWidth: 1.6,
           color: 'ink'
-        }, true, false, pal);
+        }, true, true, pal);
       }
 
       // Rainwater Flow & Collection Analysis Overlay (when toggled)
@@ -3378,10 +3661,100 @@
     }
 
     _drawLineAnnotation(ctx, ann, isDraft, isSelected, pal) {
-      const s1 = this.worldToScreen(ann.p1.x, ann.p1.y);
-      const s2 = this.worldToScreen(ann.p2.x, ann.p2.y);
       const col = this._resolveAnnColor(ann.color, pal);
       const sw = ann.strokeWidth || 1.5;
+
+      // Illustrator-style Cubic Bézier Pen Path
+      if (ann.anchors && ann.anchors.length >= 1) {
+        const anchors = ann.anchors;
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isSelected ? sw + 0.7 : sw;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        if (ann.dashed) ctx.setLineDash([5, 4]);
+        if (anchors.length >= 2) {
+          ctx.beginPath();
+          const p0 = this.worldToScreen(anchors[0].x, anchors[0].y);
+          ctx.moveTo(p0.x, p0.y);
+          const nSeg = ann.closed ? anchors.length : anchors.length - 1;
+          for (let i = 0; i < nSeg; i++) {
+            const a = anchors[i];
+            const b = anchors[(i + 1) % anchors.length];
+            const c1 = this.worldToScreen(a.x + (a.outX || 0), a.y + (a.outY || 0));
+            const c2 = this.worldToScreen(b.x + (b.inX || 0), b.y + (b.inY || 0));
+            const pb = this.worldToScreen(b.x, b.y);
+            ctx.bezierCurveTo(c1.x, c1.y, c2.x, c2.y, pb.x, pb.y);
+          }
+          if (ann.closed) {
+            ctx.closePath();
+            if ((Number(ann.fillOpacity) || 0) > 0.01) {
+              ctx.globalAlpha = Number(ann.fillOpacity);
+              ctx.fillStyle = col;
+              ctx.fill();
+              ctx.globalAlpha = 1;
+            }
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Optional start/end arrowheads aligned to exact curve tangents
+          if (!ann.closed && !isDraft) {
+            const a0 = anchors[0], a1 = anchors[1];
+            const s0 = this.worldToScreen(a0.x, a0.y);
+            const sT0 = Math.hypot(a0.outX || 0, a0.outY || 0) > 0.02
+              ? this.worldToScreen(a0.x + a0.outX, a0.y + a0.outY)
+              : this.worldToScreen(a1.x, a1.y);
+            const l0 = Math.hypot(sT0.x - s0.x, sT0.y - s0.y);
+            if (l0 > 4 && (ann.startCap || 'none') !== 'none') {
+              this._drawCap(ctx, s0, -(sT0.x - s0.x) / l0, -(sT0.y - s0.y) / l0, ann.startCap, sw, col);
+            }
+            const ae = anchors[anchors.length - 1], ap = anchors[anchors.length - 2];
+            const se = this.worldToScreen(ae.x, ae.y);
+            const sTe = Math.hypot(ae.inX || 0, ae.inY || 0) > 0.02
+              ? this.worldToScreen(ae.x + ae.inX, ae.y + ae.inY)
+              : this.worldToScreen(ap.x, ap.y);
+            const le = Math.hypot(se.x - sTe.x, se.y - sTe.y);
+            if (le > 4 && (ann.endCap || 'none') !== 'none') {
+              this._drawCap(ctx, se, (se.x - sTe.x) / le, (se.y - sTe.y) / le, ann.endCap, sw, col);
+            }
+          }
+        }
+
+        // Illustrator-style anchor squares & Bézier tangent handles when selected or drafting
+        if (isSelected || isDraft) {
+          for (let i = 0; i < anchors.length; i++) {
+            const a = anchors[i];
+            const sp = this.worldToScreen(a.x, a.y);
+            const hasIn = Math.hypot(a.inX || 0, a.inY || 0) > 0.05;
+            const hasOut = Math.hypot(a.outX || 0, a.outY || 0) > 0.05;
+            ctx.strokeStyle = '#2f6f9e';
+            ctx.lineWidth = 1.1;
+            if (hasIn) {
+              const si = this.worldToScreen(a.x + a.inX, a.y + a.inY);
+              ctx.beginPath(); ctx.moveTo(sp.x, sp.y); ctx.lineTo(si.x, si.y); ctx.stroke();
+              ctx.fillStyle = '#2f6f9e';
+              ctx.beginPath(); ctx.arc(si.x, si.y, 3.6, 0, Math.PI * 2); ctx.fill();
+            }
+            if (hasOut) {
+              const so = this.worldToScreen(a.x + a.outX, a.y + a.outY);
+              ctx.beginPath(); ctx.moveTo(sp.x, sp.y); ctx.lineTo(so.x, so.y); ctx.stroke();
+              ctx.fillStyle = '#2f6f9e';
+              ctx.beginPath(); ctx.arc(so.x, so.y, 3.6, 0, Math.PI * 2); ctx.fill();
+            }
+            ctx.fillStyle = (isDraft && i === 0 && anchors.length >= 3) ? '#d97706' : '#ffffff';
+            ctx.strokeStyle = '#2f6f9e';
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(sp.x - 3.8, sp.y - 3.8, 7.6, 7.6);
+            ctx.strokeRect(sp.x - 3.8, sp.y - 3.8, 7.6, 7.6);
+          }
+        }
+        ctx.restore();
+        return;
+      }
+
+      const s1 = this.worldToScreen(ann.p1.x, ann.p1.y);
+      const s2 = this.worldToScreen(ann.p2.x, ann.p2.y);
 
       ctx.save();
       ctx.strokeStyle = col;
@@ -5544,23 +5917,6 @@
         ctx.fillStyle = isFullOpaque ? col : (this._rgba ? this._rgba(col, Math.max(0.18, op * 0.65)) : col);
         ctx.fill();
 
-        // Subtle architectural cantilever terrace deck pattern
-        ctx.save();
-        ctx.clip();
-        const obb = siteTools.getTerrainModOBB(slab);
-        const c = Math.cos(obb.rot || 0), s = Math.sin(obb.rot || 0);
-        const span = Math.max(obb.w, obb.d, 6) * 0.7;
-        ctx.strokeStyle = state.theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(34,32,29,0.12)';
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        for (let u = -span; u <= span; u += 1.5) {
-          const a = this.worldToScreen(obb.cx + u * c - span * s, obb.cy + u * s + span * c);
-          const b = this.worldToScreen(obb.cx + u * c + span * s, obb.cy + u * s - span * c);
-          ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-        }
-        ctx.stroke();
-        ctx.restore();
-
         // Perimeter terrace edge & guardrail stroke
         ctx.strokeStyle = isSel ? pal.ink : (state.theme === 'dark' ? '#d8d2c6' : '#575249');
         ctx.lineWidth = isSel ? 2.2 : 1.5;
@@ -5634,25 +5990,6 @@
         ctx.fillStyle = (cn.style === 'solid' && isFullOpaque) ? col : (this._rgba ? this._rgba(col, alpha) : col);
         ctx.fill();
 
-        // Semi-open louvre / pergola slats pattern clipped to canopy polygon
-        if (cn.style === 'louvre' || cn.style === 'pergola') {
-          ctx.save();
-          ctx.clip();
-          const c = Math.cos(obb.rot || 0), s = Math.sin(obb.rot || 0);
-          const span = Math.max(obb.w, obb.d, 6) * 0.7;
-          const stepM = cn.style === 'louvre' ? 0.75 : 1.25;
-          ctx.strokeStyle = this._rgba ? this._rgba(col, isFullOpaque ? 0.92 : 0.65) : col;
-          ctx.lineWidth = cn.style === 'pergola' ? 1.4 : 1.0;
-          ctx.beginPath();
-          for (let u = -span; u <= span; u += stepM) {
-            const a = this.worldToScreen(obb.cx + u * c - span * s, obb.cy + u * s + span * c);
-            const b = this.worldToScreen(obb.cx + u * c + span * s, obb.cy + u * s - span * c);
-            ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-          }
-          ctx.stroke();
-          ctx.restore();
-        }
-
         // Canopy dashed/double perimeter outline
         ctx.strokeStyle = isSel ? pal.ink : col;
         ctx.lineWidth = isSel ? 2.2 : 1.6;
@@ -5701,13 +6038,12 @@
 
     _drawGroupRotateHandle(ctx, state, pal) {
       this._groupRotHandle = null;
-      if (!this._hasMixedSelection(state)) return;
-      const origin = this.api.captureGroupTransformOrigin();
+      const origin = this.api.captureGroupTransformOrigin ? this.api.captureGroupTransformOrigin() : null;
       if (!origin || origin.totalCount < 2) return;
       const cp = this.worldToScreen(origin.anchorX, origin.anchorY);
       const hx = cp.x;
       const hy = cp.y - 34;
-      this._groupRotHandle = { x: hx, y: hy, anchorX: origin.anchorX, anchorY: origin.anchorY };
+      this._groupRotHandle = { x: hx, y: hy, anchorX: origin.anchorX, anchorY: origin.anchorY, isGrouped: !!origin.isGrouped };
       ctx.save();
       ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.4;
@@ -5721,7 +6057,7 @@
       ctx.beginPath();
       ctx.arc(cp.x, cp.y, 3.5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#c98a3b';
+      ctx.fillStyle = origin.isGrouped ? '#c98a3b' : '#2f6f9e';
       ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -5732,7 +6068,7 @@
       ctx.fillStyle = pal.ink;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
-      ctx.fillText('ROTATE GROUP', hx, hy - 9);
+      ctx.fillText(origin.isGrouped ? 'ROTATE GROUP' : 'ROTATE EACH', hx, hy - 9);
       ctx.restore();
     }
 
@@ -5752,13 +6088,37 @@
 
     _hitTestRefImageHandles(sx, sy) {
       const state = this.api.getState();
-      if (state.refImagesVisible === false || !state.selectedRefImageId) return null;
-      const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId && x.view === 'plan' && x.visible && !x.locked);
+      if (state.refImagesVisible === false) return null;
+      // 1. Always check on-canvas Lock / Unlock badge so locked images can be unlocked directly in view
+      for (const b of (this._refImgLockBtns || [])) {
+        if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
+          const imHit = (state.refImages || []).find(x => x.id === b.id);
+          if (imHit) return { img: imHit, kind: 'lock' };
+        }
+      }
+      // 2. Scale / Rotate / Crop handles ONLY when image is actively selected!
+      const selImgId = (state.selectedItem && state.selectedItem.kind === 'refimage')
+        ? state.selectedItem.id
+        : (state.refImageCropMode ? state.selectedRefImageId : null);
+      if (!selImgId) return null;
+      const im = (state.refImages || []).find(x => x.id === selImgId && x.view === 'plan' && x.visible && !x.locked);
       if (!im) return null;
       const rad = ((im.rotDeg || 0) * Math.PI) / 180;
       const c = Math.cos(rad), s = Math.sin(rad);
       const hw = im.widthM * 0.5, hh = im.heightM * 0.5;
       const toW = (u, v) => ({ x: im.x + u * c - v * s, y: im.y + u * s + v * c });
+      if (state.refImageCropMode) {
+        const cropDefs = [
+          [-hw, hh, 'crop-nw'], [hw, hh, 'crop-ne'], [hw, -hh, 'crop-se'], [-hw, -hh, 'crop-sw'],
+          [0, hh, 'crop-n'], [0, -hh, 'crop-s'], [-hw, 0, 'crop-w'], [hw, 0, 'crop-e']
+        ];
+        for (const [u, v, kind] of cropDefs) {
+          const wp = toW(u, v);
+          const sp = this.worldToScreen(wp.x, wp.y);
+          if (Math.hypot(sx - sp.x, sy - sp.y) <= 10) return { img: im, kind };
+        }
+        return null;
+      }
       const rotPt = toW(0, hh + 24 / Math.max(1, this.cam.pxPerM));
       const rotScr = this.worldToScreen(rotPt.x, rotPt.y);
       if (Math.hypot(sx - rotScr.x, sy - rotScr.y) <= 10) return { img: im, kind: 'rotate' };
@@ -5799,56 +6159,109 @@
         const pw = im.widthM * this.cam.pxPerM;
         const ph = im.heightM * this.cam.pxPerM;
         const rad = ((im.rotDeg || 0) * Math.PI) / 180;
-        const isSel = state.selectedRefImageId === im.id && !im.locked;
+        const isActivelySelected = !!(state.selectedItem && state.selectedItem.kind === 'refimage' && state.selectedItem.id === im.id);
+        const isCrop = !im.locked && !!state.refImageCropMode && (isActivelySelected || state.selectedRefImageId === im.id);
+        const showBox = !im.locked && (isActivelySelected || isCrop);
+        const cL = Number.isFinite(im.cropL) ? im.cropL : 0;
+        const cT = Number.isFinite(im.cropT) ? im.cropT : 0;
+        const cR = Number.isFinite(im.cropR) ? im.cropR : 1;
+        const cB = Number.isFinite(im.cropB) ? im.cropB : 1;
+        const spanU = Math.max(0.04, cR - cL);
+        const spanV = Math.max(0.04, cB - cT);
         const imgAlpha = Number.isFinite(Number(im.opacity)) ? Math.max(0, Math.min(1, Number(im.opacity))) : 0.72;
         ctx.save();
         ctx.translate(center.x, center.y);
         ctx.rotate(-rad - planR);
+        if (isCrop && el) {
+          const fullW = pw / spanU;
+          const fullH = ph / spanV;
+          const fullL = -pw * 0.5 - cL * fullW;
+          const fullT = -ph * 0.5 - cT * fullH;
+          ctx.globalAlpha = Math.max(0.12, imgAlpha * 0.28);
+          ctx.drawImage(el, fullL, fullT, fullW, fullH);
+        }
         ctx.globalAlpha = imgAlpha;
         if (el) {
-          ctx.drawImage(el, -pw * 0.5, -ph * 0.5, pw, ph);
+          const natW = el.naturalWidth || im.naturalW || 1000;
+          const natH = el.naturalHeight || im.naturalH || 700;
+          ctx.drawImage(el, cL * natW, cT * natH, spanU * natW, spanV * natH, -pw * 0.5, -ph * 0.5, pw, ph);
         } else {
           ctx.fillStyle = 'rgba(130, 125, 115, 0.2)';
           ctx.fillRect(-pw * 0.5, -ph * 0.5, pw, ph);
         }
         ctx.globalAlpha = 1;
-        const showBox = isSel && (state.refImagesToolbarOpen || (state.selectedItem && state.selectedItem.kind === 'refimage' && state.selectedItem.id === im.id));
         if (showBox) {
-          ctx.strokeStyle = '#2f6f9e';
-          ctx.lineWidth = 1.6;
-          ctx.setLineDash([5, 3]);
+          const boxCol = isCrop ? '#d97706' : '#2f6f9e';
+          ctx.strokeStyle = boxCol;
+          ctx.lineWidth = isCrop ? 2.0 : 1.6;
+          ctx.setLineDash(isCrop ? [] : [5, 3]);
           ctx.strokeRect(-pw * 0.5, -ph * 0.5, pw, ph);
           ctx.setLineDash([]);
-          for (const [cxp, cyp] of [[-pw * 0.5, -ph * 0.5], [pw * 0.5, -ph * 0.5], [pw * 0.5, ph * 0.5], [-pw * 0.5, ph * 0.5]]) {
+          const hs = isCrop
+            ? [
+                [-pw * 0.5, -ph * 0.5], [pw * 0.5, -ph * 0.5], [pw * 0.5, ph * 0.5], [-pw * 0.5, ph * 0.5],
+                [0, -ph * 0.5], [0, ph * 0.5], [-pw * 0.5, 0], [pw * 0.5, 0]
+              ]
+            : [[-pw * 0.5, -ph * 0.5], [pw * 0.5, -ph * 0.5], [pw * 0.5, ph * 0.5], [-pw * 0.5, ph * 0.5]];
+          for (const [cxp, cyp] of hs) {
             ctx.fillStyle = '#ffffff';
-            ctx.strokeStyle = '#2f6f9e';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = boxCol;
+            ctx.lineWidth = 1.6;
             ctx.fillRect(cxp - 4.5, cyp - 4.5, 9, 9);
             ctx.strokeRect(cxp - 4.5, cyp - 4.5, 9, 9);
           }
-          // Rotate knob
-          ctx.beginPath();
-          ctx.moveTo(0, -ph * 0.5);
-          ctx.lineTo(0, -ph * 0.5 - 22);
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(0, -ph * 0.5 - 24, 5.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#2f6f9e';
-          ctx.fill();
-          ctx.strokeStyle = '#ffffff';
-          ctx.stroke();
-          // Caption badge
+          if (!isCrop) {
+            ctx.beginPath();
+            ctx.moveTo(0, -ph * 0.5);
+            ctx.lineTo(0, -ph * 0.5 - 22);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(0, -ph * 0.5 - 24, 5.5, 0, Math.PI * 2);
+            ctx.fillStyle = boxCol;
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.stroke();
+          }
           ctx.font = '600 9.5px ui-monospace, monospace';
-          const tag = `${im.name} · ${im.widthM.toFixed(1)}×${im.heightM.toFixed(1)}m`;
+          const isCropped = cL > 0.005 || cT > 0.005 || cR < 0.995 || cB < 0.995;
+          const tag = `${im.name} · ${im.widthM.toFixed(1)}×${im.heightM.toFixed(1)}m${isCrop ? ' [CROPPING]' : (isCropped ? ' [CROPPED]' : '')}`;
           const tw = ctx.measureText(tag).width + 10;
           ctx.fillStyle = pal.badgeBg;
           ctx.fillRect(-tw * 0.5, ph * 0.5 + 4, tw, 15);
-          ctx.fillStyle = '#2f6f9e';
+          ctx.fillStyle = boxCol;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(tag, 0, ph * 0.5 + 11.5);
         }
         ctx.restore();
+
+        // On-canvas clickable Lock / Unlock button on top-right corner when selected OR locked
+        if (showBox || im.locked) {
+          const rotTotal = -rad - planR;
+          const cT0 = Math.cos(rotTotal), sT0 = Math.sin(rotTotal);
+          const lx = pw * 0.5 - 20;
+          const ly = -ph * 0.5 + 12;
+          const bx = center.x + lx * cT0 - ly * sT0;
+          const by = center.y + lx * sT0 + ly * cT0;
+          const bw = im.locked ? 54 : 40;
+          const bh = 16;
+          const rx = bx - bw * 0.5;
+          const ry = by - bh * 0.5;
+          if (!this._refImgLockBtns) this._refImgLockBtns = [];
+          this._refImgLockBtns.push({ id: im.id, x: rx, y: ry, w: bw, h: bh });
+          ctx.save();
+          ctx.fillStyle = im.locked ? '#b45309' : pal.badgeBg;
+          ctx.strokeStyle = im.locked ? '#f59e0b' : '#2f6f9e';
+          ctx.lineWidth = 1.2;
+          ctx.fillRect(rx, ry, bw, bh);
+          ctx.strokeRect(rx, ry, bw, bh);
+          ctx.font = '700 9px ui-monospace, monospace';
+          ctx.fillStyle = im.locked ? '#ffffff' : '#2f6f9e';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(im.locked ? 'Unlock' : 'Lock', bx, by);
+          ctx.restore();
+        }
       }
     }
 

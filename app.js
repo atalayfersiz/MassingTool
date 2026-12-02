@@ -317,6 +317,10 @@
     const heightM = Number.isFinite(Number(raw && raw.heightM)) && Number(raw.heightM) > 0.2
       ? Number(raw.heightM)
       : Math.round((widthM / aspect) * 100) / 100;
+    const rawCL = raw && Number.isFinite(Number(raw.cropL)) ? Math.max(0, Math.min(0.96, Number(raw.cropL))) : 0;
+    const rawCT = raw && Number.isFinite(Number(raw.cropT)) ? Math.max(0, Math.min(0.96, Number(raw.cropT))) : 0;
+    const rawCR = raw && Number.isFinite(Number(raw.cropR)) ? Math.max(rawCL + 0.04, Math.min(1, Number(raw.cropR))) : 1;
+    const rawCB = raw && Number.isFinite(Number(raw.cropB)) ? Math.max(rawCT + 0.04, Math.min(1, Number(raw.cropB))) : 1;
     return {
       id: (raw && raw.id) || ('img-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
       name: (raw && raw.name) || (view === 'section' ? 'Section Case Study' : 'Plan Case Study'),
@@ -337,6 +341,10 @@
       locked: !!(raw && raw.locked),
       front: !!(raw && raw.front),
       zOrder: Number.isFinite(Number(raw && raw.zOrder)) ? Number(raw.zOrder) : 0,
+      cropL: Math.round(rawCL * 1000) / 1000,
+      cropT: Math.round(rawCT * 1000) / 1000,
+      cropR: Math.round(rawCR * 1000) / 1000,
+      cropB: Math.round(rawCB * 1000) / 1000,
       scaleNote: (raw && raw.scaleNote) || ''
     };
   }
@@ -1248,11 +1256,17 @@
     ay /= ptsForCenter.length;
     const origAnchorGroundZ = eng.getOriginalGroundZ(ax, ay);
 
+    const allSelItems = [...sel.volumes, ...sel.terrain, ...sel.circulation, ...sel.slab, ...sel.canopy];
+    const firstGid = allSelItems.length >= 2 ? (allSelItems[0].groupId || null) : null;
+    const isGrouped = !!(firstGid && allSelItems.every(it => it.groupId === firstGid));
+
     return {
       anchorX: ax,
       anchorY: ay,
       origAnchorGroundZ,
-      totalCount: sel.volumes.length + sel.terrain.length + sel.circulation.length + sel.slab.length + sel.canopy.length,
+      isGrouped,
+      groupId: isGrouped ? firstGid : null,
+      totalCount: allSelItems.length,
       volumes: sel.volumes.map(v => ({
         id: v.id, x: v.x, y: v.y, zBase: v.zBase, rot: v.rot || 0,
         origGradedZ: eng.getGroundZ(v.x, v.y)
@@ -1277,20 +1291,30 @@
         zStart: c.zStart, zEnd: c.zEnd,
         startLift: c.startLift || 0, endLift: c.endLift || 0
       })),
-      slab: sel.slab.map(s => ({
-        id: s.id,
-        pts: s.pts.map(p => ({ x: p.x, y: p.y })),
-        rotDeg: s.rotDeg || 0,
-        zTop: s.zTop
-      })),
-      canopy: sel.canopy.map(cn => ({
-        id: cn.id,
-        pts: cn.pts.map(p => ({ x: p.x, y: p.y })),
-        rotDeg: cn.rotDeg || 0,
-        autoHeight: cn.autoHeight !== false,
-        zEave: cn.zEave,
-        clearHeight: cn.clearHeight || 3.2
-      }))
+      slab: sel.slab.map(s => {
+        const st = siteTools.getPolygonStats(s.pts);
+        return {
+          id: s.id,
+          pts: s.pts.map(p => ({ x: p.x, y: p.y })),
+          rotDeg: s.rotDeg || 0,
+          origCx: st.cx,
+          origCy: st.cy,
+          zTop: s.zTop
+        };
+      }),
+      canopy: sel.canopy.map(cn => {
+        const st = siteTools.getPolygonStats(cn.pts);
+        return {
+          id: cn.id,
+          pts: cn.pts.map(p => ({ x: p.x, y: p.y })),
+          rotDeg: cn.rotDeg || 0,
+          origCx: st.cx,
+          origCy: st.cy,
+          autoHeight: cn.autoHeight !== false,
+          zEave: cn.zEave,
+          clearHeight: cn.clearHeight || 3.2
+        };
+      })
     };
   }
 
@@ -1301,12 +1325,21 @@
     const newAy = origin.anchorY + dy;
     const c = Math.cos(dRot);
     const s = Math.sin(dRot);
+    const rotateIndividual = (opts.individualRotate !== undefined) ? !!opts.individualRotate : !origin.isGrouped;
     const rotPt = (px, py) => {
       const ux = px - origin.anchorX;
       const uy = py - origin.anchorY;
       return {
         x: Math.round((newAx + ux * c - uy * s) * 100) / 100,
         y: Math.round((newAy + ux * s + uy * c) * 100) / 100
+      };
+    };
+    const rotPtAround = (px, py, cx0, cy0) => {
+      const ux = px - cx0;
+      const uy = py - cy0;
+      return {
+        x: Math.round((cx0 + dx + ux * c - uy * s) * 100) / 100,
+        y: Math.round((cy0 + dy + ux * s + uy * c) * 100) / 100
       };
     };
 
@@ -1316,7 +1349,7 @@
       if (origin.terrain.length > 0) {
         // Use primary pad's hill elevation change so masses snapped onto pads remain strictly flush
         const p0 = origin.terrain[0];
-        const newPts0 = p0.pts.map(pt => rotPt(pt.x, pt.y));
+        const newPts0 = p0.pts.map(pt => rotateIndividual ? rotPtAround(pt.x, pt.y, p0.origCx, p0.origCy) : rotPt(pt.x, pt.y));
         const newStats0 = siteTools.getPolygonStats(newPts0);
         dzHill = newStats0.avgOrigZ - p0.origAvgOrigZ;
       } else {
@@ -1330,7 +1363,7 @@
     for (const om of origin.terrain) {
       const idx = (state.terrainMods || []).findIndex(m => m.id === om.id);
       if (idx < 0) continue;
-      const newPts = om.pts.map(pt => rotPt(pt.x, pt.y));
+      const newPts = om.pts.map(pt => rotateIndividual ? rotPtAround(pt.x, pt.y, om.origCx, om.origCy) : rotPt(pt.x, pt.y));
       const patch = { pts: newPts, rotDeg: om.rotDeg + dDeg };
       if (om.mode !== 'offset') {
         patch.targetZ = Math.round((om.targetZ + dzTotal) * 100) / 100;
@@ -1344,7 +1377,7 @@
     for (const os of origin.slab) {
       const idx = (state.slabs || []).findIndex(sl => sl.id === os.id);
       if (idx < 0) continue;
-      const newPts = os.pts.map(pt => rotPt(pt.x, pt.y));
+      const newPts = os.pts.map(pt => rotateIndividual ? rotPtAround(pt.x, pt.y, os.origCx, os.origCy) : rotPt(pt.x, pt.y));
       state.slabs[idx] = siteTools.normalizeSlab({
         ...state.slabs[idx],
         pts: newPts,
@@ -1354,11 +1387,13 @@
       });
     }
 
-    // 3. Update Volumes (Masses) — preserve exact vertical relationship to grouped pads/slabs/other masses
+    // 3. Update Volumes (Masses) — individual in-place spin when ungrouped, rigid orbital rotation when grouped
     for (const ov of origin.volumes) {
       const v = getVolume(ov.id);
       if (!v) continue;
-      const np = rotPt(ov.x, ov.y);
+      const np = rotateIndividual
+        ? { x: Math.round((ov.x + dx) * 100) / 100, y: Math.round((ov.y + dy) * 100) / 100 }
+        : rotPt(ov.x, ov.y);
       v.x = np.x;
       v.y = np.y;
       v.rot = ov.rot + dRot;
@@ -1370,7 +1405,7 @@
     for (const ocn of origin.canopy) {
       const idx = (state.canopies || []).findIndex(cn => cn.id === ocn.id);
       if (idx < 0) continue;
-      const newPts = ocn.pts.map(pt => rotPt(pt.x, pt.y));
+      const newPts = ocn.pts.map(pt => rotateIndividual ? rotPtAround(pt.x, pt.y, ocn.origCx, ocn.origCy) : rotPt(pt.x, pt.y));
       const patch = { pts: newPts, rotDeg: ocn.rotDeg + dDeg };
       if (!ocn.autoHeight) {
         patch.zEave = Math.round((ocn.zEave + dzTotal) * 100) / 100;
@@ -1382,7 +1417,9 @@
     for (const oc of origin.circulation) {
       const idx = (state.circulations || []).findIndex(c => c.id === oc.id);
       if (idx < 0) continue;
-      const np = rotPt(oc.x, oc.y);
+      const np = rotateIndividual
+        ? { x: Math.round((oc.x + dx) * 100) / 100, y: Math.round((oc.y + dy) * 100) / 100 }
+        : rotPt(oc.x, oc.y);
       const patch = { x: np.x, y: np.y, rot: oc.rot + dRot };
       if (!oc.autoTerrainZ) {
         patch.zStart = Math.round((oc.zStart + dzTotal) * 100) / 100;
@@ -2079,9 +2116,9 @@
     while (d < -180) d += 360;
     state.planRotationDeg = Math.round(d * 10) / 10;
     const rng = document.getElementById('rngPlanRotate');
-    const lbl = document.getElementById('lblPlanRotVal');
-    if (rng) rng.value = state.planRotationDeg;
-    if (lbl) lbl.textContent = `${state.planRotationDeg}°`;
+    const inDeg = document.getElementById('inPlanRotateDeg');
+    if (rng && document.activeElement !== rng) rng.value = state.planRotationDeg;
+    if (inDeg && document.activeElement !== inDeg) inDeg.value = state.planRotationDeg;
     planView.render();
     schedulePersistAuto();
   }
@@ -2344,75 +2381,74 @@
   }
 
   function toggleImageToolbar(forceOpen = null) {
-    state.refImagesToolbarOpen = forceOpen !== null ? !!forceOpen : !state.refImagesToolbarOpen;
+    if (forceOpen === true || state.sidebarTab !== 'images') {
+      state.sidebarTab = 'images';
+      state.sidebarOpen = true;
+      const sb = document.getElementById('sidebar');
+      if (sb) sb.classList.remove('collapsed');
+    }
+    state.refImagesToolbarOpen = true;
     renderImageToolbar();
+    renderSidebar();
     setTimeout(handleResize, 20);
     schedulePersistAuto();
   }
 
-  function renderImageToolbar() {
-    const bar = document.getElementById('imageToolbar');
-    const toggleBtn = document.getElementById('btnToggleImageBar');
+  function renderImageToolbar(opts = {}) {
     const list = state.refImages || [];
-    if (toggleBtn) {
-      toggleBtn.classList.toggle('active', !!state.refImagesToolbarOpen);
-      toggleBtn.textContent = list.length > 0 ? `Imgs(${list.length})` : 'Imgs';
+    const tabBtn = document.getElementById('tabBtnImages');
+    if (tabBtn) {
+      tabBtn.textContent = list.length > 0 ? `Imgs(${list.length})` : 'Imgs';
     }
-    if (!bar) return;
-    bar.style.display = state.refImagesToolbarOpen ? 'flex' : 'none';
+    const ae = document.activeElement;
+    const draggingSidebarRange = !!(ae && ae.tagName === 'INPUT' && ae.type === 'range' && ae.closest && ae.closest('#sidebarBody'));
+    if (state.sidebarTab === 'images' && !draggingSidebarRange && (!opts.silentUndo || opts.forceSidebar)) {
+      renderSidebar();
+    }
+  }
 
-    const masterBtn = document.getElementById('btnRefImgMasterVis');
-    if (masterBtn) {
-      masterBtn.classList.toggle('active', state.refImagesVisible !== false);
-      masterBtn.textContent = state.refImagesVisible !== false ? 'All Shown' : 'All Hidden';
+  function toggleRefImageCrop(id) {
+    if (id) state.selectedRefImageId = id;
+    const im = (state.refImages || []).find(x => x.id === state.selectedRefImageId);
+    if (!im) { state.refImageCropMode = false; return; }
+    state.refImageCropMode = !state.refImageCropMode;
+    if (state.refImageCropMode && im.locked) {
+      updateRefImage(im.id, { locked: false }, { silentUndo: true });
     }
+    toast(state.refImageCropMode ? 'Crop Mode ON: drag orange edge/corner handles on image' : 'Crop Mode OFF');
+    refreshAll({ forceSidebar: true });
+  }
 
-    const activeWrap = document.getElementById('refImgActiveControls');
-    const emptyHint = document.getElementById('refImgEmptyHint');
-    if (!list.length) {
-      if (activeWrap) activeWrap.style.display = 'none';
-      if (emptyHint) emptyHint.style.display = 'inline';
-      return;
+  function resetRefImageCrop(id) {
+    const im = (state.refImages || []).find(x => x.id === (id || state.selectedRefImageId));
+    if (!im) return;
+    const cL = Number.isFinite(im.cropL) ? im.cropL : 0;
+    const cT = Number.isFinite(im.cropT) ? im.cropT : 0;
+    const cR = Number.isFinite(im.cropR) ? im.cropR : 1;
+    const cB = Number.isFinite(im.cropB) ? im.cropB : 1;
+    const spanU = Math.max(0.04, cR - cL);
+    const spanV = Math.max(0.04, cB - cT);
+    const fullW = Math.max(1, Math.min(800, im.widthM / spanU));
+    const fullH = Math.max(1, Math.min(800, im.heightM / spanV));
+    const midUShift = (0.5 - (cL + cR) * 0.5) * fullW;
+    const midVShift = (0.5 - (cT + cB) * 0.5) * fullH;
+    const patch = {
+      cropL: 0, cropT: 0, cropR: 1, cropB: 1,
+      widthM: Math.round(fullW * 100) / 100,
+      heightM: Math.round(fullH * 100) / 100
+    };
+    if (im.view === 'section') {
+      patch.s = Math.round((im.s + midUShift) * 100) / 100;
+      patch.z = Math.round((im.z - midVShift) * 100) / 100;
+    } else {
+      const rad = ((im.rotDeg || 0) * Math.PI) / 180;
+      const c = Math.cos(rad), s = Math.sin(rad);
+      const vW = -midVShift;
+      patch.x = Math.round((im.x + midUShift * c - vW * s) * 100) / 100;
+      patch.y = Math.round((im.y + midUShift * s + vW * c) * 100) / 100;
     }
-    if (activeWrap) activeWrap.style.display = 'flex';
-    if (emptyHint) emptyHint.style.display = 'none';
-
-    if (!state.selectedRefImageId || !list.some(x => x.id === state.selectedRefImageId)) {
-      state.selectedRefImageId = list[list.length - 1].id;
-    }
-    const sel = document.getElementById('selRefImage');
-    if (sel) {
-      sel.innerHTML = list.map(im => `<option value="${escapeHtml(im.id)}" ${im.id === state.selectedRefImageId ? 'selected' : ''}>[${im.view === 'section' ? 'SEC' : 'PLN'}] ${escapeHtml(im.name)} (${im.widthM.toFixed(1)}m)</option>`).join('');
-    }
-    const cur = list.find(x => x.id === state.selectedRefImageId) || list[0];
-    const visBtn = document.getElementById('btnRefImgVis');
-    if (visBtn) {
-      visBtn.textContent = cur.visible ? 'Hide' : 'Show';
-      visBtn.classList.toggle('active', !cur.visible);
-    }
-    const calBtn = document.getElementById('btnRefImgCalibrate');
-    if (calBtn) {
-      const calActive = (planView && planView.imgCalibrate && planView.imgCalibrate.imgId === cur.id) ||
-        (sectionView && sectionView.imgCalibrate && sectionView.imgCalibrate.imgId === cur.id);
-      calBtn.classList.toggle('active', !!calActive);
-    }
-    const wIn = document.getElementById('inRefImgWidthM');
-    if (wIn && document.activeElement !== wIn) wIn.value = cur.widthM.toFixed(1);
-    const opIn = document.getElementById('rngRefImgOpacity');
-    if (opIn && document.activeElement !== opIn) opIn.value = cur.opacity.toFixed(2);
-    const rotWrap = document.getElementById('wrapRefImgRot');
-    const rotIn = document.getElementById('inRefImgRot');
-    if (rotWrap) rotWrap.style.display = cur.view === 'plan' ? 'inline-flex' : 'none';
-    if (rotIn && document.activeElement !== rotIn) rotIn.value = Math.round(cur.rotDeg || 0);
-    const lockBtn = document.getElementById('btnRefImgLock');
-    if (lockBtn) {
-      lockBtn.textContent = cur.locked ? 'Locked' : 'Unlock';
-      lockBtn.classList.toggle('active', !!cur.locked);
-    }
-    const frontBtn = document.getElementById('btnRefImgFront');
-    if (frontBtn) frontBtn.classList.toggle('active', !!cur.front);
-    const backBtn = document.getElementById('btnRefImgBack');
-    if (backBtn) backBtn.classList.toggle('active', !cur.front);
+    updateRefImage(im.id, patch, { forceSidebar: true });
+    toast('Image crop reset to full frame');
   }
 
   // ==================== SAVED VIEWS (PLAN, 3D & SECTION) ====================
@@ -2482,9 +2518,9 @@
       planView.cam.cy = Number(entry.cy) || 0;
       planView.cam.pxPerM = Math.max(1.2, Math.min(38, Number(entry.pxPerM) || 4.6));
       const rng = document.getElementById('rngPlanRotate');
-      const lbl = document.getElementById('lblPlanRotVal');
+      const inDeg = document.getElementById('inPlanRotateDeg');
       if (rng) rng.value = state.planRotationDeg;
-      if (lbl) lbl.textContent = `${state.planRotationDeg}°`;
+      if (inDeg) inDeg.value = state.planRotationDeg;
       planView.render();
       schedulePersistAuto();
     } else if (kind === 'view3d') {
@@ -2522,6 +2558,18 @@
     renderViewsPopover(kind);
   }
 
+  function renameViewportView(kind, viewId, newName) {
+    if (!state.savedViews || !Array.isArray(state.savedViews[kind])) return false;
+    const entry = state.savedViews[kind].find(v => v.id === viewId);
+    const cleaned = String(newName || '').trim();
+    if (!entry || !cleaned) return false;
+    entry.name = cleaned;
+    persistAutoNow();
+    renderViewsPopover(kind);
+    toast(`Renamed view to "${cleaned}"`);
+    return true;
+  }
+
   function closeAllViewsPopovers() {
     for (const id of ['planViewsPopover', 'view3dViewsPopover', 'secViewsPopover']) {
       const el = document.getElementById(id);
@@ -2555,9 +2603,10 @@
         rowsHtml += `
           <div class="view-item-row" data-apply-view="${escapeHtml(v.id)}">
             <div style="min-width:0;flex:1;">
-              <strong style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(v.name)}</strong>
+              <strong data-view-title="${escapeHtml(v.id)}" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(v.name)}</strong>
               <div class="view-item-meta">${escapeHtml(meta)}</div>
             </div>
+            <button type="button" class="btn subtle" data-rename-view="${escapeHtml(v.id)}" style="padding:1px 5px;" title="Rename saved view">✎</button>
             <button type="button" class="btn subtle danger" data-del-view="${escapeHtml(v.id)}" style="padding:1px 5px;" title="Delete view">×</button>
           </div>`;
       }
@@ -2576,8 +2625,37 @@
     pop.querySelector('[data-close-vpop]').addEventListener('click', () => { pop.style.display = 'none'; });
     pop.querySelectorAll('[data-apply-view]').forEach(row => {
       row.addEventListener('click', (ev) => {
-        if (ev.target && ev.target.closest('[data-del-view]')) return;
+        if (ev.target && ev.target.closest && (ev.target.closest('[data-del-view]') || ev.target.closest('[data-rename-view]') || ev.target.tagName === 'INPUT')) return;
         applyViewportView(kind, row.dataset.applyView);
+      });
+    });
+    pop.querySelectorAll('[data-rename-view]').forEach(btn => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const vid = btn.dataset.renameView;
+        const entry = list.find(x => x.id === vid);
+        const titleEl = pop.querySelector(`[data-view-title="${vid}"]`);
+        if (!entry || !titleEl) return;
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = entry.name;
+        inp.style.cssText = 'width:100%;font-size:10.5px;padding:1px 4px;border:1px solid var(--accent);border-radius:3px;background:var(--surface);color:var(--ink);';
+        titleEl.replaceWith(inp);
+        inp.focus();
+        inp.select();
+        let done = false;
+        const commit = () => {
+          if (done) return;
+          done = true;
+          const nv = inp.value.trim();
+          if (nv && nv !== entry.name) renameViewportView(kind, vid, nv);
+          else renderViewsPopover(kind);
+        };
+        inp.addEventListener('keydown', (ke) => {
+          if (ke.key === 'Enter') { ke.preventDefault(); commit(); }
+          if (ke.key === 'Escape') { done = true; renderViewsPopover(kind); }
+        });
+        inp.addEventListener('blur', commit);
       });
     });
     pop.querySelectorAll('[data-del-view]').forEach(btn => {
@@ -2927,6 +3005,8 @@
     deleteRefImage,
     bringRefImageFront,
     sendRefImageBack,
+    toggleRefImageCrop,
+    resetRefImageCrop,
     importRefImageFile,
     autoScaleRefImage,
     applyRefImageCalibration,
@@ -3009,7 +3089,7 @@
         persistAutoNow();
       }
       updateTopBarMetrics();
-      renderImageToolbar();
+      renderImageToolbar(opts);
       renderProgramDock();
       renderSectionHud();
       const ae = document.activeElement;
@@ -3146,6 +3226,14 @@
     if (sunBtn) sunBtn.classList.toggle('active', !!state.layers.sun);
     const kwPlanBtn = document.getElementById('btnPlanKwToggle');
     if (kwPlanBtn) kwPlanBtn.classList.toggle('active', state.layers.planKeywords !== false);
+    const secLinesBtn = document.getElementById('btnPlanSecLinesToggle');
+    if (secLinesBtn) secLinesBtn.classList.toggle('active', state.layers.sectionLines !== false);
+    const imBtn = document.getElementById('btnInputModeToggle');
+    if (imBtn) {
+      const isPad = state.inputMode === 'trackpad';
+      imBtn.classList.toggle('active', isPad);
+      imBtn.textContent = isPad ? 'Touchpad' : 'Mouse';
+    }
     const box3dBtn = document.getElementById('btn3dBoxSelect');
     if (box3dBtn) box3dBtn.classList.toggle('active', !!(view3D && view3D.boxSelectMode));
     const rectDimBtn = document.getElementById('btnToggleRectDims');
@@ -3333,6 +3421,7 @@
     else if (state.sidebarTab === 'keywords') renderTabKeywords(body);
     else if (state.sidebarTab === 'sections') renderTabSections(body);
     else if (state.sidebarTab === 'rain') renderTabRainwater(body);
+    else if (state.sidebarTab === 'images') renderTabImages(body);
     else renderTabIterations(body);
   }
 
@@ -3453,6 +3542,7 @@
   }
 
   function renderSelectedLine(body, ann) {
+    const isPen = !!(ann.anchors && ann.anchors.length >= 2);
     const caps = [
       ['none', 'None'],
       ['arrow', 'Arrow'],
@@ -3466,13 +3556,26 @@
       const bg = c === 'ink' ? 'var(--ink)' : c;
       return `<button type="button" class="swatch-btn ${currentCol === c ? 'active' : ''}" data-anncol="${c}" style="background:${bg};" title="${c}"></button>`;
     }).join('');
+    const fillOp = Number.isFinite(Number(ann.fillOpacity)) ? Number(ann.fillOpacity) : 0;
 
     body.innerHTML = `
       <div class="panel-section">
         <div class="panel-title">
-          <span>Line / Arrow Annotation</span>
+          <span>${isPen ? `Pen Path (${ann.anchors.length} pts)` : 'Line / Arrow Annotation'}</span>
           <span>${ann.view === 'section' ? 'Section' : 'Plan'}</span>
         </div>
+        ${isPen ? `
+        <div class="row-between" style="gap:4px;">
+          <label class="kw-check-left" style="cursor:pointer;"><input type="checkbox" id="chkPenClosed" ${ann.closed ? 'checked' : ''} /><span>Closed Path</span></label>
+          <button type="button" class="btn subtle" id="btnPenSmoothAll" style="padding:2px 6px;">Smooth</button>
+          <button type="button" class="btn subtle" id="btnPenCornerAll" style="padding:2px 6px;">Corners</button>
+        </div>
+        ${ann.closed ? `
+        <div class="field">
+          <div class="row-between"><label>Fill Opacity</label><span id="lblAnnFillOp" style="font-size:10px;font-family:var(--mono);">${Math.round(fillOp * 100)}%</span></div>
+          <input type="range" id="rngAnnFillOp" min="0" max="0.85" step="0.05" value="${fillOp.toFixed(2)}" />
+        </div>` : ''}
+        ` : ''}
         <div class="field-grid">
           <div class="field">
             <label>Start Endpoint</label>
@@ -3480,7 +3583,7 @@
           </div>
           <div class="field">
             <label>End Endpoint</label>
-            <select id="selAnnEndCap">${capOpts(ann.endCap || 'arrow')}</select>
+            <select id="selAnnEndCap">${capOpts(ann.endCap || (isPen ? 'none' : 'arrow'))}</select>
           </div>
           <div class="field">
             <label>Line Style</label>
@@ -3502,13 +3605,52 @@
           <label>Color</label>
           <div class="swatch-row">${swatches}</div>
         </div>
-        <div class="note-box">Drag either endpoint handle on the canvas to move ends, or drag the line itself.</div>
+        <div class="note-box">${isPen ? 'Drag curve or inside to move · Drag anchor squares or blue tangent handles (Alt = break handle symmetry) · Shift = Ortho · Backspace = undo point.' : 'Drag either endpoint handle on the canvas to move ends, or drag the line itself.'}</div>
         <div class="row-between">
-          <button class="btn" id="btnSwapAnnEnds" style="flex:1">Swap Ends</button>
+          <button class="btn" id="btnSwapAnnEnds" style="flex:1">${isPen ? 'Reverse Path' : 'Swap Ends'}</button>
           <button class="btn danger" id="btnDelSelectedAnn">Delete</button>
         </div>
       </div>
     `;
+    const chkClosed = document.getElementById('chkPenClosed');
+    if (chkClosed) {
+      chkClosed.addEventListener('change', (e) => updateAnnotation(ann.id, { closed: e.target.checked }, { forceSidebar: true }));
+    }
+    const rngFill = document.getElementById('rngAnnFillOp');
+    if (rngFill) {
+      rngFill.addEventListener('input', (e) => {
+        const v = parseFloat(e.target.value) || 0;
+        const lbl = document.getElementById('lblAnnFillOp');
+        if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+        updateAnnotation(ann.id, { fillOpacity: v }, { silentUndo: true });
+      });
+      rngFill.addEventListener('change', () => persistAutoNow());
+    }
+    const btnSmooth = document.getElementById('btnPenSmoothAll');
+    if (btnSmooth) {
+      btnSmooth.addEventListener('click', () => {
+        const isSec = ann.view === 'section';
+        const kx = isSec ? 's' : 'x', ky = isSec ? 'z' : 'y';
+        const ix = isSec ? 'inS' : 'inX', iy = isSec ? 'inZ' : 'inY';
+        const ox = isSec ? 'outS' : 'outX', oy = isSec ? 'outZ' : 'outY';
+        const n = ann.anchors.length;
+        const next = ann.anchors.map((a, i) => {
+          const prev = ann.anchors[ann.closed ? (i - 1 + n) % n : Math.max(0, i - 1)];
+          const nxt = ann.anchors[ann.closed ? (i + 1) % n : Math.min(n - 1, i + 1)];
+          const tx = (nxt[kx] - prev[kx]) * 0.25;
+          const ty = (nxt[ky] - prev[ky]) * 0.25;
+          return { ...a, [ix]: -tx, [iy]: -ty, [ox]: tx, [oy]: ty };
+        });
+        updateAnnotation(ann.id, { anchors: next }, { forceSidebar: true });
+      });
+    }
+    const btnCorner = document.getElementById('btnPenCornerAll');
+    if (btnCorner) {
+      btnCorner.addEventListener('click', () => {
+        const next = ann.anchors.map(a => ({ ...a, inX: 0, inY: 0, outX: 0, outY: 0, inS: 0, inZ: 0, outS: 0, outZ: 0 }));
+        updateAnnotation(ann.id, { anchors: next }, { forceSidebar: true });
+      });
+    }
     document.getElementById('selAnnStartCap').addEventListener('change', (e) => {
       updateAnnotation(ann.id, { startCap: e.target.value }, { forceSidebar: true });
     });
@@ -3525,12 +3667,27 @@
       btn.addEventListener('click', () => updateAnnotation(ann.id, { color: btn.dataset.anncol }, { forceSidebar: true }));
     });
     document.getElementById('btnSwapAnnEnds').addEventListener('click', () => {
-      updateAnnotation(ann.id, {
-        p1: { ...ann.p2 },
-        p2: { ...ann.p1 },
-        startCap: ann.endCap || 'arrow',
-        endCap: ann.startCap || 'none'
-      }, { forceSidebar: true });
+      if (isPen) {
+        const rev = [...ann.anchors].reverse().map(a => ({
+          ...a,
+          inX: a.outX || 0, inY: a.outY || 0, outX: a.inX || 0, outY: a.inY || 0,
+          inS: a.outS || 0, inZ: a.outZ || 0, outS: a.inS || 0, outZ: a.inZ || 0
+        }));
+        updateAnnotation(ann.id, {
+          anchors: rev,
+          p1: { ...ann.p2 },
+          p2: { ...ann.p1 },
+          startCap: ann.endCap || 'none',
+          endCap: ann.startCap || 'none'
+        }, { forceSidebar: true });
+      } else {
+        updateAnnotation(ann.id, {
+          p1: { ...ann.p2 },
+          p2: { ...ann.p1 },
+          startCap: ann.endCap || 'arrow',
+          endCap: ann.startCap || 'none'
+        }, { forceSidebar: true });
+      }
     });
     document.getElementById('btnDelSelectedAnn').addEventListener('click', () => deleteAnnotation(ann.id));
   }
@@ -3760,7 +3917,12 @@
       updateTerrainMod(mod.id, isOff ? { deltaZ: 0 } : { targetZ: Math.round(refAvg * 100) / 100 }, { forceSidebar: true });
     });
     document.getElementById('chkPadRetain').addEventListener('change', (e) => {
-      updateTerrainMod(mod.id, { retainingWalls: e.target.checked }, { forceSidebar: true });
+      const wallsOn = e.target.checked;
+      const curBatter = Number(mod.batterSlope) || 0;
+      const patch = { retainingWalls: wallsOn };
+      if (wallsOn && Math.abs(curBatter - 2.4) < 0.05) patch.batterSlope = 0;
+      else if (!wallsOn && curBatter < 0.05) patch.batterSlope = 2.4;
+      updateTerrainMod(mod.id, patch, { forceSidebar: true });
     });
     body.querySelectorAll('[data-wallalign]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -4606,6 +4768,24 @@
           <button type="button" class="seg-btn ${canopy.roofType === 'gable' ? 'active' : ''}" data-cnroof="gable" style="flex:1;">Gable</button>
         </div>
       </div>
+      ${canopy.roofType === 'skillion' ? `
+      <div class="field">
+        <label>Slope Down</label>
+        <div class="segmented" style="display:flex;">
+          ${[[0, 'Back'], [90, 'Right'], [180, 'Front'], [270, 'Left']].map(([dVal, lbl]) =>
+            `<button type="button" class="seg-btn ${((Math.round((canopy.dirDeg || 0) / 90) * 90) % 360 + 360) % 360 === dVal ? 'active' : ''}" data-cndir="${dVal}" style="flex:1;">${lbl}</button>`
+          ).join('')}
+        </div>
+      </div>
+      ` : (canopy.roofType === 'gable' ? `
+      <div class="field">
+        <label>Ridge Direction</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${((Math.round((canopy.dirDeg || 0) / 90) * 90) % 180 === 0) ? 'active' : ''}" data-cndir="0" style="flex:1;">Along W</button>
+          <button type="button" class="seg-btn ${((Math.round((canopy.dirDeg || 0) / 90) * 90) % 180 !== 0) ? 'active' : ''}" data-cndir="90" style="flex:1;">Along D</button>
+        </div>
+      </div>
+      ` : '')}
       <div class="field-grid">
         <div class="field">
           <label>Clear Height (m)</label>
@@ -4654,6 +4834,7 @@
     document.getElementById('inCanopyName').addEventListener('change', (e) => updateCanopy(canopy.id, { name: e.target.value }, { forceSidebar: true }));
     body.querySelectorAll('[data-cnstyle]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { style: b.dataset.cnstyle }, { forceSidebar: true })));
     body.querySelectorAll('[data-cnroof]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { roofType: b.dataset.cnroof }, { forceSidebar: true })));
+    body.querySelectorAll('[data-cndir]').forEach(b => b.addEventListener('click', () => updateCanopy(canopy.id, { dirDeg: parseInt(b.dataset.cndir, 10) || 0 }, { forceSidebar: true })));
     document.getElementById('inCnClearH').addEventListener('change', (e) => updateCanopy(canopy.id, { clearHeight: parseFloat(e.target.value) || 3.2 }, { forceSidebar: true }));
     document.getElementById('inCnPitch').addEventListener('change', (e) => updateCanopy(canopy.id, { pitchDeg: parseFloat(e.target.value) || 0 }, { forceSidebar: true }));
     document.getElementById('inCnZEave').addEventListener('change', (e) => updateCanopy(canopy.id, { autoHeight: false, zEave: parseFloat(e.target.value) || info.zEave }, { forceSidebar: true }));
@@ -5921,8 +6102,107 @@
     });
   }
 
+  let layerSearch = '';
+
   function renderTabSections(body) {
     const plane = getActivePlane();
+    const qLayer = layerSearch.trim().toLowerCase();
+
+    const layerPanel = document.createElement('div');
+    layerPanel.className = 'panel-section';
+    const layerDefs = [
+      ['googleEarth', 'Google Earth Satellite (Plan)', null],
+      ['siteBoundary', 'Site Boundary (6,390 m²)', 'siteBoundary'],
+      ['contours', 'Contour Lines (2m & 5m)', 'contours'],
+      ['roads', 'Access Roads', 'roads'],
+      ['waterways', 'Natural Waterways / Streams', 'waterways'],
+      ['waterSystem', 'Drawn Waterways & Nodes', null],
+      ['buildings', 'Context Buildings', 'buildings'],
+      ['plotBuildings', 'Existing Buildings Inside Plot', null],
+      ['trees', 'Site Vegetation (Trees)', 'trees'],
+      ['slabs', 'Cantilever / Lifted Slabs', null],
+      ['canopies', 'Semi-Open Shade Canopies', null],
+      ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
+      ['transparentBubbles', 'Transparent Masses & Circulation', null],
+      ['labels3d', '3D Space Names', null],
+      ['planKeywords', 'Plan Keywords & Bridges', null],
+      ['snap', 'Magnetic Snap & Smart Guides (S)', null],
+      ['rainwater', 'Rainwater Flow Overlay (W)', 'rainwater'],
+      ['sun', 'Kotagiri Sun Shadows & Arc (O)', null],
+      ['rectDims', 'Rectangle Dimensions (Zoomed)', null],
+      ['sectionLines', 'Section Cut Lines (Plan)', 'sectionLine'],
+      ['annotations', 'Annotations (Text & Pen Paths)', null],
+      ['translucentTerrain', 'Translucent Terrain (3D)', null]
+    ];
+    const extraColorDefs = [
+      ['terrain', '3D Terrain Color'],
+      ['fill', 'Fill Soil Color'],
+      ['padWall', 'Pad Retaining Wall Color'],
+      ['sectionLine', 'Section Cut Line Color']
+    ];
+    const filteredLayers = qLayer ? layerDefs.filter(([, lbl]) => lbl.toLowerCase().includes(qLayer)) : layerDefs;
+    const filteredExtra = qLayer ? extraColorDefs.filter(([, lbl]) => lbl.toLowerCase().includes(qLayer)) : extraColorDefs;
+
+    layerPanel.innerHTML = `
+      <div class="panel-title">
+        <span>Layers &amp; Editable Colors</span>
+        <button type="button" class="btn subtle" id="btnResetLayerColors" style="padding:1px 6px;font-size:10px;">Reset Colors</button>
+      </div>
+      <div class="field" style="margin-bottom:4px;">
+        <input type="text" id="inLayerSearch" placeholder="Search layers…" value="${escapeHtml(layerSearch)}" />
+      </div>` +
+      (filteredLayers.length === 0 && filteredExtra.length === 0
+        ? `<div class="note-box">No layers matching "${escapeHtml(layerSearch)}".</div>`
+        : filteredLayers.map(([k, lbl, colKey]) => `
+        <div class="layer-row-color">
+          <label class="kw-check-left" style="flex:1;cursor:pointer;">
+            <input type="checkbox" data-layer="${k}" ${state.layers[k] !== false && state.layers[k] ? 'checked' : ''} />
+            <span>${lbl}</span>
+          </label>
+          ${colKey ? `<input type="color" class="layer-color-swatch" data-layercolor="${colKey}" value="${getLayerColor(colKey)}" title="Edit ${lbl} color" />` : ''}
+        </div>
+      `).join('')) +
+      (!qLayer ? `<div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:3px;">
+      <div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Object Opacity (100% Solid)</span>
+        <div style="display:flex;align-items:center;gap:5px;">
+          <input type="range" id="rngSideObjectOpacity" min="0.15" max="1" step="0.05" value="${(Number(state.objectOpacity) || 0.72).toFixed(2)}" style="width:74px;" title="Adjust object opacity up to 100% solid opaque" />
+          <span id="lblSideObjectOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.objectOpacity) || 0.72) * 100)}%</span>
+        </div>
+      </div>
+      <div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Navigation Input</span>
+        <div class="segmented" id="inputModeSwitch" style="padding:1px;">
+          <button type="button" class="seg-btn ${state.inputMode === 'auto' ? 'active' : ''}" data-imode="auto" style="padding:1px 5px;font-size:10px;">Auto</button>
+          <button type="button" class="seg-btn ${state.inputMode === 'trackpad' ? 'active' : ''}" data-imode="trackpad" style="padding:1px 5px;font-size:10px;">Touchpad</button>
+          <button type="button" class="seg-btn ${state.inputMode === 'mouse' ? 'active' : ''}" data-imode="mouse" style="padding:1px 5px;font-size:10px;">Mouse</button>
+        </div>
+      </div>
+      <div class="layer-row-color">
+        <span style="font-size:11px;color:var(--ink-muted);">Google Earth Opacity</span>
+        <div style="display:flex;align-items:center;gap:5px;">
+          <input type="range" id="rngGoogleEarthOpacity" min="0.1" max="1" step="0.05" value="${(Number(state.googleEarthOpacity) || 0.65).toFixed(2)}" style="width:74px;" title="Adjust Google Earth underlay opacity" />
+          <span id="lblGoogleEarthOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.googleEarthOpacity) || 0.65) * 100)}%</span>
+        </div>
+      </div>` : `<div style="margin-top:4px;display:flex;flex-direction:column;gap:3px;">`) +
+      filteredExtra.map(([ck, lbl]) => `
+        <div class="layer-row-color">
+          <span style="font-size:11px;color:var(--ink-muted);">${lbl}</span>
+          <input type="color" class="layer-color-swatch" data-layercolor="${ck}" value="${getLayerColor(ck)}" title="Edit ${lbl}" />
+        </div>
+      `).join('') + `</div>`;
+    body.appendChild(layerPanel);
+
+    const inLayerSearchEl = layerPanel.querySelector('#inLayerSearch');
+    if (inLayerSearchEl) {
+      inLayerSearchEl.addEventListener('input', (e) => {
+        layerSearch = e.target.value;
+        renderSidebar();
+        const inp = document.getElementById('inLayerSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      });
+    }
+
     const isPres = state.renderMode === 'presentation';
     const perfPanel = document.createElement('div');
     perfPanel.className = 'panel-section';
@@ -5939,7 +6219,7 @@
         <button type="button" class="btn ${_viewsDirty ? 'sync-dirty' : ''}" id="btnSideManualSync" style="padding:2px 8px;">Update Views</button>
       </div>
     `;
-    body.appendChild(perfPanel);
+    if (!qLayer) body.appendChild(perfPanel);
 
     const secPanel = document.createElement('div');
     secPanel.className = 'panel-section';
@@ -5975,90 +6255,140 @@
         <input type="number" id="inPlaneDepth" step="2" min="2" max="80" value="${plane.projDepth || 18}" />
       </div>
     `;
-    body.appendChild(secPanel);
+    if (!qLayer) body.appendChild(secPanel);
 
-    const layerPanel = document.createElement('div');
-    layerPanel.className = 'panel-section';
-    const layerDefs = [
-      ['googleEarth', 'Google Earth Satellite (Plan)', null],
-      ['siteBoundary', 'Site Boundary (6,390 m²)', 'siteBoundary'],
-      ['contours', 'Contour Lines (2m & 5m)', 'contours'],
-      ['roads', 'Access Roads', 'roads'],
-      ['waterways', 'Natural Waterways / Streams', 'waterways'],
-      ['waterSystem', 'Drawn Waterways & Nodes', null],
-      ['buildings', 'Context Buildings', 'buildings'],
-      ['plotBuildings', 'Existing Buildings Inside Plot', null],
-      ['trees', 'Site Vegetation (Trees)', 'trees'],
-      ['slabs', 'Cantilever / Lifted Slabs', null],
-      ['canopies', 'Semi-Open Shade Canopies', null],
-      ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
-      ['transparentBubbles', 'Transparent Masses & Circulation', null],
-      ['labels3d', '3D Space Names', null],
-      ['planKeywords', 'Plan Keywords & Bridges', null],
-      ['snap', 'Magnetic Snap & Smart Guides (S)', null],
-      ['rainwater', 'Rainwater Flow Overlay (W)', 'rainwater'],
-      ['sun', 'Kotagiri Sun Shadows & Arc (O)', null],
-      ['rectDims', 'Rectangle Dimensions (Zoomed)', null],
-      ['annotations', 'Annotations (Text & Lines)', null],
-      ['translucentTerrain', 'Translucent Terrain (3D)', null]
-    ];
-    const extraColorDefs = [
-      ['terrain', '3D Terrain Color'],
-      ['fill', 'Fill Soil Color'],
-      ['padWall', 'Pad Retaining Wall Color'],
-      ['sectionLine', 'Section Cut Line Color']
-    ];
-    layerPanel.innerHTML = `
-      <div class="panel-title">
-        <span>Layers &amp; Editable Colors</span>
-        <button type="button" class="btn subtle" id="btnResetLayerColors" style="padding:1px 6px;font-size:10px;">Reset Colors</button>
-      </div>` +
-      layerDefs.map(([k, lbl, colKey]) => `
-        <div class="layer-row-color">
-          <label class="kw-check-left" style="flex:1;cursor:pointer;">
-            <input type="checkbox" data-layer="${k}" ${state.layers[k] !== false && state.layers[k] ? 'checked' : ''} />
-            <span>${lbl}</span>
-          </label>
-          ${colKey ? `<input type="color" class="layer-color-swatch" data-layercolor="${colKey}" value="${getLayerColor(colKey)}" title="Edit ${lbl} color" />` : ''}
-        </div>
-      `).join('') +
-      `<div style="margin-top:4px;padding-top:5px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:3px;">` +
-      `<div class="layer-row-color">
-        <span style="font-size:11px;color:var(--ink-muted);">Object Opacity (100% Solid)</span>
-        <div style="display:flex;align-items:center;gap:5px;">
-          <input type="range" id="rngSideObjectOpacity" min="0.15" max="1" step="0.05" value="${(Number(state.objectOpacity) || 0.72).toFixed(2)}" style="width:74px;" title="Adjust object opacity up to 100% solid opaque" />
-          <span id="lblSideObjectOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.objectOpacity) || 0.72) * 100)}%</span>
-        </div>
-      </div>` +
-      `<div class="layer-row-color">
-        <span style="font-size:11px;color:var(--ink-muted);">Navigation Input</span>
-        <div class="segmented" id="inputModeSwitch" style="padding:1px;">
-          <button type="button" class="seg-btn ${state.inputMode === 'auto' ? 'active' : ''}" data-imode="auto" style="padding:1px 5px;font-size:10px;">Auto</button>
-          <button type="button" class="seg-btn ${state.inputMode === 'trackpad' ? 'active' : ''}" data-imode="trackpad" style="padding:1px 5px;font-size:10px;">Touchpad</button>
-          <button type="button" class="seg-btn ${state.inputMode === 'mouse' ? 'active' : ''}" data-imode="mouse" style="padding:1px 5px;font-size:10px;">Mouse</button>
-        </div>
-      </div>` +
-      `<div class="layer-row-color">
-        <span style="font-size:11px;color:var(--ink-muted);">Google Earth Opacity</span>
-        <div style="display:flex;align-items:center;gap:5px;">
-          <input type="range" id="rngGoogleEarthOpacity" min="0.1" max="1" step="0.05" value="${(Number(state.googleEarthOpacity) || 0.65).toFixed(2)}" style="width:74px;" title="Adjust Google Earth underlay opacity" />
-          <span id="lblGoogleEarthOpacity" style="font-size:10px;font-family:var(--font-mono);min-width:28px;text-align:right;">${Math.round((Number(state.googleEarthOpacity) || 0.65) * 100)}%</span>
-        </div>
-      </div>` +
-      extraColorDefs.map(([ck, lbl]) => `
-        <div class="layer-row-color">
-          <span style="font-size:11px;color:var(--ink-muted);">${lbl}</span>
-          <input type="color" class="layer-color-swatch" data-layercolor="${ck}" value="${getLayerColor(ck)}" title="Edit ${lbl}" />
-        </div>
-      `).join('') + `</div>`;
-    body.appendChild(layerPanel);
+    perfPanel.querySelectorAll('[data-rmode]').forEach(btn => {
+      btn.addEventListener('click', () => setRenderMode(btn.dataset.rmode));
+    });
+    const chkLiveSyncEl = perfPanel.querySelector('#chkLiveSync');
+    if (chkLiveSyncEl) {
+      chkLiveSyncEl.addEventListener('change', (e) => {
+        state.liveSync = e.target.checked;
+        if (state.liveSync) triggerManualSync();
+        else updateSyncButtonUI();
+      });
+    }
+    const btnSideManualSyncEl = perfPanel.querySelector('#btnSideManualSync');
+    if (btnSideManualSyncEl) btnSideManualSyncEl.addEventListener('click', triggerManualSync);
 
-    // Case-Study Reference Images Section in Right Sidebar Toolbar
+    const selPlaneEl = secPanel.querySelector('#selPlaneSelect');
+    if (selPlaneEl) selPlaneEl.addEventListener('change', (e) => setActivePlane(e.target.value, true));
+    const btnAddPlaneEl = secPanel.querySelector('#btnAddPlane');
+    if (btnAddPlaneEl) {
+      btnAddPlaneEl.addEventListener('click', () => {
+        const code = String.fromCharCode(65 + state.planes.length);
+        const id = 'sec-' + Date.now();
+        state.planes.push({
+          id,
+          name: code,
+          cx: 0,
+          cy: -20,
+          angleDeg: (plane.angleDeg + 90) % 180,
+          flipped: false,
+          enabled: true,
+          projDepth: 18
+        });
+        state.activePlaneId = id;
+        refreshAll({ forceSidebar: true });
+        sectionView.fitSection();
+      });
+    }
+    const delBtn = secPanel.querySelector('#btnDelPlane');
+    if (delBtn) {
+      delBtn.addEventListener('click', () => {
+        state.planes = state.planes.filter(p => p.id !== plane.id);
+        state.activePlaneId = state.planes[0].id;
+        refreshAll({ forceSidebar: true });
+      });
+    }
+    const chkClipEl = secPanel.querySelector('#chkClipEnabled');
+    if (chkClipEl) chkClipEl.addEventListener('change', (e) => updateActivePlane({ enabled: e.target.checked }));
+    const chkFillCapEl = secPanel.querySelector('#chkClipFillCap');
+    if (chkFillCapEl) chkFillCapEl.addEventListener('change', (e) => { state.layers.clipFillCap = e.target.checked; refreshAll(); });
+    const rngAngEl = secPanel.querySelector('#rngPlaneAngle');
+    if (rngAngEl) {
+      rngAngEl.addEventListener('input', (e) => updateActivePlane({ angleDeg: parseFloat(e.target.value) }, { silentUndo: true }));
+      rngAngEl.addEventListener('change', () => persistAutoNow());
+    }
+    const btnBackEl = secPanel.querySelector('#btnPlaneSlideBack');
+    if (btnBackEl) btnBackEl.addEventListener('click', () => { const b = eng.getPlaneBasis(plane); updateActivePlane({ cx: plane.cx - b.vx * 2, cy: plane.cy - b.vy * 2 }); });
+    const btnFwdEl = secPanel.querySelector('#btnPlaneSlideFwd');
+    if (btnFwdEl) btnFwdEl.addEventListener('click', () => { const b = eng.getPlaneBasis(plane); updateActivePlane({ cx: plane.cx + b.vx * 2, cy: plane.cy + b.vy * 2 }); });
+    const btnFlipEl = secPanel.querySelector('#btnPlaneFlip');
+    if (btnFlipEl) btnFlipEl.addEventListener('click', () => updateActivePlane({ flipped: !plane.flipped }));
+    const inCxEl = secPanel.querySelector('#inPlaneCx');
+    if (inCxEl) inCxEl.addEventListener('change', (e) => updateActivePlane({ cx: parseFloat(e.target.value) || 0 }));
+    const inCyEl = secPanel.querySelector('#inPlaneCy');
+    if (inCyEl) inCyEl.addEventListener('change', (e) => updateActivePlane({ cy: parseFloat(e.target.value) || 0 }));
+    const inDepthEl = secPanel.querySelector('#inPlaneDepth');
+    if (inDepthEl) inDepthEl.addEventListener('change', (e) => updateActivePlane({ projDepth: Math.max(2, parseFloat(e.target.value) || 18) }));
+    layerPanel.querySelectorAll('input[data-layer]').forEach(cb => {
+      cb.addEventListener('change', () => {
+        if (cb.dataset.layer === 'transparentBubbles') {
+          setObjectOpacity(cb.checked ? 0.65 : 1.0);
+          return;
+        }
+        state.layers[cb.dataset.layer] = cb.checked;
+        refreshAll();
+      });
+    });
+    const rngSideOp = document.getElementById('rngSideObjectOpacity');
+    if (rngSideOp) {
+      rngSideOp.addEventListener('input', () => setObjectOpacity(parseFloat(rngSideOp.value), { silentUndo: true }));
+      rngSideOp.addEventListener('change', () => persistAutoNow());
+    }
+    layerPanel.querySelectorAll('#inputModeSwitch [data-imode]').forEach(btn => {
+      btn.addEventListener('click', () => setInputMode(btn.dataset.imode));
+    });
+    const rngGe = document.getElementById('rngGoogleEarthOpacity');
+    if (rngGe) {
+      rngGe.addEventListener('input', () => {
+        const v = Math.max(0.05, Math.min(1, parseFloat(rngGe.value) || 0.65));
+        state.googleEarthOpacity = v;
+        const lblGe = document.getElementById('lblGoogleEarthOpacity');
+        if (lblGe) lblGe.textContent = `${Math.round(v * 100)}%`;
+        planView.render();
+      });
+      rngGe.addEventListener('change', () => {
+        persistAuto();
+      });
+    }
+    layerPanel.querySelectorAll('input[data-layercolor]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        state.layerColors[inp.dataset.layercolor] = inp.value;
+        refreshAll({ silentUndo: true });
+      });
+      inp.addEventListener('change', () => {
+        state.layerColors[inp.dataset.layercolor] = inp.value;
+        refreshAll({ forceSidebar: true });
+      });
+    });
+    document.getElementById('btnResetLayerColors').addEventListener('click', () => {
+      pushUndo();
+      state.layerColors = {};
+      refreshAll({ forceSidebar: true });
+      toast('Reset layer colors to theme defaults');
+    });
+  }
+
+  function renderTabImages(body) {
+    const refImgs = state.refImages || [];
+    if (refImgs.length > 0 && (!state.selectedRefImageId || !refImgs.some(x => x.id === state.selectedRefImageId))) {
+      state.selectedRefImageId = refImgs[refImgs.length - 1].id;
+    }
+    const activeIm = refImgs.find(x => x.id === state.selectedRefImageId) || refImgs[refImgs.length - 1] || null;
+    const calActive = activeIm && (
+      (planView && planView.imgCalibrate && planView.imgCalibrate.imgId === activeIm.id) ||
+      (sectionView && sectionView.imgCalibrate && sectionView.imgCalibrate.imgId === activeIm.id)
+    );
+    const isCropped = activeIm && (
+      (activeIm.cropL || 0) > 0.005 || (activeIm.cropT || 0) > 0.005 ||
+      (activeIm.cropR ?? 1) < 0.995 || (activeIm.cropB ?? 1) < 0.995
+    );
+
     const imgPanel = document.createElement('div');
     imgPanel.className = 'panel-section';
     imgPanel.id = 'sidebarImagesPanel';
-    const refImgs = state.refImages || [];
-    const activeIm = refImgs.find(x => x.id === state.selectedRefImageId) || refImgs[refImgs.length - 1] || null;
     imgPanel.innerHTML = `
       <div class="panel-title">
         <span>Case-Study Images (${refImgs.length})</span>
@@ -6066,13 +6396,13 @@
       </div>
       <div class="sidebar-img-dropzone" id="sideImgDropzone">
         Drag &amp; drop PNG/JPG onto Plan, Section, or here
-        <div class="row-between" style="margin-top:5px;gap:4px;">
+        <div class="row-between" style="margin-top:6px;gap:4px;">
           <button type="button" class="btn" id="btnSideImpPlanImg" style="flex:1;">+ Plan Img</button>
           <button type="button" class="btn" id="btnSideImpSecImg" style="flex:1;">+ Section Img</button>
         </div>
       </div>
       ${refImgs.length > 0 ? `
-        <div style="display:flex;flex-direction:column;gap:3px;max-height:110px;overflow-y:auto;">
+        <div style="display:flex;flex-direction:column;gap:3px;max-height:150px;overflow-y:auto;">
           ${refImgs.map(im => `
             <div class="sidebar-img-row ${activeIm && im.id === activeIm.id ? 'active' : ''}" data-sideimg="${escapeHtml(im.id)}">
               <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">
@@ -6083,29 +6413,112 @@
             </div>
           `).join('')}
         </div>
-        ${activeIm ? `
-          <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:5px;">
-            <div class="field">
-              <div class="row-between">
-                <label>Transparency / Opacity</label>
-                <span id="lblSideRefImgOp" style="font-size:10px;font-family:var(--mono);">${Math.round((Number(activeIm.opacity) || 0) * 100)}%</span>
-              </div>
-              <input type="range" id="rngSideRefImgOp" min="0" max="1" step="0.05" value="${Number(activeIm.opacity).toFixed(2)}" />
-            </div>
-            <div class="row-between" style="gap:4px;">
-              <button type="button" class="btn ${activeIm.front ? 'active' : 'subtle'}" id="btnSideImgFront" style="flex:1;">Bring Front</button>
-              <button type="button" class="btn ${!activeIm.front ? 'active' : 'subtle'}" id="btnSideImgBack" style="flex:1;">Send Back</button>
-            </div>
-            <div class="row-between" style="gap:4px;">
-              <button type="button" class="btn" id="btnSideImgCal" style="flex:1;">Manual 2-Pt</button>
-              <button type="button" class="btn" id="btnSideImgAuto" style="flex:1;">Auto Scale</button>
-              <button type="button" class="btn subtle" id="btnSideImgLock">${activeIm.locked ? 'Unlock' : 'Lock'}</button>
-            </div>
-          </div>
-        ` : ''}
-      ` : ''}
+      ` : '<div class="note-box">Import precedent Plan or Section drawings to compare true-to-scale on site.</div>'}
     `;
     body.appendChild(imgPanel);
+
+    if (activeIm) {
+      const optPanel = document.createElement('div');
+      optPanel.className = 'panel-section';
+      optPanel.innerHTML = `
+        <div class="panel-title">
+          <span>Selected Image Options</span>
+          <span style="font-size:10px;color:var(--ink-muted);">${activeIm.view === 'section' ? 'Section' : 'Plan'}</span>
+        </div>
+        <div class="field">
+          <label>Quick Scale Preset</label>
+          <select id="selSideImgScalePreset" style="width:100%;padding:4px 6px;border:1px solid var(--border);border-radius:4px;background:var(--surface);">
+            <option value="">Scale Preset…</option>
+            <option value="auto">Auto Detect (Bar / Name)</option>
+            <option value="1:50">1:50 (A3 150dpi)</option>
+            <option value="1:100">1:100 (A3 150dpi)</option>
+            <option value="1:200">1:200 (A3 150dpi)</option>
+            <option value="1:500">1:500 (A3 150dpi)</option>
+            <option value="fit-site">Fit Site Width (60m)</option>
+            <option value="match-mass">Match Selected Mass</option>
+          </select>
+        </div>
+        <div class="row-between" style="gap:4px;">
+          <button type="button" class="btn ${calActive ? 'active' : ''}" id="btnSideImgCal" style="flex:1;">Manual 2-Pt</button>
+          <button type="button" class="btn" id="btnSideImgAuto" style="flex:1;">Auto Scale</button>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>True Width (m)</label>
+            <input type="number" id="inSideImgWidthM" step="0.5" min="1" max="500" value="${activeIm.widthM.toFixed(1)}" />
+          </div>
+          ${activeIm.view === 'plan' ? `
+          <div class="field">
+            <label>Rotation (°)</label>
+            <input type="number" id="inSideImgRot" step="1" min="-180" max="180" value="${Math.round(activeIm.rotDeg || 0)}" />
+          </div>` : `
+          <div class="field">
+            <label>Height (m)</label>
+            <input type="text" value="${activeIm.heightM.toFixed(1)} m" disabled />
+          </div>`}
+        </div>
+        <div class="field">
+          <div class="row-between">
+            <label>Transparency / Opacity</label>
+            <span id="lblSideRefImgOp" style="font-size:10px;font-family:var(--mono);">${Math.round((Number(activeIm.opacity) || 0) * 100)}%</span>
+          </div>
+          <input type="range" id="rngSideRefImgOp" min="0" max="1" step="0.05" value="${Number(activeIm.opacity).toFixed(2)}" />
+        </div>
+        <div class="row-between" style="gap:4px;">
+          <button type="button" class="btn ${activeIm.front ? 'active' : 'subtle'}" id="btnSideImgFront" style="flex:1;">Bring Front</button>
+          <button type="button" class="btn ${!activeIm.front ? 'active' : 'subtle'}" id="btnSideImgBack" style="flex:1;">Send Back</button>
+          <button type="button" class="btn ${activeIm.locked ? 'active' : 'subtle'}" id="btnSideImgLock">${activeIm.locked ? 'Locked' : 'Unlock'}</button>
+        </div>
+        <div class="row-between" style="gap:4px;">
+          <button type="button" class="btn ${state.refImageCropMode ? 'active' : 'subtle'}" id="btnSideImgCrop" style="flex:1;">${state.refImageCropMode ? 'Done Crop' : 'Crop Image'}</button>
+          <button type="button" class="btn subtle" id="btnSideImgResetCrop" style="flex:1;${isCropped ? '' : 'opacity:0.55;'}">Reset Crop</button>
+        </div>
+        <button type="button" class="btn danger" id="btnSideImgDelActive" style="width:100%;">Delete Image</button>
+      `;
+      body.appendChild(optPanel);
+
+      const selPreset = optPanel.querySelector('#selSideImgScalePreset');
+      if (selPreset) {
+        selPreset.addEventListener('change', () => {
+          if (selPreset.value) {
+            autoScaleRefImage(activeIm.id, selPreset.value);
+            selPreset.value = '';
+          }
+        });
+      }
+      const inW = optPanel.querySelector('#inSideImgWidthM');
+      if (inW) {
+        inW.addEventListener('change', () => {
+          const nw = Math.max(1, Math.min(800, parseFloat(inW.value) || activeIm.widthM));
+          const asp = Math.max(0.1, (activeIm.widthM || 1) / Math.max(0.1, activeIm.heightM || 1));
+          updateRefImage(activeIm.id, { widthM: nw, heightM: Math.round((nw / asp) * 100) / 100, scaleNote: `Manual (${nw.toFixed(1)}m)` }, { forceSidebar: true });
+        });
+      }
+      const inRot = optPanel.querySelector('#inSideImgRot');
+      if (inRot) {
+        inRot.addEventListener('change', () => {
+          updateRefImage(activeIm.id, { rotDeg: parseFloat(inRot.value) || 0 }, { forceSidebar: true });
+        });
+      }
+      const rngOp = optPanel.querySelector('#rngSideRefImgOp');
+      if (rngOp) {
+      rngOp.addEventListener('input', (ev) => {
+        const v = parseFloat(ev.target.value);
+        const lbl = optPanel.querySelector('#lblSideRefImgOp');
+        if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+        updateRefImage(activeIm.id, { opacity: v }, { silentUndo: true });
+      });
+      rngOp.addEventListener('change', () => persistAutoNow());
+      }
+      optPanel.querySelector('#btnSideImgFront').addEventListener('click', () => bringRefImageFront(activeIm.id));
+      optPanel.querySelector('#btnSideImgBack').addEventListener('click', () => sendRefImageBack(activeIm.id));
+      optPanel.querySelector('#btnSideImgCal').addEventListener('click', () => startCalibrateRefImage(activeIm.id));
+      optPanel.querySelector('#btnSideImgAuto').addEventListener('click', () => autoScaleRefImage(activeIm.id, 'auto'));
+      optPanel.querySelector('#btnSideImgLock').addEventListener('click', () => updateRefImage(activeIm.id, { locked: !activeIm.locked }, { forceSidebar: true }));
+      optPanel.querySelector('#btnSideImgCrop').addEventListener('click', () => toggleRefImageCrop(activeIm.id));
+      optPanel.querySelector('#btnSideImgResetCrop').addEventListener('click', () => resetRefImageCrop(activeIm.id));
+      optPanel.querySelector('#btnSideImgDelActive').addEventListener('click', () => deleteRefImage(activeIm.id));
+    }
 
     imgPanel.querySelector('#btnSideImgAllVis').addEventListener('click', () => {
       state.refImagesVisible = state.refImagesVisible === false;
@@ -6153,143 +6566,6 @@
         ev.stopPropagation();
         deleteRefImage(btn.dataset.sideimgdel);
       });
-    });
-    if (activeIm) {
-      const rngOp = imgPanel.querySelector('#rngSideRefImgOp');
-      if (rngOp) {
-        rngOp.addEventListener('input', (ev) => {
-          const v = parseFloat(ev.target.value);
-          const lbl = imgPanel.querySelector('#lblSideRefImgOp');
-          if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
-          updateRefImage(activeIm.id, { opacity: v }, { silentUndo: true });
-        });
-      }
-      const bF = imgPanel.querySelector('#btnSideImgFront');
-      if (bF) bF.addEventListener('click', () => bringRefImageFront(activeIm.id));
-      const bB = imgPanel.querySelector('#btnSideImgBack');
-      if (bB) bB.addEventListener('click', () => sendRefImageBack(activeIm.id));
-      const bC = imgPanel.querySelector('#btnSideImgCal');
-      if (bC) bC.addEventListener('click', () => startCalibrateRefImage(activeIm.id));
-      const bA = imgPanel.querySelector('#btnSideImgAuto');
-      if (bA) bA.addEventListener('click', () => autoScaleRefImage(activeIm.id, 'auto'));
-      const bL = imgPanel.querySelector('#btnSideImgLock');
-      if (bL) bL.addEventListener('click', () => updateRefImage(activeIm.id, { locked: !activeIm.locked }, { forceSidebar: true }));
-    }
-
-    perfPanel.querySelectorAll('[data-rmode]').forEach(btn => {
-      btn.addEventListener('click', () => setRenderMode(btn.dataset.rmode));
-    });
-    document.getElementById('chkLiveSync').addEventListener('change', (e) => {
-      state.liveSync = e.target.checked;
-      if (state.liveSync) triggerManualSync();
-      else updateSyncButtonUI();
-    });
-    document.getElementById('btnSideManualSync').addEventListener('click', triggerManualSync);
-
-    document.getElementById('selPlaneSelect').addEventListener('change', (e) => {
-      setActivePlane(e.target.value, true);
-    });
-    document.getElementById('btnAddPlane').addEventListener('click', () => {
-      const code = String.fromCharCode(65 + state.planes.length);
-      const id = 'sec-' + Date.now();
-      state.planes.push({
-        id,
-        name: code,
-        cx: 0,
-        cy: -20,
-        angleDeg: (plane.angleDeg + 90) % 180,
-        flipped: false,
-        enabled: true,
-        projDepth: 18
-      });
-      state.activePlaneId = id;
-      refreshAll({ forceSidebar: true });
-      sectionView.fitSection();
-    });
-    const delBtn = document.getElementById('btnDelPlane');
-    if (delBtn) {
-      delBtn.addEventListener('click', () => {
-        state.planes = state.planes.filter(p => p.id !== plane.id);
-        state.activePlaneId = state.planes[0].id;
-        refreshAll({ forceSidebar: true });
-      });
-    }
-    document.getElementById('chkClipEnabled').addEventListener('change', (e) => {
-      updateActivePlane({ enabled: e.target.checked });
-    });
-    document.getElementById('chkClipFillCap').addEventListener('change', (e) => {
-      state.layers.clipFillCap = e.target.checked;
-      refreshAll();
-    });
-    document.getElementById('rngPlaneAngle').addEventListener('input', (e) => {
-      updateActivePlane({ angleDeg: parseFloat(e.target.value) });
-    });
-    document.getElementById('btnPlaneSlideBack').addEventListener('click', () => {
-      const b = eng.getPlaneBasis(plane);
-      updateActivePlane({ cx: plane.cx - b.vx * 2, cy: plane.cy - b.vy * 2 });
-    });
-    document.getElementById('btnPlaneSlideFwd').addEventListener('click', () => {
-      const b = eng.getPlaneBasis(plane);
-      updateActivePlane({ cx: plane.cx + b.vx * 2, cy: plane.cy + b.vy * 2 });
-    });
-    document.getElementById('btnPlaneFlip').addEventListener('click', () => {
-      updateActivePlane({ flipped: !plane.flipped });
-    });
-    document.getElementById('inPlaneCx').addEventListener('change', (e) => {
-      updateActivePlane({ cx: parseFloat(e.target.value) || 0 });
-    });
-    document.getElementById('inPlaneCy').addEventListener('change', (e) => {
-      updateActivePlane({ cy: parseFloat(e.target.value) || 0 });
-    });
-    document.getElementById('inPlaneDepth').addEventListener('change', (e) => {
-      updateActivePlane({ projDepth: Math.max(2, parseFloat(e.target.value) || 18) });
-    });
-    layerPanel.querySelectorAll('input[data-layer]').forEach(cb => {
-      cb.addEventListener('change', () => {
-        if (cb.dataset.layer === 'transparentBubbles') {
-          setObjectOpacity(cb.checked ? 0.65 : 1.0);
-          return;
-        }
-        state.layers[cb.dataset.layer] = cb.checked;
-        refreshAll();
-      });
-    });
-    const rngSideOp = document.getElementById('rngSideObjectOpacity');
-    if (rngSideOp) {
-      rngSideOp.addEventListener('input', () => setObjectOpacity(parseFloat(rngSideOp.value), { silentUndo: true }));
-      rngSideOp.addEventListener('change', () => persistAutoNow());
-    }
-    layerPanel.querySelectorAll('#inputModeSwitch [data-imode]').forEach(btn => {
-      btn.addEventListener('click', () => setInputMode(btn.dataset.imode));
-    });
-    const rngGe = document.getElementById('rngGoogleEarthOpacity');
-    if (rngGe) {
-      rngGe.addEventListener('input', () => {
-        const v = Math.max(0.05, Math.min(1, parseFloat(rngGe.value) || 0.65));
-        state.googleEarthOpacity = v;
-        const lblGe = document.getElementById('lblGoogleEarthOpacity');
-        if (lblGe) lblGe.textContent = `${Math.round(v * 100)}%`;
-        planView.render();
-      });
-      rngGe.addEventListener('change', () => {
-        persistAuto();
-      });
-    }
-    layerPanel.querySelectorAll('input[data-layercolor]').forEach(inp => {
-      inp.addEventListener('input', () => {
-        state.layerColors[inp.dataset.layercolor] = inp.value;
-        refreshAll({ silentUndo: true });
-      });
-      inp.addEventListener('change', () => {
-        state.layerColors[inp.dataset.layercolor] = inp.value;
-        refreshAll({ forceSidebar: true });
-      });
-    });
-    document.getElementById('btnResetLayerColors').addEventListener('click', () => {
-      pushUndo();
-      state.layerColors = {};
-      refreshAll({ forceSidebar: true });
-      toast('Reset layer colors to theme defaults');
     });
   }
 
@@ -6724,6 +7000,30 @@
   if (rngPlanRotEl) {
     rngPlanRotEl.addEventListener('input', (e) => setPlanRotation(parseFloat(e.target.value)));
   }
+  const inPlanRotEl = document.getElementById('inPlanRotateDeg');
+  if (inPlanRotEl) {
+    inPlanRotEl.addEventListener('input', (e) => {
+      const v = parseFloat(e.target.value);
+      if (Number.isFinite(v)) setPlanRotation(v);
+    });
+    inPlanRotEl.addEventListener('change', (e) => {
+      const v = parseFloat(e.target.value);
+      setPlanRotation(Number.isFinite(v) ? v : 0);
+    });
+  }
+  const btnInputModeEl = document.getElementById('btnInputModeToggle');
+  if (btnInputModeEl) {
+    btnInputModeEl.addEventListener('click', () => {
+      setInputMode(state.inputMode === 'trackpad' ? 'mouse' : 'trackpad');
+    });
+  }
+  const btnSecLinesEl = document.getElementById('btnPlanSecLinesToggle');
+  if (btnSecLinesEl) {
+    btnSecLinesEl.addEventListener('click', () => {
+      state.layers.sectionLines = state.layers.sectionLines === false;
+      refreshAll();
+    });
+  }
   document.querySelectorAll('#northRotatePopover [data-prot]').forEach(btn => {
     btn.addEventListener('click', () => setPlanRotation((state.planRotationDeg || 0) + (parseFloat(btn.dataset.prot) || 0)));
   });
@@ -6870,6 +7170,18 @@
       if (state.selectedRefImageId) sendRefImageBack(state.selectedRefImageId);
     });
   }
+  const btnRefCrop = document.getElementById('btnRefImgCrop');
+  if (btnRefCrop) {
+    btnRefCrop.addEventListener('click', () => {
+      if (state.selectedRefImageId) toggleRefImageCrop(state.selectedRefImageId);
+    });
+  }
+  const btnRefResetCrop = document.getElementById('btnRefImgResetCrop');
+  if (btnRefResetCrop) {
+    btnRefResetCrop.addEventListener('click', () => {
+      if (state.selectedRefImageId) resetRefImageCrop(state.selectedRefImageId);
+    });
+  }
   const btnRefDel = document.getElementById('btnRefImgDelete');
   if (btnRefDel) {
     btnRefDel.addEventListener('click', () => {
@@ -6944,11 +7256,35 @@
   }
   const syncBtnEl = document.getElementById('btnManualSync');
   if (syncBtnEl) syncBtnEl.addEventListener('click', triggerManualSync);
-  document.getElementById('btn3dBoxSelect').addEventListener('click', () => {
-    if (view3D.setBoxSelectMode) view3D.setBoxSelectMode(!view3D.boxSelectMode);
-    updateTopBarMetrics();
-    toast(view3D.boxSelectMode ? '3D Box Select ON (L→R Window / R→L Crossing)' : '3D Orbit Mode ON');
-  });
+  const btnOpenRoombook = document.getElementById('btnOpenRoombook');
+  const roombookModal = document.getElementById('roombookModal');
+  const roombookFrame = document.getElementById('roombookPdfFrame');
+  const btnCloseRoombook = document.getElementById('btnCloseRoombookModal');
+  if (btnOpenRoombook && roombookModal) {
+    btnOpenRoombook.addEventListener('click', () => {
+      if (roombookFrame && !roombookFrame.getAttribute('src')) {
+        roombookFrame.setAttribute('src', roombookFrame.dataset.src || 'assets/MM26WS_Groundwork_Roombook_clean.pdf#view=FitH');
+      }
+      roombookModal.classList.add('open');
+    });
+  }
+  if (btnCloseRoombook && roombookModal) {
+    btnCloseRoombook.addEventListener('click', () => roombookModal.classList.remove('open'));
+  }
+  if (roombookModal) {
+    roombookModal.addEventListener('click', (e) => {
+      if (e.target === roombookModal) roombookModal.classList.remove('open');
+    });
+  }
+
+  const btn3dBoxEl = document.getElementById('btn3dBoxSelect');
+  if (btn3dBoxEl) {
+    btn3dBoxEl.addEventListener('click', () => {
+      if (view3D.setBoxSelectMode) view3D.setBoxSelectMode(!view3D.boxSelectMode);
+      updateTopBarMetrics();
+      toast(view3D.boxSelectMode ? '3D Box Select ON (L→R Window / R→L Crossing)' : '3D Orbit Mode ON');
+    });
+  }
   document.querySelectorAll('#terrainShapeSwitch .seg-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       state.terrainDrawShape = btn.dataset.shape === 'poly' ? 'poly' : 'rect';
@@ -7399,6 +7735,8 @@
     deleteRefImage,
     bringRefImageFront,
     sendRefImageBack,
+    toggleRefImageCrop,
+    resetRefImageCrop,
     importRefImageFile,
     autoScaleRefImage,
     applyRefImageCalibration,
@@ -7423,6 +7761,7 @@
     saveViewportView,
     applyViewportView,
     deleteViewportView,
+    renameViewportView,
     toggleViewsPopover,
     planView,
     view3D,

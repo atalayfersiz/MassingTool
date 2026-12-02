@@ -35,7 +35,7 @@
           <span class="tool-sub-sep" id="toolObjAnnDivider" aria-hidden="true" title="Object Tools | Section &amp; Annotation Tools"></span>
           <button class="seg-btn" data-tool="section" title="Draw a NEW Section Clipping Plane on Plan (C)">Section</button>
           <button class="seg-btn" data-tool="dimension" title="Measure distance &amp; elevation across Plan, 3D, Section (D)">Dim</button>
-          <button class="seg-btn" data-tool="line" title="Draw Line / Arrow annotation (L)">Line</button>
+          <button class="seg-btn" data-tool="line" title="Illustrator-style Pen Tool: click for straight lines, click+drag for Bézier curves, Enter/Esc/dblclick to finish (L)">Pen</button>
           <button class="seg-btn" data-tool="text" title="Add Text annotation (A)">Text</button>
         </div>
       </div>
@@ -43,7 +43,6 @@
       <div class="bar-group">
         <button class="btn subtle" id="btnGroup" title="Group selected masses, pads, ramps, stairs, slabs &amp; canopies (G)">Group</button>
         <button class="btn subtle" id="btnUngroup" title="Ungroup selected assembly (Shift+G)">Ungrp</button>
-        <button class="btn subtle" id="btnToggleImageBar" title="Toggle Case-Study Reference Images Toolbar (Import Plan &amp; Section Images)">Imgs</button>
         <button class="btn subtle" id="btnGross" title="Toggle Net vs +32% Gross building area (N)">Net</button>
         <button class="btn subtle" id="btnClearDims" title="Clear all dimensions">ClrDim</button>
         <div class="sep"></div>
@@ -60,6 +59,7 @@
         </div>
 
         <button class="btn subtle" id="btnManualSync" style="display:none;" title="Manually sync &amp; update all views">Sync</button>
+        <button class="btn subtle" id="btnInputModeToggle" title="Switch navigation mode: Mouse vs Touchpad">Mouse</button>
         <button class="btn subtle" id="btnRenderMode" title="Toggle Performance vs Presentation (Visual) mode">Perf</button>
         <button class="btn subtle" id="btnTheme" title="Toggle Light / Dark theme (M)">Dark</button>
         <button class="btn subtle" id="btnShortcuts" title="Keyboard shortcuts (?)" style="padding:3px 7px;">?</button>
@@ -78,6 +78,7 @@
           <span>Click or drag a space onto the site</span>
         </div>
         <div class="bar-group">
+          <button class="btn subtle" id="btnOpenRoombook" title="Open embedded Kotagiri Roombook PDF (clean, unmarked)">Roombook PDF</button>
           <button class="btn" id="btnAddCustomBubble" title="Create a custom space mass">+ Custom</button>
           <div class="sep"></div>
           <span style="font-size:10.5px;color:var(--ink-muted);">Sort:</span>
@@ -92,42 +93,8 @@
       <div class="dock-chips" id="dockChips"></div>
     </section>
 
-    <!-- Separate Case-Study Reference Images Toolbar -->
-    <section class="image-toolbar" id="imageToolbar" style="display:none;">
-      <div class="bar-group">
-        <strong style="font-size:11px;color:var(--ink);">Case-Study Images</strong>
-        <button type="button" class="btn" id="btnImportPlanImg" title="Import a Plan reference image onto the site">+ Plan Img</button>
-        <button type="button" class="btn" id="btnImportSecImg" title="Import a Section reference image onto active section">+ Section Img</button>
-        <input type="file" id="fileImportRefImg" accept="image/*" style="display:none;" />
-        <button type="button" class="btn active" id="btnRefImgMasterVis" title="Show / Hide all imported reference images">Visible</button>
-      </div>
-      <div class="sep"></div>
-      <div class="bar-group" id="refImgActiveControls" style="display:none;flex-wrap:wrap;">
-        <select id="selRefImage" class="hud-select" style="max-width:165px;"></select>
-        <button type="button" class="btn subtle" id="btnRefImgVis" title="Toggle selected image visibility">Hide</button>
-        <button type="button" class="btn" id="btnRefImgCalibrate" title="Manual 2-Point True Scale: click 2 points on image and enter real length in meters">Manual 2-Pt</button>
-        <button type="button" class="btn" id="btnRefImgAutoScale" title="Auto-detect scale bar / architectural scale ratio">Auto Scale</button>
-        <select id="selRefImgScalePreset" class="hud-select" title="Quick scale preset">
-          <option value="">Scale Preset…</option>
-          <option value="auto">Auto Detect (Bar / Name)</option>
-          <option value="1:50">1:50 (A3 150dpi)</option>
-          <option value="1:100">1:100 (A3 150dpi)</option>
-          <option value="1:200">1:200 (A3 150dpi)</option>
-          <option value="1:500">1:500 (A3 150dpi)</option>
-          <option value="fit-site">Fit Site Width (60m)</option>
-          <option value="match-mass">Match Selected Mass</option>
-        </select>
-        <label class="img-tb-field" title="True Width in meters">W <input type="number" id="inRefImgWidthM" step="0.5" min="1" max="500" />m</label>
-        <label class="img-tb-field" title="Image Opacity / Transparency">Op <input type="range" id="rngRefImgOpacity" min="0" max="1" step="0.05" value="0.7" style="width:52px;" /></label>
-        <label class="img-tb-field" id="wrapRefImgRot" title="Rotation in Plan (degrees)">Rot <input type="number" id="inRefImgRot" step="1" min="-180" max="180" style="width:44px;" />°</label>
-        <button type="button" class="btn subtle" id="btnRefImgLock" title="Lock image so clicks pass through when tracing">Unlock</button>
-        <button type="button" class="btn subtle" id="btnRefImgFront" title="Bring image to front (above masses &amp; other images)">Front</button>
-        <button type="button" class="btn subtle" id="btnRefImgBack" title="Send image to back (behind masses &amp; other images)">Back</button>
-        <button type="button" class="btn subtle danger" id="btnRefImgDelete" title="Remove selected image">Del</button>
-      </div>
-      <span id="refImgEmptyHint" style="font-size:10.5px;color:var(--ink-muted);">Import precedent Plan or Section drawings to compare true-to-scale on site.</span>
-      <button type="button" class="btn subtle" id="btnCloseImageBar" style="margin-left:auto;padding:2px 6px;" title="Hide Images Toolbar">×</button>
-    </section>
+    <!-- Hidden file input for Case-Study Reference Images (managed in Right Sidebar Imgs tab) -->
+    <input type="file" id="fileImportRefImg" accept="image/*" style="display:none;" />
 
     <!-- Main Workspace -->
     <main class="workspace">
@@ -148,7 +115,8 @@
               <button class="vp-btn" id="btnPlanSunToggle" title="Toggle Kotagiri Sun Shadows &amp; Compass (O)">Sun</button>
               <button class="vp-btn active" id="btnPlanKwToggle" title="Show/Hide Keywords &amp; Bridges in Plan View">Kws</button>
               <button class="vp-btn active" id="btnToggleRectDims" title="Show rectangle dimensions when zoomed in (R)">Dims</button>
-              <button class="vp-btn active" id="btnPlanAnnToggle" title="Toggle Text &amp; Line annotations">Ann.</button>
+              <button class="vp-btn active" id="btnPlanSecLinesToggle" title="Show/Hide Section Cut Lines on Plan View">Sec</button>
+              <button class="vp-btn active" id="btnPlanAnnToggle" title="Toggle Text &amp; Pen annotations">Ann.</button>
               <button class="vp-btn" id="btnShowDock" style="display:none;" title="Show Program Bar (B)">Dock</button>
               <button class="vp-btn" id="btnPlanFit" title="Fit Site (F)">Fit</button>
             </div>
@@ -193,7 +161,9 @@
           <div class="north-popover" id="northRotatePopover" style="display:none;">
             <div class="row-between">
               <strong style="font-size:10.5px;">Rotate Plan &amp; Axis</strong>
-              <span id="lblPlanRotVal" style="font-family:var(--mono);font-size:10.5px;color:var(--ink-muted);">0°</span>
+              <span style="display:inline-flex;align-items:center;gap:2px;font-family:var(--mono);font-size:10.5px;color:var(--ink-muted);">
+                <input type="number" id="inPlanRotateDeg" min="-180" max="180" step="1" value="0" style="width:48px;padding:1px 4px;border:1px solid var(--border);border-radius:3px;background:var(--surface);color:var(--ink);font-family:var(--mono);font-size:10.5px;text-align:right;" />°
+              </span>
             </div>
             <input type="range" id="rngPlanRotate" min="-180" max="180" step="1" value="0" />
             <div class="bar-group" style="justify-content:space-between;">
@@ -222,7 +192,6 @@
             </div>
             <div class="vp-controls">
               <button class="vp-btn active" id="btn3dSnapToggle" title="Toggle 3D Magnetic Snap (S)">Snap</button>
-              <button class="vp-btn" id="btn3dBoxSelect" title="3D Rectangle Box Select Mode (U · LMB drag also selects anytime)">Box</button>
               <button class="vp-btn" id="btn3dProjToggle" title="Toggle Perspective vs Parallel (Orthographic) 3D View">Persp</button>
               <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground">X-Ray</button>
               <button class="vp-btn active" id="btn3dClipToggle" title="Toggle 3D Clipping Plane (Shift+C)">Clip</button>
@@ -273,10 +242,27 @@
           <button class="tab-btn" data-tab="sections">Layers</button>
           <button class="tab-btn" data-tab="rain" title="Sun Control &amp; Rainwater / Greywater Routing">Climate</button>
           <button class="tab-btn" data-tab="iterations">Iter.</button>
+          <button class="tab-btn" data-tab="images" id="tabBtnImages" title="Case-Study Reference Images &amp; Scaling">Imgs</button>
         </div>
         <div class="sidebar-body" id="sidebarBody"></div>
       </aside>
     </main>
+  </div>
+
+  <!-- Embedded Clean Roombook PDF Modal -->
+  <div class="modal-backdrop" id="roombookModal" role="dialog" aria-modal="true" aria-labelledby="roombookModalTitle">
+    <div class="modal-card" style="width:min(980px,92vw);max-width:96vw;">
+      <div class="modal-head">
+        <span class="modal-title" id="roombookModalTitle">GROUNDWORK — Roombook (Schedule of Accommodation)</span>
+        <div class="bar-group">
+          <a class="btn subtle" href="assets/MM26WS_Groundwork_Roombook_clean.pdf" target="_blank" rel="noopener" style="padding:2px 8px;text-decoration:none;">Open in Tab</a>
+          <button class="btn subtle" id="btnCloseRoombookModal" style="padding:2px 8px;">Close</button>
+        </div>
+      </div>
+      <div class="modal-body" style="padding:8px;">
+        <iframe id="roombookPdfFrame" data-src="assets/MM26WS_Groundwork_Roombook_clean.pdf#view=FitH" title="Kotagiri Roombook PDF" style="width:100%;height:78vh;border:1px solid var(--border);border-radius:6px;background:#ffffff;"></iframe>
+      </div>
+    </div>
   </div>
 
   <!-- Centered Project / Export Pop-up Modal -->

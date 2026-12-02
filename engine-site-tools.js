@@ -179,6 +179,8 @@
     } else if ((!raw || raw.shape !== 'poly') && pts.length === 4) {
       rotDeg = _normDeg180(Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180 / Math.PI);
     }
+    const retainingWalls = raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : false;
+    const defaultBatter = retainingWalls ? 0 : 2.4;
     return {
       id: (raw && raw.id) || ('pad-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
       name: (raw && raw.name) || 'Terrain Pad',
@@ -188,11 +190,11 @@
       mode,
       targetZ,
       deltaZ,
-      retainingWalls: raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : false,
+      retainingWalls,
       wallAlign: _cleanWallAlign(raw && raw.wallAlign),
       wallThickness: raw && Number.isFinite(Number(raw.wallThickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.wallThickness))) : 0.35,
       parapetHeight: (raw && raw.parapetHeight !== undefined && raw.parapetHeight !== '' && Number.isFinite(Number(raw.parapetHeight))) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
-      batterSlope: raw && Number.isFinite(Number(raw.batterSlope)) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : 0,
+      batterSlope: (raw && raw.batterSlope !== undefined && raw.batterSlope !== '' && Number.isFinite(Number(raw.batterSlope))) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : defaultBatter,
       planted: !!(raw && raw.planted),
       plantStyle: (raw && ['terrace', 'meadow', 'orchard'].includes(raw.plantStyle)) ? raw.plantStyle : 'terrace',
       groupId: (raw && raw.groupId) ? String(raw.groupId) : null
@@ -2269,6 +2271,29 @@
     return { baseZ: maxSup, minSupportZ: minSup, zEave, zPeak: zEave + rise, rise, obb };
   }
 
+  function getCanopyRiseAtWorld(canopy, wx, wy, preInfo = null) {
+    if (!canopy || canopy.roofType === 'flat') return 0;
+    const info = preInfo || computeCanopyElevation(canopy);
+    if (!info || info.rise <= 0.005) return 0;
+    const obb = info.obb;
+    const cRot = Math.cos(obb.rot || 0);
+    const sRot = Math.sin(obb.rot || 0);
+    const lu = (wx - obb.cx) * cRot + (wy - obb.cy) * sRot;
+    const lv = -(wx - obb.cx) * sRot + (wy - obb.cy) * cRot;
+    const dir = ((Math.round((Number(canopy.dirDeg) || 0) / 90) * 90) % 360 + 360) % 360;
+    const useU = (dir === 90 || dir === 270);
+    const coord = useU ? lu : lv;
+    const span = Math.max(0.5, useU ? obb.w : obb.d);
+    if (canopy.roofType === 'gable') {
+      return Math.max(0, (1 - Math.abs(coord) / (span * 0.5)) * info.rise);
+    }
+    // Skillion matches Building Mass roof slope-down direction convention:
+    // 0 -> drops toward +lv (Back); 180 -> drops toward -lv (Front);
+    // 90 -> drops toward +lu (Right); 270 -> drops toward -lu (Left)
+    const frac = Math.max(0, Math.min(1, (coord + span * 0.5) / span));
+    return (dir === 0 || dir === 90) ? (1 - frac) * info.rise : frac * info.rise;
+  }
+
   function sliceCanopyWithPlane(canopy, plane, projDepth = 18) {
     const sl = _slicePolySpansWithPlane(canopy && canopy.pts, plane, projDepth);
     if (!sl) return null;
@@ -2282,7 +2307,8 @@
       zEave: info.zEave,
       zPeak: info.zPeak,
       rise: info.rise,
-      obb: info.obb
+      obb: info.obb,
+      info
     };
   }
 
@@ -2321,6 +2347,7 @@
     sliceSlabWithPlane,
     normalizeCanopy,
     computeCanopyElevation,
+    getCanopyRiseAtWorld,
     sliceCanopyWithPlane
   };
 })();

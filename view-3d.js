@@ -834,7 +834,7 @@
         });
       }
 
-      if (cutouts.length === 0 && sharpPads.length === 0) {
+      if (cutouts.length === 0 && sharpPads.length === 0 && slopedPads.length === 0) {
         const adaptive = this._buildAdaptiveTerrainIndices(zArr, null);
         this.terrainMesh.geometry.setIndex(new THREE.Uint32BufferAttribute(adaptive, 1));
         this._terrainIndexFiltered = true;
@@ -917,6 +917,36 @@
                 cellMarked[row + ix] = 1;
                 break;
               }
+            }
+          }
+        }
+      }
+
+      // Also mark cells in sloped pad batter aprons for smooth 3x3 sub-grid grading
+      const slopedCellMarked = new Uint8Array(nCellsX * nCellsY);
+      for (const sm of slopedPads) {
+        if (!sm.pts || sm.pts.length < 3) continue;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of sm.pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const batter = Math.max(0.2, Number(sm.batterSlope) || 2.4);
+        const padMargin = batter + cs * 1.1;
+        const ix0 = Math.max(0, Math.floor((minX - padMargin - hf.minX) / cs));
+        const ix1 = Math.min(nCellsX - 1, Math.floor((maxX + padMargin - hf.minX) / cs));
+        const iy0 = Math.max(0, Math.floor((minY - padMargin - hf.minY) / cs));
+        const iy1 = Math.min(nCellsY - 1, Math.floor((maxY + padMargin - hf.minY) / cs));
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const cy = hf.minY + (iy + 0.5) * cs;
+          const row = iy * nCellsX;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const cx = hf.minX + (ix + 0.5) * cs;
+            if (eng.pointInPolygon(cx, cy, sm.pts) || eng.distPointToPolygonEdge(cx, cy, sm.pts) <= padMargin) {
+              cellMarked[row + ix] = 1;
+              slopedCellMarked[row + ix] = 1;
             }
           }
         }
@@ -1009,16 +1039,39 @@
       };
 
       const patchPos = [];
+      const patchNorm = [];
       const patchCol = [];
-      const pushTri = (ax, ay, az, bx, by, bz, cx3, cy3, cz3, darkFactor = 1.0) => {
-        const pushVert = (vx, wz, vy) => {
+      const smoothNormalAt = (px, py) => {
+        const h = 0.35;
+        const dzdx = (evalOutsideBaseZ(px + h, py) - evalOutsideBaseZ(px - h, py)) / (2 * h);
+        const dzdy = (evalOutsideBaseZ(px, py + h) - evalOutsideBaseZ(px, py - h)) / (2 * h);
+        const nx = -dzdx;
+        const ny = 1.0;
+        const nz = dzdy;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        return [nx / len, ny / len, nz / len];
+      };
+      const pushTri = (ax, ay, az, bx, by, bz, cx3, cy3, cz3, darkFactor = 1.0, na = null, nb = null, nc = null) => {
+        let fNx = 0, fNy = 1, fNz = 0;
+        if (!na || !nb || !nc) {
+          const ux = bx - ax, uy = by - ay, uz = -(bz - az);
+          const vx = cx3 - ax, vy = cy3 - ay, vz = -(cz3 - az);
+          fNx = uy * vz - uz * vy;
+          fNy = uz * vx - ux * vz;
+          fNz = ux * vy - uy * vx;
+          const fl = Math.hypot(fNx, fNy, fNz) || 1;
+          fNx /= fl; fNy /= fl; fNz /= fl;
+        }
+        const pushVert = (vx, wz, vy, nv) => {
           patchPos.push(vx, wz - this.zDatum, -vy);
+          if (nv) patchNorm.push(nv[0], nv[1], nv[2]);
+          else patchNorm.push(fNx, fNy, fNz);
           const t = Math.max(0, Math.min(1, (wz - zMin) / zSpan));
           patchCol.push((0.76 + t * 0.14) * darkFactor, (0.76 + t * 0.11) * darkFactor, (0.69 + t * 0.11) * darkFactor);
         };
-        pushVert(ax, ay, az);
-        pushVert(bx, by, bz);
-        pushVert(cx3, cy3, cz3);
+        pushVert(ax, ay, az, na);
+        pushVert(bx, by, bz, nb);
+        pushVert(cx3, cy3, cz3, nc);
       };
 
       for (let iy = 0; iy < nCellsY; iy++) {
@@ -1044,6 +1097,37 @@
               hitIndices.push(ci);
             }
           }
+
+          // Smooth 3x3 sub-grid for sloped batter-apron cells with no sharp pad/cutout clip
+          if (slopedCellMarked[cRow + ix] && hitPadIndices.length === 0 && hitIndices.length === 0) {
+            const sub = 3;
+            const step = cs / sub;
+            for (let sy = 0; sy < sub; sy++) {
+              const py0 = y0 + sy * step;
+              const py1 = py0 + step;
+              for (let sx = 0; sx < sub; sx++) {
+                const px0 = x0 + sx * step;
+                const px1 = px0 + step;
+                const z00 = evalOutsideBaseZ(px0, py0);
+                const z10 = evalOutsideBaseZ(px1, py0);
+                const z11 = evalOutsideBaseZ(px1, py1);
+                const z01 = evalOutsideBaseZ(px0, py1);
+                const n00 = smoothNormalAt(px0, py0);
+                const n10 = smoothNormalAt(px1, py0);
+                const n11 = smoothNormalAt(px1, py1);
+                const n01 = smoothNormalAt(px0, py1);
+                if (Math.abs(z10 - z01) < Math.abs(z00 - z11)) {
+                  pushTri(px0, z00, py0, px1, z10, py0, px0, z01, py1, 1.0, n00, n10, n01);
+                  pushTri(px1, z10, py0, px1, z11, py1, px0, z01, py1, 1.0, n10, n11, n01);
+                } else {
+                  pushTri(px0, z00, py0, px1, z10, py0, px1, z11, py1, 1.0, n00, n10, n11);
+                  pushTri(px0, z00, py0, px1, z11, py1, px0, z01, py1, 1.0, n00, n11, n01);
+                }
+              }
+            }
+            continue;
+          }
+
           let pieces = [{ poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], padIdx: -1, ciList: [] }];
           for (const pi of hitPadIndices) {
             const pad = sharpPads[pi];
@@ -1084,13 +1168,19 @@
               }
               return z;
             });
+            const nList = poly.map(([px, py]) => {
+              if (pc.ciList.length > 0) return null;
+              if (pc.padIdx >= 0 && sharpPads[pc.padIdx].mod.mode !== 'offset') return [0, 1, 0];
+              return smoothNormalAt(px, py);
+            });
             const shade = pc.ciList.length > 0 ? 0.88 : 1.0;
             for (let k = 1; k < poly.length - 1; k++) {
               pushTri(
                 poly[0][0], zList[0], poly[0][1],
                 poly[k][0], zList[k], poly[k][1],
                 poly[k + 1][0], zList[k + 1], poly[k + 1][1],
-                shade
+                shade,
+                nList[0], nList[k], nList[k + 1]
               );
             }
           }
@@ -1173,8 +1263,8 @@
       if (patchPos.length > 0) {
         const pGeom = new THREE.BufferGeometry();
         pGeom.setAttribute('position', new THREE.Float32BufferAttribute(patchPos, 3));
+        pGeom.setAttribute('normal', new THREE.Float32BufferAttribute(patchNorm, 3));
         pGeom.setAttribute('color', new THREE.Float32BufferAttribute(patchCol, 3));
-        pGeom.computeVertexNormals();
         const pMesh = new THREE.Mesh(pGeom, this.terrainMat);
         pMesh.receiveShadow = true;
         this.terrainCutPatchGroup.add(pMesh);
@@ -1297,13 +1387,9 @@
       if (imode === 'trackpad') return 'trackpad';
       if (imode === 'mouse') return 'mouse';
       const now = performance.now();
-      const activeTrackpad = this._wheelSession && this._wheelSession.mode === 'trackpad' && (now - this._wheelSession.lastTs) < 340;
       const absX = Math.abs(e.deltaX || 0);
-      const absY = Math.abs(e.deltaY || 0);
-      const isDiscreteMouse = e.deltaMode !== 0 || (
-        absX === 0 && absY >= 96 && (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0)
-      );
-      if (!activeTrackpad && isDiscreteMouse) {
+      // Mouse scroll wheel (vertical scroll with no horizontal deltaX) ALWAYS zooms in/out cleanly
+      if (e.deltaMode !== 0 || absX < 1.5) {
         this._wheelSession = { mode: 'mouse', lastTs: now };
         return 'mouse';
       }
@@ -1325,6 +1411,10 @@
         if (e.key === 'Alt') this._altHeld = false;
         if (e.code === 'Space') this._spaceHeld = false;
       });
+      window.addEventListener('blur', () => {
+        this._altHeld = false;
+        this._spaceHeld = false;
+      });
 
       this.transform.addEventListener('dragging-changed', (e) => {
         this.orbit.enabled = !e.value;
@@ -1333,7 +1423,8 @@
           this.api.pushUndo();
           let state = this.api.getState();
           const obj = this.transform.object;
-          const doAltCopy = !!(this._altHeld && obj && obj !== this.circEndProxy && this.api.duplicateForAltCopy);
+          // 3D Gumball always MOVES objects cleanly (never copies)
+          const doAltCopy = false;
 
           if (obj && obj !== this.circEndProxy && this._hasMixedSelection(state) && this.api.captureGroupTransformOrigin) {
             let groupOrigin = this.api.captureGroupTransformOrigin();
@@ -1851,7 +1942,7 @@
         this._needsRender = true;
       };
 
-      // Capture-phase Touchpad / Trackpad gesture handler with session lock
+      // Capture-phase Mouse Wheel + Touchpad gesture handler (reliable mouse zoom in Persp & Parallel)
       dom.addEventListener('wheel', (e) => {
         if (this.isTransforming || this._isoDrag) return;
         const state = this.api.getState();
@@ -1873,7 +1964,13 @@
             const pivot = (this._selectionPivot || this.orbit.target).clone();
             applyRigidOrbitDelta(pivot, -e.deltaX * 0.0055, -e.deltaY * 0.0055);
           }
+          return;
         }
+        // Physical mouse wheel zoom (works smoothly in both Perspective and Parallel projections!)
+        e.preventDefault();
+        e.stopPropagation();
+        const zoomStep = e.deltaY > 0 ? 1.12 : (1 / 1.12);
+        applyDollyZoom(zoomStep);
       }, { capture: true, passive: false });
 
       // Native 2-finger touchscreen support (pinch zoom + 2-finger orbit)
@@ -1938,8 +2035,9 @@
           !this.isTransforming &&
           !this._isoDrag &&
           !this.transform.axis &&
-          ((e.button === 0 && this._spaceHeld) || (e.button === 2 && e.shiftKey))
+          (e.button === 1 || (e.button === 0 && this._spaceHeld) || (e.button === 2 && e.shiftKey))
         ) {
+          e.preventDefault();
           e.stopPropagation();
           this._panDrag = { lastX: e.clientX, lastY: e.clientY };
           this.orbit.enabled = false;
@@ -1987,7 +2085,7 @@
         }
       }, { capture: true });
 
-      dom.addEventListener('pointermove', (e) => {
+      window.addEventListener('pointermove', (e) => {
         if (this._isoDrag) {
           e.stopPropagation();
           this._updateIsoHandleDrag(e);
@@ -2047,25 +2145,25 @@
         }
       }, { capture: true });
 
-      dom.addEventListener('pointerup', (e) => {
+      const endCustom3DDrag = (e) => {
         if (this._isoDrag) {
           this._isoDrag = null;
           this.orbit.enabled = true;
           this._clearSnapGuides();
           this.syncFromState();
-          e.stopPropagation();
+          if (e) e.stopPropagation();
           return;
         }
         if (this._panDrag) {
           this._panDrag = null;
           this.orbit.enabled = true;
-          e.stopPropagation();
+          if (e) e.stopPropagation();
           return;
         }
         if (this._rmbOrbit) {
           this._rmbOrbit = null;
           this.orbit.enabled = true;
-          e.stopPropagation();
+          if (e) e.stopPropagation();
           this._needsRender = true;
           return;
         }
@@ -2075,11 +2173,14 @@
         this.orbit.enabled = true;
         if (boxEl) boxEl.style.display = 'none';
         if (drag.moved) {
-          e.stopPropagation();
+          if (e) e.stopPropagation();
           this.pointerDownPos = null;
           this._apply3DBoxSelect(drag);
         }
-      }, { capture: true });
+      };
+      window.addEventListener('pointerup', endCustom3DDrag, { capture: true });
+      window.addEventListener('pointercancel', endCustom3DDrag, { capture: true });
+      window.addEventListener('blur', () => endCustom3DDrag(null));
 
       // Double-click in 3D -> enter Isolated Focused Edit mode (stretch, rotate, lift directly in 3D!)
       dom.addEventListener('dblclick', (e) => {
@@ -4496,19 +4597,9 @@
 
         const cRot = Math.cos(obb.rot || 0);
         const sRot = Math.sin(obb.rot || 0);
-        const riseAtWorld = (wx, wy) => {
-          if (cn.roofType === 'flat' || info.rise <= 0.01) return 0;
-          const lu = (wx - obb.cx) * cRot + (wy - obb.cy) * sRot;
-          const lv = -(wx - obb.cx) * sRot + (wy - obb.cy) * cRot;
-          const useU = (cn.dirDeg === 90 || cn.dirDeg === 270);
-          const coord = useU ? lu : lv;
-          const span = Math.max(0.5, useU ? obb.w : obb.d);
-          if (cn.roofType === 'gable') {
-            return Math.max(0, (1 - Math.abs(coord) / (span * 0.5)) * info.rise);
-          }
-          const frac = Math.max(0, Math.min(1, (coord + span * 0.5) / span));
-          return (cn.dirDeg === 180 || cn.dirDeg === 270) ? (1 - frac) * info.rise : frac * info.rise;
-        };
+        const riseAtWorld = (wx, wy) => (siteTools.getCanopyRiseAtWorld
+          ? siteTools.getCanopyRiseAtWorld(cn, wx, wy, info)
+          : 0);
 
         const roofMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(cn.color || '#9b8266'),
@@ -4554,43 +4645,59 @@
             this.canopyPickers.push(mesh);
           } catch (_) {}
         } else {
-          // Invisible raycast plane + solid louvre / pergola rafters that cast real sun shade shadows
+          // Solid louvre / pergola rafters & purlins aligned strictly to exact riseAtWorld endpoints (never inverted!)
           const slatSpacing = cn.style === 'pergola' ? 0.85 : 0.45;
           const slatWidth = cn.style === 'pergola' ? 0.14 : 0.22;
           const slatHeight = cn.style === 'pergola' ? 0.18 : 0.06;
-          const nSlats = Math.max(3, Math.min(40, Math.floor(obb.w / slatSpacing)));
+          const dir = ((Math.round((Number(cn.dirDeg) || 0) / 90) * 90) % 360 + 360) % 360;
+          const slopeAlongU = (dir === 90 || dir === 270);
+          const spanSlope = slopeAlongU ? obb.w : obb.d;
+          const spanCross = slopeAlongU ? obb.d : obb.w;
+          const nSlats = Math.max(3, Math.min(40, Math.floor(spanCross / slatSpacing)));
           const slatGrp = new THREE.Group();
-          slatGrp.rotation.y = obb.rot || 0;
+          const localToWorldPt = (lu, lv) => {
+            const wx = obb.cx + lu * cRot - lv * sRot;
+            const wy = obb.cy + lu * sRot + lv * cRot;
+            return new THREE.Vector3(wx - obb.cx, riseAtWorld(wx, wy), -(wy - obb.cy));
+          };
+          const addBeam = (pA, pB, bw, bh, mat, addPicker = false) => {
+            const len = pA.distanceTo(pB);
+            if (len < 0.05) return;
+            const g = new THREE.BoxGeometry(bw, bh, len);
+            const m = new THREE.Mesh(g, mat);
+            m.position.copy(pA).add(pB).multiplyScalar(0.5);
+            m.lookAt(pB);
+            m.castShadow = true;
+            m.receiveShadow = true;
+            m.userData = { itemKind: 'canopy', itemId: cn.id };
+            slatGrp.add(m);
+            if (addPicker) this.canopyPickers.push(m);
+          };
+
           for (let i = 0; i <= nSlats; i++) {
-            const lu = -obb.w * 0.5 + obb.w * (i / nSlats);
-            const wx0 = obb.cx + lu * cRot - (-obb.d * 0.5) * sRot;
-            const wy0 = obb.cy + lu * sRot + (-obb.d * 0.5) * cRot;
-            const wx1 = obb.cx + lu * cRot - (obb.d * 0.5) * sRot;
-            const wy1 = obb.cy + lu * sRot + (obb.d * 0.5) * cRot;
-            const r0 = riseAtWorld(wx0, wy0);
-            const r1 = riseAtWorld(wx1, wy1);
-            const slopeLen = Math.hypot(obb.d, r1 - r0);
-            const sGeom = new THREE.BoxGeometry(slatWidth, slatHeight, slopeLen);
-            const sMesh = new THREE.Mesh(sGeom, roofMat);
-            sMesh.position.set(lu, (r0 + r1) * 0.5, 0);
-            sMesh.rotation.x = -Math.atan2(r1 - r0, Math.max(0.2, obb.d));
-            if (cn.style === 'louvre') sMesh.rotation.z = 0.28;
-            sMesh.castShadow = true;
-            sMesh.receiveShadow = true;
-            sMesh.userData = { itemKind: 'canopy', itemId: cn.id };
-            slatGrp.add(sMesh);
-            if (i === 0 || i === nSlats || i === Math.floor(nSlats / 2)) this.canopyPickers.push(sMesh);
+            const crossPos = -spanCross * 0.5 + spanCross * (i / nSlats);
+            const isPick = (i === 0 || i === nSlats || i === Math.floor(nSlats / 2));
+            const ptAt = (slopePos) => slopeAlongU
+              ? localToWorldPt(slopePos, crossPos)
+              : localToWorldPt(crossPos, slopePos);
+            if (cn.roofType === 'gable') {
+              const pNeg = ptAt(-spanSlope * 0.5);
+              const pMid = ptAt(0);
+              const pPos = ptAt(spanSlope * 0.5);
+              addBeam(pNeg, pMid, slatWidth, slatHeight, roofMat, isPick);
+              addBeam(pMid, pPos, slatWidth, slatHeight, roofMat, isPick);
+            } else {
+              addBeam(ptAt(-spanSlope * 0.5), ptAt(spanSlope * 0.5), slatWidth, slatHeight, roofMat, isPick);
+            }
           }
-          // Cross purlins
-          const pGeom = new THREE.BoxGeometry(obb.w, 0.14, 0.14);
-          for (const lv of [-obb.d * 0.48, 0, obb.d * 0.48]) {
-            const wxM = obb.cx - lv * sRot, wyM = obb.cy + lv * cRot;
-            const pm = new THREE.Mesh(pGeom, frameMat);
-            pm.position.set(0, riseAtWorld(wxM, wyM) - 0.08, -lv);
-            pm.castShadow = true;
-            pm.userData = { itemKind: 'canopy', itemId: cn.id };
-            slatGrp.add(pm);
-            this.canopyPickers.push(pm);
+          // Cross purlins aligned cleanly under the sloped rafters
+          for (const f of [-0.48, 0, 0.48]) {
+            const sp = spanSlope * f;
+            const pA = slopeAlongU ? localToWorldPt(sp, -spanCross * 0.5) : localToWorldPt(-spanCross * 0.5, sp);
+            const pB = slopeAlongU ? localToWorldPt(sp, spanCross * 0.5) : localToWorldPt(spanCross * 0.5, sp);
+            pA.y -= 0.08;
+            pB.y -= 0.08;
+            addBeam(pA, pB, 0.14, 0.14, frameMat, true);
           }
           visualSub.add(slatGrp);
         }
