@@ -96,6 +96,11 @@
         slabs: true,
         canopies: true,
         cutFill: true,
+        sectionCutFill: true,
+        sectionCutFillStyle: 'both',      // 'both' | 'color' | 'hatch'
+        sectionCutFillBadges: true,
+        sectionOrigGround: true,
+        sectionEarthHatch: true,
         translucentTerrain: false,
         rectDims: true,
         annotations: true,
@@ -184,7 +189,12 @@
       roofOverhang: roof.overhang,
       foundationMode: v && v.foundationMode === 'posts' ? 'posts' : 'fill',
       postSpacing: v && Number.isFinite(Number(v.postSpacing)) ? Math.max(1.8, Math.min(8, Number(v.postSpacing))) : 3.5,
-      waterRoute: wr
+      waterRoute: wr,
+      splitRootId: v && v.splitRootId ? String(v.splitRootId) : null,
+      splitIndex: v && Number.isFinite(Number(v.splitIndex)) ? Number(v.splitIndex) : null,
+      baseRef: v && v.baseRef ? String(v.baseRef) : null,
+      baseName: v && v.baseName ? String(v.baseName) : null,
+      baseShort: v && v.baseShort ? String(v.baseShort) : null
     };
   }
 
@@ -229,6 +239,12 @@
   function normalizeState(s) {
     const def = createDefaultState();
     const layersMerged = { ...def.layers, ...(s.layers || {}) };
+    if (s && s.layers && s.layers.sectionCutFill === undefined && s.layers.cutFill === false) {
+      layersMerged.sectionCutFill = false;
+    }
+    if (!['both', 'color', 'hatch'].includes(layersMerged.sectionCutFillStyle)) {
+      layersMerged.sectionCutFillStyle = 'both';
+    }
     const rawOp = s && Number.isFinite(Number(s.objectOpacity))
       ? Math.max(0.15, Math.min(1, Number(s.objectOpacity)))
       : (layersMerged.transparentBubbles === false ? 1.0 : def.objectOpacity);
@@ -686,7 +702,95 @@
     };
   }
 
+  function getSplitFamily(volOrRootId) {
+    if (!volOrRootId) return [];
+    let rootId = null;
+    if (typeof volOrRootId === 'string') {
+      const v = getVolume(volOrRootId);
+      rootId = v ? (v.splitRootId || v.id) : volOrRootId;
+    } else {
+      rootId = volOrRootId.splitRootId || volOrRootId.id;
+    }
+    if (!rootId) return [];
+    return state.volumes
+      .filter(v => v.id === rootId || v.splitRootId === rootId)
+      .sort((a, b) => (a.splitIndex || 0) - (b.splitIndex || 0));
+  }
+
+  function createTerraceForD1(x, y, rot = 0.35, area = 200) {
+    const aspect = 2.0;
+    const w = Math.sqrt(Math.max(10, area) * aspect);
+    const d = Math.max(10, area) / w;
+    const hw = w * 0.5, hd = d * 0.5;
+    const c = Math.cos(rot), s = Math.sin(rot);
+    const pts = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([lx, ly]) => ({
+      x: Math.round((x + lx * c - ly * s) * 100) / 100,
+      y: Math.round((y + lx * s + ly * c) * 100) / 100
+    }));
+    return siteTools.normalizeTerrainMod({
+      name: 'D1 Vegetable terraces',
+      shape: 'rect',
+      pts,
+      rotDeg: Math.round((rot * 180 / Math.PI) * 10) / 10,
+      mode: 'terrace',
+      programRef: 'D1',
+      terraceMode: 'auto-riser',
+      maxRiserH: 0.85,
+      stepDir: 'auto',
+      riserStyle: 'vegetated',
+      zOffset: 0,
+      planted: true,
+      plantStyle: 'terrace',
+      retainingWalls: false,
+      batterSlope: 1.8
+    });
+  }
+
   function placeSpaceAt(spaceId, x, y) {
+    if (spaceId === 'D1') {
+      const existingD1 = (state.terrainMods || []).filter(m => m.programRef === 'D1');
+      if (existingD1.length > 0) {
+        if (existingD1.length === 1) {
+          pushUndo();
+          const cur = existingD1[0];
+          const st1 = siteTools.getPolygonStats(cur.pts);
+          const dx = x - st1.cx, dy = y - st1.cy;
+          cur.pts = cur.pts.map(p => ({ x: p.x + dx, y: p.y + dy }));
+          state.terrainMods[state.terrainMods.findIndex(m => m.id === cur.id)] = siteTools.normalizeTerrainMod(cur);
+          state.selectedIds = [];
+          state.selectedItem = { kind: 'terrain', id: cur.id };
+          state.multiSelected = { ...emptyMultiSelected(), terrain: [cur.id] };
+          refreshAll({ forceSidebar: true });
+        } else {
+          state.selectedIds = [];
+          state.selectedItem = { kind: 'terrain', id: existingD1[0].id };
+          state.multiSelected = { ...emptyMultiSelected(), terrain: existingD1.map(m => m.id) };
+          refreshAll({ forceSidebar: true });
+          toast(`D1 Terraces placed as ${existingD1.length} stepped pockets`);
+        }
+        return;
+      }
+      pushUndo();
+      const rot = -((state.planRotationDeg || 0) * Math.PI) / 180;
+      const tMod = createTerraceForD1(x, y, rot, 200);
+      state.terrainMods.push(tMod);
+      state.selectedIds = [];
+      state.selectedItem = { kind: 'terrain', id: tMod.id };
+      state.multiSelected = { ...emptyMultiSelected(), terrain: [tMod.id] };
+      state.sidebarTab = 'selected';
+      refreshAll({ forceSidebar: true });
+      toast('Placed D1 Vegetable terraces (200 m² stepped contour benches)');
+      return;
+    }
+    const family = state.volumes.filter(v => v.id === spaceId || v.splitRootId === spaceId);
+    if (family.length > 1 || (family.length === 1 && family[0].splitRootId)) {
+      state.selectedIds = family.map(v => v.id);
+      state.selectedItem = null;
+      state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
+      refreshAll({ forceSidebar: true });
+      toast(`${family[0].baseShort || family[0].short} is placed as ${family.length} split parts — drag parts or Merge in Inspector`);
+      return;
+    }
     const existing = getVolume(spaceId);
     if (existing) {
       pushUndo();
@@ -709,6 +813,33 @@
   }
 
   function smartPlaceFromDock(spaceId) {
+    if (spaceId === 'D1') {
+      const existingD1 = (state.terrainMods || []).filter(m => m.programRef === 'D1');
+      if (existingD1.length > 0) {
+        state.selectedIds = [];
+        state.selectedItem = { kind: 'terrain', id: existingD1[0].id };
+        state.multiSelected = { ...emptyMultiSelected(), terrain: existingD1.map(m => m.id) };
+        state.sidebarTab = 'selected';
+        refreshAll({ forceSidebar: true });
+        const st1 = siteTools.getPolygonStats(existingD1[0].pts);
+        if (planView && typeof planView.focusPoint === 'function') planView.focusPoint(st1.cx, st1.cy);
+        toast(existingD1.length > 1 ? `Selected ${existingD1.length} D1 Stepped Terraces` : 'Selected D1 Vegetable terraces');
+        return;
+      }
+      placeSpaceAt('D1', 27, 8);
+      return;
+    }
+    const family = state.volumes.filter(v => v.id === spaceId || v.splitRootId === spaceId);
+    if (family.length > 1 || (family.length === 1 && family[0].splitRootId)) {
+      state.selectedIds = family.map(v => v.id);
+      state.selectedItem = null;
+      state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
+      refreshAll({ forceSidebar: true });
+      if (planView && typeof planView.focusPoint === 'function') planView.focusPoint(family[0].x, family[0].y);
+      if (view3D && typeof view3D.focusVolume === 'function') view3D.focusVolume(family[0]);
+      toast(`Selected ${family.length} split parts of ${family[0].baseShort || family[0].short}`);
+      return;
+    }
     const existing = getVolume(spaceId);
     if (existing) {
       selectVolume(existing.id, true);
@@ -725,8 +856,17 @@
 
   function syncCustomTemplateFromVolume(vol) {
     if (!vol || !vol.isCustom) return;
-    const tpl = state.customSpaces.find(s => s.id === vol.id);
+    const tplId = vol.splitRootId || vol.id;
+    const tpl = state.customSpaces.find(s => s.id === tplId);
     if (!tpl) return;
+    if (vol.splitRootId) {
+      const fam = getSplitFamily(tplId);
+      if (fam.length) {
+        tpl.area = Math.round(fam.reduce((s, p) => s + (Number(p.area) || 0), 0) * 10) / 10;
+      }
+      tpl.customColor = vol.customColor;
+      return;
+    }
     tpl.name = vol.name;
     tpl.short = vol.short;
     tpl.ref = vol.ref;
@@ -800,11 +940,302 @@
 
   function deleteCustomSpace(id) {
     pushUndo();
+    const targetVol = getVolume(id);
+    const tplId = targetVol ? (targetVol.splitRootId || targetVol.id) : id;
     state.volumes = state.volumes.filter(v => v.id !== id);
-    state.customSpaces = state.customSpaces.filter(s => s.id !== id);
+    const remaining = state.volumes.some(v => v.id === tplId || v.splitRootId === tplId);
+    if (!remaining) {
+      state.customSpaces = state.customSpaces.filter(s => s.id !== tplId);
+    }
     state.selectedIds = state.selectedIds.filter(x => x !== id);
     refreshAll({ forceSidebar: true });
-    toast('Deleted custom mass');
+    toast(remaining ? 'Deleted split custom mass part' : 'Deleted custom mass');
+  }
+
+  function splitVolume(volId, partsSpec, opts = {}) {
+    const vol = getVolume(volId);
+    if (!vol || !Array.isArray(partsSpec) || partsSpec.length < 2 || partsSpec.length > 10) return null;
+    const cleanParts = partsSpec.map(p => ({
+      area: Math.max(1, Math.round((parseFloat(p && p.area) || 1) * 10) / 10),
+      label: String((p && p.label) || '').trim()
+    }));
+
+    pushUndo();
+
+    const rootId = vol.splitRootId || vol.id;
+    const baseRef = vol.baseRef || String(vol.ref || vol.id).split('.')[0];
+    const baseName = vol.baseName || vol.name || baseRef;
+    const baseShort = vol.baseShort || vol.short || baseRef;
+
+    const usedIndices = new Set();
+    const existingIds = new Set(state.volumes.map(v => v.id));
+    existingIds.delete(vol.id);
+
+    for (const v of state.volumes) {
+      if (v.id !== vol.id && v.splitRootId === rootId) {
+        if (Number.isFinite(Number(v.splitIndex))) usedIndices.add(Number(v.splitIndex));
+      }
+    }
+    const nextFreeIdx = () => {
+      let idx = 1;
+      while (usedIndices.has(idx)) idx++;
+      usedIndices.add(idx);
+      return idx;
+    };
+
+    const partIndices = [];
+    if (vol.splitRootId && Number.isFinite(Number(vol.splitIndex)) && !usedIndices.has(Number(vol.splitIndex))) {
+      usedIndices.add(Number(vol.splitIndex));
+      partIndices.push(Number(vol.splitIndex));
+    } else {
+      partIndices.push(nextFreeIdx());
+    }
+    for (let i = 1; i < cleanParts.length; i++) {
+      partIndices.push(nextFreeIdx());
+    }
+
+    const floors = Math.max(1, vol.floors || 1);
+    const oldGZ = eng.getGroundZ(vol.x, vol.y);
+    const rot = vol.rot || 0;
+    const cos = Math.cos(rot), sin = Math.sin(rot);
+    const gap = Number.isFinite(Number(opts.gap)) ? Number(opts.gap) : 1.2;
+
+    let dir = ['auto', 'w', 'd', 'compact'].includes(opts.dir) ? opts.dir : 'auto';
+    const fpAreas = cleanParts.map(p => p.area / floors);
+    if (dir === 'auto') {
+      const pref = vol.w >= vol.d ? 'w' : 'd';
+      const fitsPref = cleanParts.length <= 3 && fpAreas.every(fp => {
+        const w = pref === 'w' ? fp / Math.max(0.5, vol.d) : vol.w;
+        const d = pref === 'w' ? vol.d : fp / Math.max(0.5, vol.w);
+        return Math.min(w, d) >= 1.8 && (Math.max(w, d) / Math.max(0.1, Math.min(w, d))) <= 4.5;
+      });
+      dir = fitsPref ? pref : 'compact';
+    }
+
+    const pieceDims = [];
+    if (dir === 'w') {
+      for (const fp of fpAreas) {
+        const d = Math.max(0.8, vol.d);
+        const w = Math.max(0.8, fp / d);
+        pieceDims.push({ w, d });
+      }
+    } else if (dir === 'd') {
+      for (const fp of fpAreas) {
+        const w = Math.max(0.8, vol.w);
+        const d = Math.max(0.8, fp / w);
+        pieceDims.push({ w, d });
+      }
+    } else {
+      const asp = Math.max(0.75, Math.min(1.55, vol.w / Math.max(0.5, vol.d)));
+      for (const fp of fpAreas) {
+        const w = Math.max(0.8, Math.sqrt(fp * asp));
+        const d = Math.max(0.8, fp / w);
+        pieceDims.push({ w, d });
+      }
+    }
+
+    const localOffsets = [];
+    if (dir === 'w') {
+      const totalSpan = pieceDims.reduce((s, p) => s + p.w, 0) + gap * (pieceDims.length - 1);
+      let cursor = -totalSpan * 0.5;
+      for (const p of pieceDims) {
+        localOffsets.push({ du: cursor + p.w * 0.5, dv: 0 });
+        cursor += p.w + gap;
+      }
+    } else if (dir === 'd') {
+      const totalSpan = pieceDims.reduce((s, p) => s + p.d, 0) + gap * (pieceDims.length - 1);
+      let cursor = -totalSpan * 0.5;
+      for (const p of pieceDims) {
+        localOffsets.push({ du: 0, dv: cursor + p.d * 0.5 });
+        cursor += p.d + gap;
+      }
+    } else {
+      const cols = Math.min(3, Math.max(2, Math.ceil(Math.sqrt(pieceDims.length))));
+      const rows = Math.ceil(pieceDims.length / cols);
+      const colWidths = Array(cols).fill(0);
+      const rowDepths = Array(rows).fill(0);
+      pieceDims.forEach((p, idx) => {
+        const r = Math.floor(idx / cols);
+        const c = idx % cols;
+        if (p.w > colWidths[c]) colWidths[c] = p.w;
+        if (p.d > rowDepths[r]) rowDepths[r] = p.d;
+      });
+      const totalW = colWidths.reduce((s, v) => s + v, 0) + gap * (cols - 1);
+      const totalD = rowDepths.reduce((s, v) => s + v, 0) + gap * (rows - 1);
+      const colCenters = [];
+      let cx = -totalW * 0.5;
+      for (let c = 0; c < cols; c++) {
+        colCenters.push(cx + colWidths[c] * 0.5);
+        cx += colWidths[c] + gap;
+      }
+      const rowCenters = [];
+      let cy = totalD * 0.5;
+      for (let r = 0; r < rows; r++) {
+        rowCenters.push(cy - rowDepths[r] * 0.5);
+        cy -= rowDepths[r] + gap;
+      }
+      pieceDims.forEach((_, idx) => {
+        const r = Math.floor(idx / cols);
+        const c = idx % cols;
+        localOffsets.push({ du: colCenters[c], dv: rowCenters[r] });
+      });
+    }
+
+    const created = [];
+    for (let i = 0; i < cleanParts.length; i++) {
+      const idxNum = partIndices[i];
+      let newId = `${rootId}__p${idxNum}`;
+      while (existingIds.has(newId)) {
+        newId = `${rootId}__p${idxNum}_${Math.random().toString(36).slice(2, 5)}`;
+      }
+      existingIds.add(newId);
+
+      const { du, dv } = localOffsets[i];
+      const nx = Math.round((vol.x + du * cos - dv * sin) * 100) / 100;
+      const ny = Math.round((vol.y + du * sin + dv * cos) * 100) / 100;
+      const newGZ = eng.getGroundZ(nx, ny);
+      const nz = Math.round((vol.zBase + (newGZ - oldGZ)) * 100) / 100;
+
+      const lbl = cleanParts[i].label;
+      const partShort = lbl || `${baseShort} ${idxNum}`;
+      const partName = lbl || `${baseName} (${idxNum})`;
+
+      const nv = normalizeVolume({
+        ...vol,
+        id: newId,
+        ref: `${baseRef}.${idxNum}`,
+        name: partName,
+        short: partShort,
+        area: cleanParts[i].area,
+        w: Math.round(pieceDims[i].w * 100) / 100,
+        d: Math.round(pieceDims[i].d * 100) / 100,
+        x: nx,
+        y: ny,
+        zBase: nz,
+        groupId: null,
+        zOrder: state.nextZOrder++,
+        splitRootId: rootId,
+        splitIndex: idxNum,
+        baseRef,
+        baseName,
+        baseShort,
+        keywords: (vol.keywords || []).slice(),
+        links: (vol.links || []).slice(),
+        separations: (vol.separations || []).slice()
+      });
+      created.push(nv);
+    }
+
+    const volPos = state.volumes.findIndex(v => v.id === vol.id);
+    if (volPos >= 0) {
+      state.volumes.splice(volPos, 1, ...created);
+    } else {
+      state.volumes.push(...created);
+    }
+
+    state.selectedIds = [created[0].id];
+    state.selectedItem = null;
+    state.multiSelected = { ...emptyMultiSelected(), volumes: [created[0].id] };
+    refreshAll({ silentUndo: true, forceSidebar: true });
+
+    const summary = created.map(p => `${p.ref} ${p.area.toFixed(0)}m²`).join(' + ');
+    toast(`Split ${baseRef} ${baseShort} → ${summary}`);
+    return created;
+  }
+
+  function mergeSplitVolumes(idsOrRootId) {
+    let targets = [];
+    let rootId = null;
+    if (typeof idsOrRootId === 'string') {
+      rootId = idsOrRootId;
+      targets = state.volumes.filter(v => v.splitRootId === rootId || v.id === rootId);
+    } else if (Array.isArray(idsOrRootId)) {
+      const raw = idsOrRootId.map(getVolume).filter(Boolean);
+      const counts = new Map();
+      for (const v of raw) {
+        if (!v.splitRootId) continue;
+        counts.set(v.splitRootId, (counts.get(v.splitRootId) || 0) + 1);
+      }
+      for (const [rid, cnt] of counts.entries()) {
+        if (cnt >= 2) { rootId = rid; break; }
+      }
+      if (rootId) targets = raw.filter(v => v.splitRootId === rootId);
+    }
+    if (!rootId || targets.length < 2) return null;
+
+    targets.sort((a, b) => (a.splitIndex || 0) - (b.splitIndex || 0));
+    pushUndo();
+
+    const primary = targets[0];
+    const dropIds = new Set(targets.map(v => v.id));
+    const remainingSiblings = state.volumes.filter(v => !dropIds.has(v.id) && (v.splitRootId === rootId || v.id === rootId));
+
+    const sumArea = Math.max(1, Math.round(targets.reduce((s, v) => s + (Number(v.area) || 0), 0) * 10) / 10);
+    const floors = Math.max(1, primary.floors || 1);
+    const fpArea = sumArea / floors;
+    const aspect = primary.d > 0.01 ? Math.max(0.4, Math.min(2.8, primary.w / primary.d)) : 1.4;
+    const nw = Math.round(Math.sqrt(fpArea * aspect) * 100) / 100;
+    const nd = Math.round((fpArea / nw) * 100) / 100;
+
+    const baseRef = primary.baseRef || String(primary.ref || rootId).split('.')[0];
+    const baseName = primary.baseName || primary.name;
+    const baseShort = primary.baseShort || primary.short;
+
+    let merged;
+    if (remainingSiblings.length === 0 && !state.volumes.some(v => !dropIds.has(v.id) && v.id === rootId)) {
+      merged = normalizeVolume({
+        ...primary,
+        id: rootId,
+        ref: baseRef,
+        name: baseName,
+        short: baseShort,
+        area: sumArea,
+        w: nw,
+        d: nd,
+        groupId: null,
+        zOrder: state.nextZOrder++,
+        splitRootId: null,
+        splitIndex: null,
+        baseRef: null,
+        baseName: null,
+        baseShort: null,
+        keywords: (primary.keywords || []).slice(),
+        links: (primary.links || []).slice(),
+        separations: (primary.separations || []).slice()
+      });
+    } else {
+      merged = normalizeVolume({
+        ...primary,
+        area: sumArea,
+        w: nw,
+        d: nd,
+        groupId: null,
+        zOrder: state.nextZOrder++,
+        keywords: (primary.keywords || []).slice(),
+        links: (primary.links || []).slice(),
+        separations: (primary.separations || []).slice()
+      });
+    }
+
+    const firstPos = state.volumes.findIndex(v => v.id === primary.id);
+    const nextVols = [];
+    let inserted = false;
+    state.volumes.forEach((v, i) => {
+      if (i === firstPos) {
+        nextVols.push(merged);
+        inserted = true;
+      }
+      if (!dropIds.has(v.id)) nextVols.push(v);
+    });
+    if (!inserted) nextVols.push(merged);
+    state.volumes = nextVols;
+
+    state.selectedIds = [merged.id];
+    state.selectedItem = null;
+    state.multiSelected = { ...emptyMultiSelected(), volumes: [merged.id] };
+    refreshAll({ silentUndo: true, forceSidebar: true });
+    toast(`Merged ${targets.length} parts → ${merged.ref} (${sumArea.toFixed(0)} m²)`);
+    return merged;
   }
 
   // Rhino-style Alt+Drag copy: clones predefined catalog masses as editable Custom Masses + duplicates pads/slabs/canopies/stairs/ramps/trees/groups
@@ -856,6 +1287,11 @@
       isCustom: true,
       groupId: groupIdOverride !== undefined ? groupIdOverride : null,
       zOrder: state.nextZOrder++,
+      splitRootId: null,
+      splitIndex: null,
+      baseRef: null,
+      baseName: null,
+      baseShort: null,
       keywords: (srcVol.keywords || []).slice(),
       links: (srcVol.links || []).slice(),
       separations: (srcVol.separations || []).slice()
@@ -1280,6 +1716,7 @@
           mode: m.mode,
           targetZ: m.targetZ,
           deltaZ: m.deltaZ || 0,
+          zOffset: m.zOffset || 0,
           origCx: st.cx,
           origCy: st.cy,
           origAvgOrigZ: st.avgOrigZ
@@ -1365,7 +1802,11 @@
       if (idx < 0) continue;
       const newPts = om.pts.map(pt => rotateIndividual ? rotPtAround(pt.x, pt.y, om.origCx, om.origCy) : rotPt(pt.x, pt.y));
       const patch = { pts: newPts, rotDeg: om.rotDeg + dDeg };
-      if (om.mode !== 'offset') {
+      if (om.mode === 'terrace') {
+        if (Math.abs(extraDz || 0) > 1e-4) {
+          patch.zOffset = Math.round(((om.zOffset || 0) + extraDz) * 100) / 100;
+        }
+      } else if (om.mode !== 'offset') {
         patch.targetZ = Math.round((om.targetZ + dzTotal) * 100) / 100;
       } else if (Math.abs(extraDz || 0) > 1e-4) {
         patch.deltaZ = Math.round((om.deltaZ + extraDz) * 100) / 100;
@@ -1839,9 +2280,11 @@
 
   function addTerrainMod(raw) {
     pushUndo();
+    const isTerr = raw && raw.mode === 'terrace';
+    const defIdx = state.terrainMods.filter(m => isTerr ? m.mode === 'terrace' : m.mode !== 'terrace').length + 1;
     const mod = siteTools.normalizeTerrainMod({
       ...raw,
-      name: raw && raw.name ? raw.name : `Pad ${state.terrainMods.length + 1}`
+      name: raw && raw.name ? raw.name : (isTerr ? `Stepped Terrace ${defIdx}` : `Pad ${defIdx}`)
     });
     state.terrainMods.push(mod);
     state.selectedIds = [];
@@ -2571,7 +3014,7 @@
   }
 
   function closeAllViewsPopovers() {
-    for (const id of ['planViewsPopover', 'view3dViewsPopover', 'secViewsPopover']) {
+    for (const id of ['planViewsPopover', 'view3dViewsPopover', 'secViewsPopover', 'secCutFillPopover']) {
       const el = document.getElementById(id);
       if (el) el.style.display = 'none';
     }
@@ -2688,6 +3131,136 @@
     }
   }
 
+  function renderSecCutFillPopover() {
+    const pop = document.getElementById('secCutFillPopover');
+    if (!pop) return;
+    const showCF = state.layers.sectionCutFill !== false;
+    const style = state.layers.sectionCutFillStyle || 'both';
+    const showBadges = state.layers.sectionCutFillBadges !== false;
+    const showOrigGround = state.layers.sectionOrigGround !== false;
+    const showEarthHatch = state.layers.sectionEarthHatch !== false;
+    const isSimple = !showCF && !showEarthHatch;
+    const isFull = showCF && style === 'both' && showBadges && showOrigGround && showEarthHatch;
+
+    pop.innerHTML = `
+      <div class="row-between">
+        <strong style="font-size:10.5px;">Section Display</strong>
+        <button type="button" class="btn subtle" data-close-sec-cf="1" style="padding:1px 5px;">×</button>
+      </div>
+      <div class="segmented" style="display:flex;">
+        <button type="button" class="seg-btn ${isSimple ? 'active' : ''}" id="btnSecPresetSimple" style="flex:1;font-size:10px;">Simple View</button>
+        <button type="button" class="seg-btn ${isFull ? 'active' : ''}" id="btnSecPresetFull" style="flex:1;font-size:10px;">Full Cut/Fill</button>
+      </div>
+      <label class="kw-check-row" style="padding:2px 0;">
+        <span class="kw-check-left"><input type="checkbox" id="chkSecCutFill" ${showCF ? 'checked' : ''} /><span>Show Cut &amp; Fill</span></span>
+      </label>
+      <div class="field" style="${showCF ? '' : 'opacity:0.55;'}">
+        <label style="font-size:10px;">Representation Style</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${style === 'both' ? 'active' : ''}" data-sec-cf-style="both" style="flex:1;font-size:9.5px;padding:3px 4px;">Color + Hatch</button>
+          <button type="button" class="seg-btn ${style === 'color' ? 'active' : ''}" data-sec-cf-style="color" style="flex:1;font-size:9.5px;padding:3px 4px;">Color Only</button>
+          <button type="button" class="seg-btn ${style === 'hatch' ? 'active' : ''}" data-sec-cf-style="hatch" style="flex:1;font-size:9.5px;padding:3px 4px;">Hatch Only</button>
+        </div>
+      </div>
+      <label class="kw-check-row" style="padding:2px 0;${showCF ? '' : 'opacity:0.55;'}">
+        <span class="kw-check-left"><input type="checkbox" id="chkSecCfBadges" ${showBadges ? 'checked' : ''} /><span>Cut / Fill m³ Badges &amp; Tally</span></span>
+      </label>
+      <label class="kw-check-row" style="padding:2px 0;${showCF ? '' : 'opacity:0.55;'}">
+        <span class="kw-check-left"><input type="checkbox" id="chkSecOrigGround" ${showOrigGround ? 'checked' : ''} /><span>Dashed Original Ground Line</span></span>
+      </label>
+      <label class="kw-check-row" style="padding:2px 0;">
+        <span class="kw-check-left"><input type="checkbox" id="chkSecEarthHatch" ${showEarthHatch ? 'checked' : ''} /><span>Earth Poché Hatch</span></span>
+      </label>
+      <div class="row-between" style="padding-top:4px;border-top:1px solid var(--border);font-size:10.5px;">
+        <span style="color:var(--ink-muted);">Cut / Fill Colors</span>
+        <div style="display:inline-flex;align-items:center;gap:6px;">
+          <label style="display:inline-flex;align-items:center;gap:3px;font-size:10px;color:var(--ink-muted);">Cut<input type="color" id="inSecCutColor" class="layer-color-swatch" value="${getLayerColor('cut')}" title="Cut Soil Color" /></label>
+          <label style="display:inline-flex;align-items:center;gap:3px;font-size:10px;color:var(--ink-muted);">Fill<input type="color" id="inSecFillColor" class="layer-color-swatch" value="${getLayerColor('fill')}" title="Fill Soil Color" /></label>
+        </div>
+      </div>
+    `;
+
+    pop.querySelector('[data-close-sec-cf]').addEventListener('click', () => { pop.style.display = 'none'; });
+    pop.querySelector('#btnSecPresetSimple').addEventListener('click', () => {
+      state.layers.sectionCutFill = false;
+      state.layers.sectionEarthHatch = false;
+      refreshAll();
+      renderSecCutFillPopover();
+      toast('Section: Simple Architectural View');
+    });
+    pop.querySelector('#btnSecPresetFull').addEventListener('click', () => {
+      state.layers.sectionCutFill = true;
+      state.layers.sectionCutFillStyle = 'both';
+      state.layers.sectionCutFillBadges = true;
+      state.layers.sectionOrigGround = true;
+      state.layers.sectionEarthHatch = true;
+      refreshAll();
+      renderSecCutFillPopover();
+      toast('Section: Full Cut/Fill View');
+    });
+    pop.querySelector('#chkSecCutFill').addEventListener('change', (e) => {
+      state.layers.sectionCutFill = e.target.checked;
+      refreshAll();
+      renderSecCutFillPopover();
+    });
+    pop.querySelectorAll('[data-sec-cf-style]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.layers.sectionCutFillStyle = btn.dataset.secCfStyle;
+        state.layers.sectionCutFill = true;
+        refreshAll();
+        renderSecCutFillPopover();
+      });
+    });
+    pop.querySelector('#chkSecCfBadges').addEventListener('change', (e) => {
+      state.layers.sectionCutFillBadges = e.target.checked;
+      refreshAll();
+      renderSecCutFillPopover();
+    });
+    pop.querySelector('#chkSecOrigGround').addEventListener('change', (e) => {
+      state.layers.sectionOrigGround = e.target.checked;
+      refreshAll();
+      renderSecCutFillPopover();
+    });
+    pop.querySelector('#chkSecEarthHatch').addEventListener('change', (e) => {
+      state.layers.sectionEarthHatch = e.target.checked;
+      refreshAll();
+      renderSecCutFillPopover();
+    });
+    const inCut = pop.querySelector('#inSecCutColor');
+    const inFill = pop.querySelector('#inSecFillColor');
+    if (inCut) {
+      inCut.addEventListener('input', () => {
+        state.layerColors.cut = inCut.value;
+        refreshAll({ silentUndo: true });
+      });
+      inCut.addEventListener('change', () => {
+        state.layerColors.cut = inCut.value;
+        refreshAll({ forceSidebar: true });
+      });
+    }
+    if (inFill) {
+      inFill.addEventListener('input', () => {
+        state.layerColors.fill = inFill.value;
+        refreshAll({ silentUndo: true });
+      });
+      inFill.addEventListener('change', () => {
+        state.layerColors.fill = inFill.value;
+        refreshAll({ forceSidebar: true });
+      });
+    }
+  }
+
+  function toggleSecCutFillPopover() {
+    const pop = document.getElementById('secCutFillPopover');
+    if (!pop) return;
+    const opening = pop.style.display === 'none' || !pop.style.display;
+    closeAllViewsPopovers();
+    if (opening) {
+      renderSecCutFillPopover();
+      pop.style.display = 'flex';
+    }
+  }
+
   function generateWaterChain() {
     pushUndo();
     const res = siteTools.generateSuggestedWaterChain(state);
@@ -2751,6 +3324,8 @@
     state.layers.annotations = true;
     const item = {
       id: 'ann-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+      front: ann.front !== false,
+      zOrder: Number.isFinite(Number(ann.zOrder)) ? Number(ann.zOrder) : (state.nextZOrder++),
       ...ann
     };
     state.annotations.push(item);
@@ -2758,6 +3333,40 @@
     state.selectedItem = { kind: item.type, id: item.id };
     refreshAll({ forceSidebar: true });
     return item;
+  }
+
+  function bringAnnotationFront(id) {
+    const list = state.annotations || [];
+    const idx = list.findIndex(a => a.id === id);
+    if (idx < 0) return false;
+    pushUndo();
+    const maxZ = list.reduce((m, a) => Math.max(m, Number(a.zOrder) || 0), 0);
+    const [ann] = list.splice(idx, 1);
+    ann.front = true;
+    ann.zOrder = maxZ + 1;
+    list.push(ann);
+    state.selectedIds = [];
+    state.selectedItem = { kind: ann.type, id: ann.id };
+    refreshAll({ forceSidebar: true });
+    toast(ann.type === 'text' ? 'Brought text to front' : 'Brought path to front');
+    return true;
+  }
+
+  function sendAnnotationBack(id) {
+    const list = state.annotations || [];
+    const idx = list.findIndex(a => a.id === id);
+    if (idx < 0) return false;
+    pushUndo();
+    const minZ = list.reduce((m, a) => Math.min(m, Number(a.zOrder) || 0), 0);
+    const [ann] = list.splice(idx, 1);
+    ann.front = false;
+    ann.zOrder = minZ - 1;
+    list.unshift(ann);
+    state.selectedIds = [];
+    state.selectedItem = { kind: ann.type, id: ann.id };
+    refreshAll({ forceSidebar: true });
+    toast(ann.type === 'text' ? 'Sent text to back' : 'Sent path to back');
+    return true;
   }
 
   function updateAnnotation(id, patch, opts = {}) {
@@ -2885,7 +3494,6 @@
       { id: 'C1',   x: -7,  y: 14, rot: 0.15 },
       { id: 'C2',   x: -16, y: 23, rot: 0.15 },
 
-      { id: 'D1',   x: 27,  y: 8,  rot: 0.35 },
       { id: 'D7',   x: 12,  y: 0,  rot: 0.35 },
       { id: 'D6',   x: 34,  y: -14, rot: 0.35 },
       { id: 'D5-1', x: 39,  y: -5, rot: 0.35 },
@@ -2902,6 +3510,8 @@
       if (p.id === 'B2') { v.floorHeight = 4.5; }
       state.volumes.push(v);
     }
+    state.terrainMods = (state.terrainMods || []).filter(m => m.programRef !== 'D1');
+    state.terrainMods.push(createTerraceForD1(27, 8, 0.35, 200));
     state.selectedIds = ['B2'];
     refreshAll();
     planView.fitSite();
@@ -2972,7 +3582,10 @@
     addAnnotation,
     updateAnnotation,
     deleteAnnotation,
+    bringAnnotationFront,
+    sendAnnotationBack,
     addTerrainMod,
+    createTerraceForD1,
     updateTerrainMod,
     deleteTerrainMod,
     addCirculation,
@@ -2998,6 +3611,7 @@
     getSunAnalysis,
     setRenderMode,
     triggerManualSync,
+    refreshAll,
     setTool,
     duplicateForAltCopy,
     addRefImage,
@@ -3152,6 +3766,7 @@
     }
     for (const m of (state.terrainMods || [])) {
       const ew = siteTools.computeTerrainModEarthwork(m);
+      if (m.programRef === 'D1') placedNet += ew.padArea;
       totalCut += ew.cutVol;
       totalFill += ew.fillVol;
     }
@@ -3240,11 +3855,11 @@
 
     const drawBar = document.getElementById('planDrawBar');
     if (drawBar) {
-      const isDraw = state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
+      const isDraw = state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab' || state.tool === 'canopy' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
       drawBar.style.display = isDraw ? 'inline-flex' : 'none';
       const shapeSw = document.getElementById('terrainShapeSwitch');
       if (shapeSw) {
-        shapeSw.style.display = (state.tool === 'terrain' || state.tool === 'slab' || state.tool === 'canopy') ? 'inline-flex' : 'none';
+        shapeSw.style.display = (state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab' || state.tool === 'canopy') ? 'inline-flex' : 'none';
         shapeSw.querySelectorAll('.seg-btn').forEach(b => {
           b.classList.toggle('active', b.dataset.shape === state.terrainDrawShape);
         });
@@ -3279,7 +3894,11 @@
       }
       const hint = document.getElementById('planDrawHint');
       if (hint) {
-        if (state.tool === 'terrain') {
+        if (state.tool === 'terrace') {
+          hint.textContent = state.terrainDrawShape === 'poly'
+            ? 'Click terrace boundary corners · Double-click to step'
+            : 'Drag rectangle on Plan to generate stepped contour terraces';
+        } else if (state.tool === 'terrain') {
           hint.textContent = state.terrainDrawShape === 'poly'
             ? 'Click corners · Double-click or click start to close'
             : 'Drag rectangle on Plan to grade & retain';
@@ -3301,6 +3920,8 @@
     if (planAnnBtn) planAnnBtn.classList.toggle('active', !!state.layers.annotations);
     const secAnnBtn = document.getElementById('btnSecAnnToggle');
     if (secAnnBtn) secAnnBtn.classList.toggle('active', !!state.layers.annotations);
+    const secCfBtn = document.getElementById('btnSecCutFillToggle');
+    if (secCfBtn) secCfBtn.classList.toggle('active', state.layers.sectionCutFill !== false);
 
     const rmBtn = document.getElementById('btnRenderMode');
     if (rmBtn) {
@@ -3328,20 +3949,42 @@
     const focusSpace = focusVol || (state.selectedIds.length ? getSpaceTemplate(state.selectedIds[0]) : null);
 
     const kwSig = state.dockSort === 'relevance' ? [...activeKws].join(',') : '';
-    const placedSig = state.volumes.map(v => `${v.id}:${v.area.toFixed(1)}:${v.ref || ''}:${v.short || ''}:${v.customColor || ''}`).join(';');
+    const d1Mods = (state.terrainMods || []).filter(m => m.programRef === 'D1');
+    const selTerrSig = (state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '') + ':' + ((state.multiSelected && state.multiSelected.terrain) || []).join(',');
+    const d1Sig = d1Mods.map(m => `${m.id}:${siteTools.getPolygonStats(m.pts).padArea.toFixed(1)}`).join(';');
+    const placedSig = state.volumes.map(v => `${v.id}:${v.splitRootId || ''}:${v.area.toFixed(1)}:${v.ref || ''}:${v.short || ''}:${v.customColor || ''}`).join(';');
     const customSig = state.customSpaces.map(c => `${c.id}:${c.area}:${c.ref}:${c.short}:${c.customColor}`).join(';');
-    const dockSig = `${state.dockSort}|${state.selectedIds.join(',')}|${kwSig}|${placedSig}|${customSig}`;
+    const dockSig = `${state.dockSort}|${state.selectedIds.join(',')}|${selTerrSig}|${kwSig}|${placedSig}|${d1Sig}|${customSig}`;
     if (_lastDockSig === dockSig) return;
     _lastDockSig = dockSig;
 
     const allTemplates = [...catalog, ...state.customSpaces];
     let items = allTemplates.map(sp => {
-      const placed = getVolume(sp.id);
-      const current = placed || sp;
-      const rel = focusSpace && focusSpace.id !== sp.id
+      if (sp.id === 'D1' && d1Mods.length > 0) {
+        const sumArea = d1Mods.reduce((s, m) => s + siteTools.getPolygonStats(m.pts).padArea, 0);
+        const current = { ...sp, area: sumArea };
+        const rel = focusSpace && focusSpace.id !== sp.id && focusSpace.splitRootId !== sp.id
+          ? prog.computeRelevance(focusSpace, current, activeKws)
+          : { score: 0 };
+        return {
+          sp,
+          parts: [],
+          d1ModIds: d1Mods.map(m => m.id),
+          placedCount: d1Mods.length,
+          placed: true,
+          isSplit: d1Mods.length > 1,
+          current,
+          relScore: rel.score
+        };
+      }
+      const parts = state.volumes.filter(v => v.id === sp.id || v.splitRootId === sp.id);
+      const placed = parts[0] || null;
+      const sumArea = parts.length ? parts.reduce((s, p) => s + (Number(p.area) || 0), 0) : sp.area;
+      const current = placed ? { ...placed, area: sumArea, ref: sp.ref, name: sp.name, short: sp.short } : sp;
+      const rel = focusSpace && focusSpace.id !== sp.id && focusSpace.splitRootId !== sp.id
         ? prog.computeRelevance(focusSpace, current, activeKws)
         : { score: 0 };
-      return { sp, placed: !!placed, current, relScore: rel.score };
+      return { sp, parts, d1ModIds: null, placedCount: parts.length, placed: parts.length > 0, isSplit: parts.length > 1 || (parts.length === 1 && !!parts[0].splitRootId), current, relScore: rel.score };
     });
 
     if (state.dockSort === 'relevance' && focusSpace) {
@@ -3356,17 +3999,21 @@
 
     container.innerHTML = '';
     for (const item of items) {
-      const { sp, placed, current, relScore } = item;
+      const { sp, parts, d1ModIds, placedCount, placed, isSplit, current, relScore } = item;
       const style = prog.getSpaceStyle(current);
-      const isSelected = state.selectedIds.includes(sp.id);
+      const isSelected = state.selectedIds.includes(sp.id) || parts.some(p => state.selectedIds.includes(p.id)) ||
+        (d1ModIds && d1ModIds.some(mid => (state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mid) || isItemMultiSelected('terrain', mid)));
 
       const chip = document.createElement('div');
       chip.className = 'space-chip' + (placed ? ' placed' : '') + (isSelected ? ' selected' : '');
       chip.draggable = true;
       const titleNote = current.note || 'Custom space';
-      chip.title = `${current.name} (${current.area.toFixed(0)} m²) — ${titleNote}`;
+      chip.title = isSplit
+        ? `${current.name} — Split into ${placedCount} parts (${current.area.toFixed(0)} m² total) — Click to select all`
+        : `${current.name} (${current.area.toFixed(0)} m²) — ${titleNote}`;
 
-      const relBadge = (focusSpace && focusSpace.id !== sp.id && relScore >= 0.12)
+      const splitBadge = isSplit ? `<span class="chip-split">×${placedCount}</span>` : '';
+      const relBadge = (focusSpace && focusSpace.id !== sp.id && focusSpace.splitRootId !== sp.id && relScore >= 0.12)
         ? `<span class="chip-rel">${Math.round(relScore * 100)}%</span>`
         : '';
 
@@ -3375,6 +4022,7 @@
         <span class="chip-ref">${escapeHtml(current.ref || current.id)}</span>
         <span class="chip-name">${escapeHtml(current.short || sp.short)}</span>
         <span class="chip-area">${current.area.toFixed(0)}m²</span>
+        ${splitBadge}
         ${relBadge}
       `;
 
@@ -3543,6 +4191,12 @@
 
   function renderSelectedLine(body, ann) {
     const isPen = !!(ann.anchors && ann.anchors.length >= 2);
+    const activeView = ann.view === 'section' ? sectionView : planView;
+    const selAnchorIdx = (activeView && activeView.selectedAnchor && activeView.selectedAnchor.annId === ann.id &&
+      Number.isInteger(activeView.selectedAnchor.idx) && activeView.selectedAnchor.idx >= 0 &&
+      isPen && activeView.selectedAnchor.idx < ann.anchors.length)
+      ? activeView.selectedAnchor.idx
+      : null;
     const caps = [
       ['none', 'None'],
       ['arrow', 'Arrow'],
@@ -3557,6 +4211,7 @@
       return `<button type="button" class="swatch-btn ${currentCol === c ? 'active' : ''}" data-anncol="${c}" style="background:${bg};" title="${c}"></button>`;
     }).join('');
     const fillOp = Number.isFinite(Number(ann.fillOpacity)) ? Number(ann.fillOpacity) : 0;
+    const isFront = ann.front !== false;
 
     body.innerHTML = `
       <div class="panel-section">
@@ -3570,12 +4225,21 @@
           <button type="button" class="btn subtle" id="btnPenSmoothAll" style="padding:2px 6px;">Smooth</button>
           <button type="button" class="btn subtle" id="btnPenCornerAll" style="padding:2px 6px;">Corners</button>
         </div>
+        <div class="row-between" style="gap:4px;">
+          <span style="font-size:10px;color:var(--ink-muted);flex:1;">${selAnchorIdx !== null ? `Vertex #${selAnchorIdx + 1}` : 'Click vertex to select'}</span>
+          <button type="button" class="btn subtle" id="btnPenTogglePt" style="padding:2px 6px;" ${selAnchorIdx === null ? 'disabled' : ''}>Smooth/Corner Pt</button>
+          <button type="button" class="btn subtle" id="btnPenDelPt" style="padding:2px 6px;" ${(selAnchorIdx === null || ann.anchors.length <= 2) ? 'disabled' : ''}>Del Pt</button>
+        </div>
         ${ann.closed ? `
         <div class="field">
           <div class="row-between"><label>Fill Opacity</label><span id="lblAnnFillOp" style="font-size:10px;font-family:var(--mono);">${Math.round(fillOp * 100)}%</span></div>
           <input type="range" id="rngAnnFillOp" min="0" max="0.85" step="0.05" value="${fillOp.toFixed(2)}" />
         </div>` : ''}
         ` : ''}
+        <div class="row-between" style="gap:4px;">
+          <button type="button" class="btn ${isFront ? 'active' : ''}" id="btnAnnBringFront" style="flex:1;" title="Place path in front of masses, pads &amp; other paths">Bring Front</button>
+          <button type="button" class="btn ${!isFront ? 'active' : ''}" id="btnAnnSendBack" style="flex:1;" title="Send path behind masses &amp; pads">Send Back</button>
+        </div>
         <div class="field-grid">
           <div class="field">
             <label>Start Endpoint</label>
@@ -3605,13 +4269,26 @@
           <label>Color</label>
           <div class="swatch-row">${swatches}</div>
         </div>
-        <div class="note-box">${isPen ? 'Drag curve or inside to move · Drag anchor squares or blue tangent handles (Alt = break handle symmetry) · Shift = Ortho · Backspace = undo point.' : 'Drag either endpoint handle on the canvas to move ends, or drag the line itself.'}</div>
+        <div class="note-box">${isPen ? 'Select or Pen tool: drag squares to move vertices · Alt+Drag vertex to pull curves · Alt+Click vertex for sharp corner · Click segment (Pen) or dbl-click segment (Select) to insert vertex · Click vertex (Pen) or Del to remove vertex · Alt+Drag handle breaks symmetry.' : 'Drag either endpoint handle on the canvas to move ends, or drag the line itself.'}</div>
         <div class="row-between">
           <button class="btn" id="btnSwapAnnEnds" style="flex:1">${isPen ? 'Reverse Path' : 'Swap Ends'}</button>
           <button class="btn danger" id="btnDelSelectedAnn">Delete</button>
         </div>
       </div>
     `;
+    document.getElementById('btnAnnBringFront').addEventListener('click', () => bringAnnotationFront(ann.id));
+    document.getElementById('btnAnnSendBack').addEventListener('click', () => sendAnnotationBack(ann.id));
+    const btnTogglePt = document.getElementById('btnPenTogglePt');
+    if (btnTogglePt && selAnchorIdx !== null && activeView) {
+      btnTogglePt.addEventListener('click', () => {
+        if (ann.view === 'section' && activeView._toggleAnchorSmoothSec) activeView._toggleAnchorSmoothSec(ann, selAnchorIdx);
+        else if (activeView._toggleAnchorSmoothPlan) activeView._toggleAnchorSmoothPlan(ann, selAnchorIdx);
+      });
+    }
+    const btnDelPt = document.getElementById('btnPenDelPt');
+    if (btnDelPt && selAnchorIdx !== null && activeView && typeof activeView.deleteSelectedAnchor === 'function') {
+      btnDelPt.addEventListener('click', () => activeView.deleteSelectedAnchor());
+    }
     const chkClosed = document.getElementById('chkPenClosed');
     if (chkClosed) {
       chkClosed.addEventListener('change', (e) => updateAnnotation(ann.id, { closed: e.target.checked }, { forceSidebar: true }));
@@ -3729,6 +4406,10 @@
           <div class="swatch-row">${swatches}</div>
         </div>
         <div class="note-box">Drag on canvas to move, or double-click on canvas for quick inline edit.</div>
+        <div class="row-between" style="gap:4px;">
+          <button type="button" class="btn ${ann.front !== false ? 'active' : ''}" id="btnAnnBringFront" style="flex:1;">Bring Front</button>
+          <button type="button" class="btn ${ann.front === false ? 'active' : ''}" id="btnAnnSendBack" style="flex:1;">Send Back</button>
+        </div>
         <div class="row-between">
           <button class="btn" id="btnDoneTextSel" style="flex:1">Done</button>
           <button class="btn danger" id="btnDelSelectedText">Delete</button>
@@ -3751,26 +4432,31 @@
     body.querySelectorAll('[data-anncol]').forEach(btn => {
       btn.addEventListener('click', () => updateAnnotation(ann.id, { color: btn.dataset.anncol }, { forceSidebar: true }));
     });
+    document.getElementById('btnAnnBringFront').addEventListener('click', () => bringAnnotationFront(ann.id));
+    document.getElementById('btnAnnSendBack').addEventListener('click', () => sendAnnotationBack(ann.id));
     document.getElementById('btnDoneTextSel').addEventListener('click', clearSelection);
     document.getElementById('btnDelSelectedText').addEventListener('click', () => deleteAnnotation(ann.id));
   }
 
   function renderSelectedTerrainMod(body, mod) {
     const ew = siteTools.computeTerrainModEarthwork(mod);
+    const isTerr = mod.mode === 'terrace';
     const isOff = mod.mode === 'offset';
     const refAvg = ew.avgOrigZ;
     const curVal = isOff ? (mod.deltaZ || 0) : mod.targetZ;
     const relOffset = isOff ? curVal : (curVal - refAvg);
+    const tl = isTerr && eng.computeTerraceLayout ? eng.computeTerraceLayout(mod) : null;
+    const d1TotalArea = (state.terrainMods || []).filter(m => m.programRef === 'D1').reduce((s, m) => s + siteTools.getPolygonStats(m.pts).padArea, 0);
 
-    body.innerHTML = `
+    const commonHeadHtml = `
       <div class="panel-section">
         <div class="panel-title">
-          <span>Terrain Grading Pad (${mod.shape === 'poly' ? 'Polygon' : 'Rectangle'})</span>
-          <span>${ew.padArea.toFixed(0)} m²</span>
+          <span>${isTerr ? `Stepped Terrace (${mod.shape === 'poly' ? 'Polygon' : 'Rectangle'})` : `Terrain Grading Pad (${mod.shape === 'poly' ? 'Polygon' : 'Rectangle'})`}</span>
+          <span>${ew.padArea.toFixed(0)} m²${mod.programRef === 'D1' ? ' · D1' : ''}</span>
         </div>
         <div class="field">
           <label>Name</label>
-          <input type="text" id="inPadName" value="${escapeHtml(mod.name || 'Terrain Pad')}" />
+          <input type="text" id="inPadName" value="${escapeHtml(mod.name || (isTerr ? 'Stepped Terrace' : 'Terrain Pad'))}" />
         </div>
         <div class="field">
           <label>Rotation (°)</label>
@@ -3787,10 +4473,101 @@
         <div class="field">
           <label>Grading Operation</label>
           <div class="segmented" style="display:flex;">
-            <button type="button" class="seg-btn ${!isOff ? 'active' : ''}" data-padmode="flatten" style="flex:1;">Flatten Level</button>
-            <button type="button" class="seg-btn ${isOff ? 'active' : ''}" data-padmode="offset" style="flex:1;">Lift / Dig (ΔZ)</button>
+            <button type="button" class="seg-btn ${mod.mode === 'flatten' ? 'active' : ''}" data-padmode="flatten" style="flex:1;">Flatten</button>
+            <button type="button" class="seg-btn ${mod.mode === 'offset' ? 'active' : ''}" data-padmode="offset" style="flex:1;">Lift / Dig</button>
+            <button type="button" class="seg-btn ${isTerr ? 'active' : ''}" data-padmode="terrace" style="flex:1;">Stepped Terrace</button>
           </div>
         </div>
+    `;
+
+    if (isTerr && tl) {
+      const isCount = mod.terraceMode === 'count';
+      const zOff = Number(mod.zOffset) || 0;
+      const batter = Number(mod.batterSlope) || 0;
+      const maxR = Number(mod.maxRiserH) || 0.85;
+      const warnRiser = tl.maxRiserH > 1.2;
+      body.innerHTML = `
+        ${commonHeadHtml}
+          <div class="row-between">
+            <span class="compliance-pill ${warnRiser ? 'warn' : 'ok'}">${tl.stepCount} steps · ${tl.benchSpan.toFixed(1)}m tread · max ${tl.maxRiserH.toFixed(2)}m riser</span>
+          </div>
+          <div class="field">
+            <label>Stepping Mode</label>
+            <div class="segmented" style="display:flex;">
+              <button type="button" class="seg-btn ${!isCount ? 'active' : ''}" data-tmode="auto-riser" style="flex:1;">Auto Riser</button>
+              <button type="button" class="seg-btn ${isCount ? 'active' : ''}" data-tmode="count" style="flex:1;">Fixed Steps</button>
+            </div>
+          </div>
+          ${!isCount ? `
+          <div class="field">
+            <div class="row-between"><label>Max Riser Height (m)</label><span id="lblTerrRiserVal" style="font-size:10px;font-family:var(--mono);">${maxR.toFixed(2)} m</span></div>
+            <div class="row-between" style="gap:6px;">
+              <input type="range" id="rngTerrRiser" min="0.3" max="1.8" step="0.05" value="${maxR.toFixed(2)}" style="flex:1;" />
+              <input type="number" id="inTerrRiser" min="0.3" max="2.0" step="0.05" value="${maxR.toFixed(2)}" style="width:54px;" />
+            </div>
+          </div>` : `
+          <div class="field">
+            <div class="row-between"><label>Step Count</label><span id="lblTerrCountVal" style="font-size:10px;font-family:var(--mono);">${tl.stepCount} benches</span></div>
+            <div class="row-between" style="gap:6px;">
+              <input type="range" id="rngTerrCount" min="2" max="14" step="1" value="${mod.stepCount || tl.stepCount}" style="flex:1;" />
+              <input type="number" id="inTerrCount" min="2" max="16" step="1" value="${mod.stepCount || tl.stepCount}" style="width:54px;" />
+            </div>
+          </div>`}
+          <div class="field">
+            <label>Step Direction</label>
+            <div class="segmented" style="display:flex;">
+              <button type="button" class="seg-btn ${(mod.stepDir || 'auto') === 'auto' ? 'active' : ''}" data-tdir="auto" style="flex:1;">Auto</button>
+              <button type="button" class="seg-btn ${mod.stepDir === 'contour' ? 'active' : ''}" data-tdir="contour" style="flex:1;">Contour</button>
+              <button type="button" class="seg-btn ${mod.stepDir === 'along-w' ? 'active' : ''}" data-tdir="along-w" style="flex:1;">Along W</button>
+              <button type="button" class="seg-btn ${mod.stepDir === 'along-d' ? 'active' : ''}" data-tdir="along-d" style="flex:1;">Along D</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Riser Edge Style</label>
+            <div class="segmented" style="display:flex;">
+              <button type="button" class="seg-btn ${(mod.riserStyle || 'vegetated') === 'vegetated' ? 'active' : ''}" data-triser="vegetated" style="flex:1;">Vegetated Batter</button>
+              <button type="button" class="seg-btn ${mod.riserStyle === 'stone' ? 'active' : ''}" data-triser="stone" style="flex:1;">Dry-Stone</button>
+            </div>
+          </div>
+          <div class="field">
+            <div class="row-between"><label>Vertical Shift ΔZ (m)</label><span id="lblTerrZOffVal" style="font-size:10px;font-family:var(--mono);">${zOff >= 0 ? '+' : ''}${zOff.toFixed(2)} m</span></div>
+            <div class="row-between" style="gap:6px;">
+              <input type="range" id="rngTerrZOff" min="-4" max="4" step="0.05" value="${zOff.toFixed(2)}" style="flex:1;" />
+              <button type="button" class="btn subtle" id="btnTerrAutoBal" title="Adjust vertical shift for zero net cut/fill">0 Net</button>
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label>Outer Blend Batter (m)</label>
+              <input type="number" id="inTerrBatter" step="0.2" min="0" max="8" value="${batter.toFixed(1)}" />
+            </div>
+            <div class="field">
+              <label>Elevation Span</label>
+              <input type="text" disabled value="${tl.zMin.toFixed(1)}–${tl.zMax.toFixed(1)} m" />
+            </div>
+          </div>
+          <label class="kw-check-row">
+            <span class="kw-check-left"><input type="checkbox" id="chkTerraceD1" ${mod.programRef === 'D1' ? 'checked' : ''} /><span>Count toward D1 Vegetable terraces (200 m² brief${mod.programRef === 'D1' ? ` · ${d1TotalArea.toFixed(0)} m² active` : ''})</span></span>
+          </label>
+        </div>
+        <div class="panel-section">
+          <div class="panel-title">Terrace Earthwork &amp; Benches</div>
+          <div class="earth-box">
+            <div class="earth-stat"><div class="k">Cut Soil</div><div class="v m-cut">${ew.cutVol.toFixed(1)} m³</div></div>
+            <div class="earth-stat"><div class="k">Fill Soil</div><div class="v m-fill">${ew.fillVol.toFixed(1)} m³</div></div>
+            <div class="earth-stat"><div class="k">Net Balance</div><div class="v">${ew.netVol >= 0 ? '+' : ''}${ew.netVol.toFixed(1)} m³</div></div>
+            <div class="earth-stat"><div class="k">Max Riser H</div><div class="v">${tl.maxRiserH.toFixed(2)} m</div></div>
+          </div>
+          ${warnRiser ? '<div class="warn-line">Brief note: Riser height &gt; 1.2 m — decrease Max Riser H or increase Steps for gentler vegetated risers.</div>' : ''}
+          <div class="row-between">
+            <button type="button" class="btn" id="btnPadDone" style="flex:1">Done</button>
+            <button type="button" class="btn danger" id="btnPadDel">Delete Terrace</button>
+          </div>
+        </div>
+      `;
+    } else {
+      body.innerHTML = `
+        ${commonHeadHtml}
         <div class="field">
           <label>${isOff ? `Push / Pull Offset ΔZ (${curVal >= 0 ? '+' : ''}${curVal.toFixed(2)} m)` : `Pad Elevation (m MSL · ${relOffset >= 0 ? '+' : ''}${relOffset.toFixed(1)}m vs avg)`}</label>
           <input type="range" id="rngPadVal" min="${isOff ? -10 : Math.floor(refAvg - 10)}" max="${isOff ? 10 : Math.ceil(refAvg + 10)}" step="0.1" value="${curVal.toFixed(1)}" />
@@ -3851,13 +4628,14 @@
           <div class="earth-stat"><div class="k">Max Wall H</div><div class="v">${ew.maxWallHeight.toFixed(2)} m</div></div>
           <div class="earth-stat"><div class="k">Wall Surface</div><div class="v">${ew.wallArea.toFixed(0)} m²</div></div>
         </div>
-        ${ew.maxWallHeight > 2.0 ? '<div class="warn-line">Brief note: Wall height > 2.0 m — consider stepping into multiple ≤ 1.5–2 m terraces &amp; adding an upslope interceptor drain (Water tool H).</div>' : ''}
+        ${ew.maxWallHeight > 2.0 ? '<div class="warn-line">Brief note: Wall height &gt; 2.0 m — consider stepping into multiple ≤ 1.5–2 m terraces &amp; adding an upslope interceptor drain (Water tool H).</div>' : ''}
         <div class="row-between">
           <button type="button" class="btn" id="btnPadDone" style="flex:1">Done</button>
           <button type="button" class="btn danger" id="btnPadDel">Delete Pad</button>
         </div>
       </div>
     `;
+    }
 
     document.getElementById('inPadName').addEventListener('change', (e) => {
       updateTerrainMod(mod.id, { name: e.target.value }, { forceSidebar: true });
@@ -3888,13 +4666,109 @@
     body.querySelectorAll('[data-padmode]').forEach(btn => {
       btn.addEventListener('click', () => {
         const nextMode = btn.dataset.padmode;
-        if (nextMode === 'offset') {
+        if (nextMode === 'terrace') {
+          updateTerrainMod(mod.id, { mode: 'terrace', retainingWalls: false, batterSlope: 1.8, planted: true, plantStyle: 'terrace' }, { forceSidebar: true });
+        } else if (nextMode === 'offset') {
           updateTerrainMod(mod.id, { mode: 'offset', deltaZ: Math.round((mod.targetZ - refAvg) * 100) / 100 }, { forceSidebar: true });
         } else {
           updateTerrainMod(mod.id, { mode: 'flatten', targetZ: Math.round((refAvg + (mod.deltaZ || 0)) * 100) / 100 }, { forceSidebar: true });
         }
       });
     });
+
+    if (isTerr) {
+      body.querySelectorAll('[data-tmode]').forEach(btn => {
+        btn.addEventListener('click', () => updateTerrainMod(mod.id, { terraceMode: btn.dataset.tmode }, { forceSidebar: true }));
+      });
+      body.querySelectorAll('[data-tdir]').forEach(btn => {
+        btn.addEventListener('click', () => updateTerrainMod(mod.id, { stepDir: btn.dataset.tdir }, { forceSidebar: true }));
+      });
+      body.querySelectorAll('[data-triser]').forEach(btn => {
+        btn.addEventListener('click', () => updateTerrainMod(mod.id, { riserStyle: btn.dataset.triser }, { forceSidebar: true }));
+      });
+      const rngRiser = document.getElementById('rngTerrRiser');
+      const inRiser = document.getElementById('inTerrRiser');
+      if (rngRiser) {
+        let riserUndo = false;
+        rngRiser.addEventListener('input', (e) => {
+          if (!riserUndo) { pushUndo(); riserUndo = true; }
+          const v = Math.max(0.3, Math.min(2.0, parseFloat(e.target.value) || 0.85));
+          const lbl = document.getElementById('lblTerrRiserVal');
+          if (lbl) lbl.textContent = `${v.toFixed(2)} m`;
+          if (inRiser) inRiser.value = v.toFixed(2);
+          updateTerrainMod(mod.id, { maxRiserH: v }, { silentUndo: true });
+        });
+        rngRiser.addEventListener('change', () => { riserUndo = false; refreshAll({ forceSidebar: true }); });
+      }
+      if (inRiser) {
+        inRiser.addEventListener('change', (e) => {
+          const v = Math.max(0.3, Math.min(2.0, parseFloat(e.target.value) || 0.85));
+          updateTerrainMod(mod.id, { maxRiserH: v }, { forceSidebar: true });
+        });
+      }
+      const rngCount = document.getElementById('rngTerrCount');
+      const inCount = document.getElementById('inTerrCount');
+      if (rngCount) {
+        let cntUndo = false;
+        rngCount.addEventListener('input', (e) => {
+          if (!cntUndo) { pushUndo(); cntUndo = true; }
+          const v = Math.max(2, Math.min(16, Math.round(parseFloat(e.target.value) || 5)));
+          const lbl = document.getElementById('lblTerrCountVal');
+          if (lbl) lbl.textContent = `${v} benches`;
+          if (inCount) inCount.value = String(v);
+          updateTerrainMod(mod.id, { stepCount: v }, { silentUndo: true });
+        });
+        rngCount.addEventListener('change', () => { cntUndo = false; refreshAll({ forceSidebar: true }); });
+      }
+      if (inCount) {
+        inCount.addEventListener('change', (e) => {
+          const v = Math.max(2, Math.min(16, Math.round(parseFloat(e.target.value) || 5)));
+          updateTerrainMod(mod.id, { stepCount: v }, { forceSidebar: true });
+        });
+      }
+      const rngZOff = document.getElementById('rngTerrZOff');
+      if (rngZOff) {
+        let zOffUndo = false;
+        rngZOff.addEventListener('input', (e) => {
+          if (!zOffUndo) { pushUndo(); zOffUndo = true; }
+          const v = Math.max(-6, Math.min(6, parseFloat(e.target.value) || 0));
+          const lbl = document.getElementById('lblTerrZOffVal');
+          if (lbl) lbl.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(2)} m`;
+          updateTerrainMod(mod.id, { zOffset: v }, { silentUndo: true });
+        });
+        rngZOff.addEventListener('change', () => { zOffUndo = false; refreshAll({ forceSidebar: true }); });
+      }
+      const btnAutoBal = document.getElementById('btnTerrAutoBal');
+      if (btnAutoBal) {
+        btnAutoBal.addEventListener('click', () => {
+          const curMod = state.terrainMods.find(m => m.id === mod.id);
+          if (!curMod) return;
+          const ew0 = siteTools.computeTerrainModEarthwork(curMod);
+          const area = Math.max(1, ew0.padArea);
+          const estDelta = (ew0.fillVol - ew0.cutVol) / area;
+          const nextZOff = Math.round(((curMod.zOffset || 0) - estDelta) * 100) / 100;
+          updateTerrainMod(mod.id, { zOffset: nextZOff }, { forceSidebar: true });
+          toast(`Balanced terrace vertical offset (${nextZOff >= 0 ? '+' : ''}${nextZOff.toFixed(2)} m)`);
+        });
+      }
+      const inTBat = document.getElementById('inTerrBatter');
+      if (inTBat) {
+        inTBat.addEventListener('change', (e) => {
+          const v = parseFloat(e.target.value);
+          updateTerrainMod(mod.id, { batterSlope: Number.isFinite(v) ? Math.max(0, Math.min(12, v)) : 1.8 }, { forceSidebar: true });
+        });
+      }
+      const chkD1 = document.getElementById('chkTerraceD1');
+      if (chkD1) {
+        chkD1.addEventListener('change', (e) => {
+          updateTerrainMod(mod.id, { programRef: e.target.checked ? 'D1' : null }, { forceSidebar: true });
+        });
+      }
+      document.getElementById('btnPadDone').addEventListener('click', clearSelection);
+      document.getElementById('btnPadDel').addEventListener('click', () => deleteTerrainMod(mod.id));
+      return;
+    }
+
     let padSliderUndo = false;
     document.getElementById('rngPadVal').addEventListener('input', (e) => {
       if (!padSliderUndo) { pushUndo(); padSliderUndo = true; }
@@ -5451,6 +6325,14 @@
         fillSum += ew.fillVol;
       }
       const avgH = selVols.reduce((s, v) => s + (v.floorHeight || 3.0), 0) / selVols.length;
+      const splitCounts = new Map();
+      for (const v of selVols) {
+        if (v.splitRootId) splitCounts.set(v.splitRootId, (splitCounts.get(v.splitRootId) || 0) + 1);
+      }
+      let mergeableRootId = null;
+      for (const [rid, cnt] of splitCounts.entries()) {
+        if (cnt >= 2) { mergeableRootId = rid; break; }
+      }
       const multiWrap = document.createElement('div');
       multiWrap.innerHTML = `
         <div class="panel-section">
@@ -5462,6 +6344,7 @@
           <div class="row-between">
             <button class="btn" id="sbGrpBtn" style="flex:1">Group Selected</button>
             <button class="btn" id="sbUngrpBtn" style="flex:1">Ungroup</button>
+            ${mergeableRootId ? `<button class="btn active" id="sbMergeSplitParts" style="flex:1">Merge Split</button>` : ''}
           </div>
           <div class="field">
             <label>Align &amp; Snap Masses (to First Selected)</label>
@@ -5525,6 +6408,10 @@
       body.appendChild(multiWrap);
       document.getElementById('sbGrpBtn').addEventListener('click', groupSelected);
       document.getElementById('sbUngrpBtn').addEventListener('click', ungroupSelected);
+      const mergeSplitBtn = document.getElementById('sbMergeSplitParts');
+      if (mergeSplitBtn) {
+        mergeSplitBtn.addEventListener('click', () => mergeSplitVolumes(state.selectedIds));
+      }
       body.querySelectorAll('[data-align]').forEach(btn => {
         btn.addEventListener('click', () => alignSelectedVolumes(btn.dataset.align));
       });
@@ -5642,12 +6529,45 @@
         <button class="btn" id="btnStackOnBelow" style="flex:1">Stack Above</button>
       </div>
       <div class="row-between">
+        <button class="btn" id="btnSplitMass" style="flex:1" title="Split this mass into multiple movable parts (Shift+S)">Split Mass…</button>
         <button class="btn subtle" id="btnZFront" style="flex:1">Bring Front</button>
         <button class="btn subtle" id="btnZBack" style="flex:1">Send Back</button>
         ${vol.groupId ? '<button class="btn subtle" id="btnUngrpOne">Ungroup</button>' : ''}
       </div>
     `;
     body.appendChild(sec);
+
+    if (vol.splitRootId) {
+      const fam = getSplitFamily(vol);
+      const famSum = fam.reduce((s, p) => s + (Number(p.area) || 0), 0);
+      const baseTpl = getSpaceTemplate(vol.splitRootId);
+      const targetStr = baseTpl ? ` / ${baseTpl.area.toFixed(0)} m² brief` : '';
+      const splitPanel = document.createElement('div');
+      splitPanel.className = 'panel-section';
+      splitPanel.innerHTML = `
+        <div class="panel-title">
+          <span>Split Family (${fam.length} part${fam.length > 1 ? 's' : ''})</span>
+          <span>${famSum.toFixed(1)} m²${targetStr}</span>
+        </div>
+        <div class="field">
+          <label>Part Label (${escapeHtml(vol.ref)})</label>
+          <input type="text" id="inSplitPartLabel" value="${escapeHtml(vol.short || '')}" placeholder="e.g. Sanitary Hall" />
+        </div>
+        <div class="split-family-list" id="splitFamilyList">
+          ${fam.map(p => `
+            <div class="split-family-row ${p.id === vol.id ? 'active' : ''}" data-split-select="${escapeHtml(p.id)}">
+              <span><strong>${escapeHtml(p.ref)}</strong> · ${escapeHtml(p.short || p.name)}</span>
+              <span style="font-family:var(--mono);">${p.area.toFixed(1)} m²</span>
+            </div>
+          `).join('')}
+        </div>
+        <div class="row-between" style="margin-top:4px;">
+          <button type="button" class="btn subtle" id="btnSplitSelectAll" style="flex:1">Select All</button>
+          ${fam.length >= 2 ? '<button type="button" class="btn" id="btnSplitMergeAll" style="flex:1">Merge All</button>' : ''}
+        </div>
+      `;
+      body.appendChild(splitPanel);
+    }
 
     // Roof Panel (Flat / Skillion / Gable / Hip + Pitch Angle / Direction / Overhang)
     const roof = eng.getRoofSpec(vol);
@@ -5817,7 +6737,8 @@
     }
 
     // Water Collection & Routing Panel for this Space Bubble
-    if (vol.ref !== 'D1' && vol.ref !== 'D10') {
+    const bRef = prog.getBaseRef(vol);
+    if (bRef !== 'D1' && bRef !== 'D10') {
       const wr = vol.waterRoute || { mode: 'auto', targetId: null };
       const curSelVal = wr.mode === 'none' ? '__none__' : (wr.mode === 'manual' && wr.targetId ? wr.targetId : '__auto__');
       const targetOpts = [
@@ -5991,6 +6912,37 @@
       updateVolume(vol.id, { zBase: Math.round(topZ * 100) / 100, zOrder: state.nextZOrder++ }, { forceSidebar: true });
       toast(`Stacked on top of ${base.ref} (${topZ.toFixed(1)} m)`);
     });
+    document.getElementById('btnSplitMass').addEventListener('click', () => openSplitMassModal(vol.id));
+    const inSplitLbl = document.getElementById('inSplitPartLabel');
+    if (inSplitLbl) {
+      let splitLblUndo = false;
+      inSplitLbl.addEventListener('input', (e) => {
+        if (!splitLblUndo) { pushUndo(); splitLblUndo = true; }
+        const val = e.target.value;
+        const cleanShort = val.trim() ? val.trim().slice(0, 18) : `${vol.baseShort || vol.ref} ${vol.splitIndex || 1}`;
+        const cleanName = val.trim() || `${vol.baseName || vol.ref} (${vol.splitIndex || 1})`;
+        updateVolume(vol.id, { short: cleanShort, name: cleanName }, { silentUndo: true });
+      });
+      inSplitLbl.addEventListener('change', () => refreshAll({ forceSidebar: true }));
+    }
+    document.querySelectorAll('[data-split-select]').forEach(row => {
+      row.addEventListener('click', () => selectVolume(row.dataset.splitSelect, true));
+    });
+    const btnSplitSelAll = document.getElementById('btnSplitSelectAll');
+    if (btnSplitSelAll) {
+      btnSplitSelAll.addEventListener('click', () => {
+        const fam = getSplitFamily(vol);
+        state.selectedIds = fam.map(p => p.id);
+        state.selectedItem = null;
+        state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
+        refreshAll({ forceSidebar: true });
+      });
+    }
+    const btnSplitMergeAll = document.getElementById('btnSplitMergeAll');
+    if (btnSplitMergeAll) {
+      btnSplitMergeAll.addEventListener('click', () => mergeSplitVolumes(vol.splitRootId));
+    }
+
     document.getElementById('btnZFront').addEventListener('click', () => {
       updateVolume(vol.id, { zOrder: state.nextZOrder++ });
     });
@@ -6122,7 +7074,9 @@
       ['trees', 'Site Vegetation (Trees)', 'trees'],
       ['slabs', 'Cantilever / Lifted Slabs', null],
       ['canopies', 'Semi-Open Shade Canopies', null],
-      ['cutFill', 'Cut & Fill Soil Volumes', 'cut'],
+      ['cutFill', 'Cut & Fill Soil Volumes (3D)', 'cut'],
+      ['sectionCutFill', 'Section Cut & Fill Display', null],
+      ['sectionEarthHatch', 'Section Earth Poché Hatch', null],
       ['transparentBubbles', 'Transparent Masses & Circulation', null],
       ['labels3d', '3D Space Names', null],
       ['planKeywords', 'Plan Keywords & Bridges', null],
@@ -7191,7 +8145,7 @@
 
   // Close Saved Views popovers when clicking elsewhere
   document.addEventListener('pointerdown', (e) => {
-    if (e.target && e.target.closest && (e.target.closest('.views-popover') || e.target.closest('.vp-tag-btn'))) return;
+    if (e.target && e.target.closest && (e.target.closest('.views-popover') || e.target.closest('.vp-tag-btn') || e.target.closest('#btnSecCutFillOpts'))) return;
     closeAllViewsPopovers();
   });
 
@@ -7326,6 +8280,23 @@
   }
   document.getElementById('btnPlanAnnToggle').addEventListener('click', toggleAnnotationsLayer);
   document.getElementById('btnSecAnnToggle').addEventListener('click', toggleAnnotationsLayer);
+  const btnSecCf = document.getElementById('btnSecCutFillToggle');
+  if (btnSecCf) {
+    btnSecCf.addEventListener('click', () => {
+      state.layers.sectionCutFill = state.layers.sectionCutFill === false;
+      refreshAll();
+      const pop = document.getElementById('secCutFillPopover');
+      if (pop && pop.style.display !== 'none') renderSecCutFillPopover();
+      toast(state.layers.sectionCutFill ? 'Section Cut & Fill ON' : 'Section Cut & Fill OFF (Simple)');
+    });
+  }
+  const btnSecCfOpts = document.getElementById('btnSecCutFillOpts');
+  if (btnSecCfOpts) {
+    btnSecCfOpts.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleSecCutFillPopover();
+    });
+  }
 
   document.getElementById('btnPlanFit').addEventListener('click', () => planView.fitSite());
   document.getElementById('btn3dFit').addEventListener('click', () => view3D.fitSite());
@@ -7349,10 +8320,12 @@
     refreshAll();
   });
 
-  // Centered Project / Export, Shortcuts & Custom Bubble Modals
+  // Centered Project / Export, Shortcuts, Custom Bubble & Split Mass Modals
   const projectModal = document.getElementById('projectModal');
+  const scaledExportModal = document.getElementById('scaledExportModal');
   const shortcutsModal = document.getElementById('shortcutsModal');
   const customBubbleModal = document.getElementById('customBubbleModal');
+  const splitMassModal = document.getElementById('splitMassModal');
   const cbColorInput = document.getElementById('cbColor');
   const cbColorHex = document.getElementById('cbColorHex');
   const cbSwatches = document.getElementById('cbSwatches');
@@ -7376,11 +8349,410 @@
 
   function closeAllModals() {
     projectModal.classList.remove('open');
+    if (scaledExportModal) scaledExportModal.classList.remove('open');
     shortcutsModal.classList.remove('open');
     customBubbleModal.classList.remove('open');
+    if (splitMassModal) splitMassModal.classList.remove('open');
   }
   function openProjectModal() { closeAllModals(); projectModal.classList.add('open'); }
   function closeProjectModal() { projectModal.classList.remove('open'); }
+
+  const EXPORT_PAPERS = {
+    A4: { w: 210, h: 297, label: 'A4' },
+    A3: { w: 297, h: 420, label: 'A3' },
+    A2: { w: 420, h: 594, label: 'A2' },
+    A1: { w: 594, h: 841, label: 'A1' },
+    A0: { w: 841, h: 1189, label: 'A0' }
+  };
+  const scaledExportCfg = {
+    view: 'plan',
+    format: 'svg',
+    scale: 500,
+    paper: 'A3',
+    orient: 'landscape',
+    centerMode: 'view',
+    dpi: 300,
+    includeTitleBlock: true,
+    lightPaper: false
+  };
+  let _crc32Table = null;
+  function injectPngDpi(arrayBuffer, dpi) {
+    const src = new Uint8Array(arrayBuffer);
+    if (src.length < 33) return new Blob([src], { type: 'image/png' });
+    if (!_crc32Table) {
+      _crc32Table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        _crc32Table[n] = c >>> 0;
+      }
+    }
+    const ppm = Math.max(1, Math.round((Number(dpi) || 300) / 0.0254));
+    const chunk = new Uint8Array(21);
+    const dv = new DataView(chunk.buffer);
+    dv.setUint32(0, 9, false);
+    chunk[4] = 0x70; chunk[5] = 0x48; chunk[6] = 0x59; chunk[7] = 0x73; // 'pHYs'
+    dv.setUint32(8, ppm, false);
+    dv.setUint32(12, ppm, false);
+    chunk[16] = 1; // meter
+    let crc = 0xffffffff;
+    for (let i = 4; i < 17; i++) crc = _crc32Table[(crc ^ chunk[i]) & 0xff] ^ (crc >>> 8);
+    dv.setUint32(17, (crc ^ 0xffffffff) >>> 0, false);
+
+    const out = new Uint8Array(src.length + 21);
+    out.set(src.subarray(0, 33), 0);
+    out.set(chunk, 33);
+    out.set(src.subarray(33), 54);
+    return new Blob([out], { type: 'image/png' });
+  }
+
+  function computeScaledExportSpec(cfg = scaledExportCfg) {
+    const c = { ...scaledExportCfg, ...(cfg || {}) };
+    const view = c.view === 'section' ? 'section' : 'plan';
+    const scale = Math.max(10, Math.min(10000, Number(c.scale) || 500));
+    const mmPerM = 1000 / scale;
+
+    let pageWmm = 420, pageHmm = 297, paperLabel = 'A3 Landscape';
+    if (c.paper === 'FIT') {
+      const vpCanvas = view === 'section' ? sectionView.canvas : planView.canvas;
+      const vpCam = view === 'section' ? sectionView.cam : planView.cam;
+      const cw = (vpCanvas && vpCanvas.clientWidth) || 900;
+      const ch = (vpCanvas && vpCanvas.clientHeight) || 520;
+      const vw = cw / Math.max(0.2, vpCam.pxPerM);
+      const vh = ch / Math.max(0.2, vpCam.pxPerM);
+      pageWmm = Math.max(80, Math.round(vw * mmPerM * 100) / 100);
+      pageHmm = Math.max(60, Math.round(vh * mmPerM * 100) / 100);
+      paperLabel = 'Fit Current View';
+    } else {
+      const base = EXPORT_PAPERS[c.paper] || EXPORT_PAPERS.A3;
+      const isPort = c.orient === 'portrait';
+      pageWmm = isPort ? base.w : base.h;
+      pageHmm = isPort ? base.h : base.w;
+      paperLabel = `${base.label} ${isPort ? 'Portrait' : 'Landscape'}`;
+    }
+
+    const sb = window.GROUNDWORK_SITE.meta.siteBounds;
+    let cx = planView.cam.cx, cy = planView.cam.cy;
+    let cs = sectionView.cam.cs, cz = sectionView.cam.cz;
+    if (c.centerMode === 'site') {
+      cx = (sb.minX + sb.maxX) * 0.5;
+      cy = (sb.minY + sb.maxY) * 0.5;
+      const plane = getActivePlane();
+      if (plane) {
+        const { pts } = eng.sliceTerrainAlongPlane(plane, 85, 1.0);
+        let minZ = Infinity, maxZ = -Infinity;
+        for (const p of pts) {
+          if (p.z < minZ) minZ = p.z;
+          if (p.z > maxZ) maxZ = p.z;
+        }
+        for (const v of state.volumes) {
+          const dims = eng.getEffectiveDims(v, state.useGross);
+          const roof = eng.getRoofSpec(v);
+          const apexRise = eng.getRoofApexRise(dims, roof);
+          if (v.zBase < minZ) minZ = v.zBase;
+          if (v.zBase + dims.totalHeight + apexRise > maxZ) maxZ = v.zBase + dims.totalHeight + apexRise;
+        }
+        cs = 0;
+        cz = Number.isFinite(minZ) ? (minZ + maxZ) * 0.5 + 1.5 : sectionView.cam.cz;
+      }
+    }
+
+    const cssPxPerMm = 96 / 25.4;
+    const logicalW = pageWmm * cssPxPerMm;
+    const logicalH = pageHmm * cssPxPerMm;
+    const dpi = Math.max(72, Math.min(600, Number(c.dpi) || 300));
+    const rawDpr = dpi / 96;
+    const dpr = Math.min(rawDpr, 8192 / Math.max(logicalW, logicalH));
+    const effectiveDpi = Math.round(dpr * 96);
+
+    return {
+      ...c,
+      view,
+      scale,
+      mmPerM,
+      pageWmm,
+      pageHmm,
+      paperLabel,
+      worldW: pageWmm / mmPerM,
+      worldH: pageHmm / mmPerM,
+      cx, cy, cs, cz,
+      dpi,
+      effectiveDpi,
+      clamped: effectiveDpi < dpi - 1,
+      widthPx: Math.max(1, Math.round(logicalW * dpr)),
+      heightPx: Math.max(1, Math.round(logicalH * dpr))
+    };
+  }
+
+  function renderScaledExportPreview() {
+    if (!scaledExportModal) return;
+    const spec = computeScaledExportSpec(scaledExportCfg);
+    const covEl = document.getElementById('seCoverageText');
+    const dpiWrap = document.getElementById('seDpiWrap');
+    const orientWrap = document.getElementById('seOrientSwitch');
+    const runBtn = document.getElementById('btnRunScaledExport');
+    const secTab = document.getElementById('seSecTabBtn');
+    const plane = getActivePlane();
+    if (secTab && plane) secTab.textContent = `Section ${plane.name}–${plane.name}'`;
+    if (dpiWrap) dpiWrap.style.display = spec.format === 'png' ? '' : 'none';
+    if (orientWrap) orientWrap.style.opacity = spec.paper === 'FIT' ? '0.45' : '1';
+    if (runBtn) {
+      runBtn.textContent = spec.format === 'png'
+        ? 'Export Scaled PNG'
+        : (spec.format === 'pdf' ? 'Print / Save PDF' : 'Export Scaled SVG');
+    }
+    if (covEl) {
+      const pngNote = spec.format === 'png'
+        ? ` · ${spec.widthPx}×${spec.heightPx} px @ ${spec.effectiveDpi} DPI${spec.clamped ? ' (clamped)' : ''}`
+        : '';
+      covEl.textContent = `Sheet: ${spec.pageWmm.toFixed(0)}×${spec.pageHmm.toFixed(0)} mm (${spec.paperLabel}) · Scale 1:${spec.scale} (1 m = ${spec.mmPerM.toFixed(2)} mm) · Covers ${spec.worldW.toFixed(1)} × ${spec.worldH.toFixed(1)} m${pngNote}`;
+    }
+
+    const cvs = document.getElementById('sePreviewCanvas');
+    if (!cvs) return;
+    const ctx = cvs.getContext('2d');
+    const cw = cvs.width, ch = cvs.height;
+    const isDark = state.theme === 'dark';
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = isDark ? '#181715' : '#f0ede5';
+    ctx.fillRect(0, 0, cw, ch);
+
+    const kFit = Math.min((cw - 24) / spec.pageWmm, (ch - 18) / spec.pageHmm);
+    const sw = spec.pageWmm * kFit;
+    const sh = spec.pageHmm * kFit;
+    const sx = (cw - sw) * 0.5;
+    const sy = (ch - sh) * 0.5;
+
+    // Sheet background + 6mm border
+    ctx.fillStyle = spec.lightPaper ? '#ffffff' : (isDark ? '#21201d' : '#fcfbf8');
+    ctx.strokeStyle = isDark ? '#504b42' : '#bdb5a5';
+    ctx.lineWidth = 1;
+    ctx.fillRect(sx, sy, sw, sh);
+    ctx.strokeRect(sx, sy, sw, sh);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sx, sy, sw, sh);
+    ctx.clip();
+
+    if (spec.includeTitleBlock) {
+      const m = 6 * kFit;
+      ctx.strokeStyle = isDark && !spec.lightPaper ? '#6d685f' : '#9c9587';
+      ctx.lineWidth = 0.7;
+      ctx.strokeRect(sx + m, sy + m, sw - m * 2, sh - m * 2);
+    }
+
+    const pxPerMPrev = spec.mmPerM * kFit;
+    if (spec.view === 'plan') {
+      const rRad = ((state.planRotationDeg || 0) * Math.PI) / 180;
+      const cR = Math.cos(rRad), sR = Math.sin(rRad);
+      const toP = (wx, wy) => {
+        const dx = wx - spec.cx, dy = wy - spec.cy;
+        const rx = dx * cR - dy * sR;
+        const ry = dx * sR + dy * cR;
+        return { x: sx + sw * 0.5 + rx * pxPerMPrev, y: sy + sh * 0.5 - ry * pxPerMPrev };
+      };
+      const sbPts = window.GROUNDWORK_SITE.siteBoundary || [];
+      if (sbPts.length >= 3) {
+        ctx.beginPath();
+        sbPts.forEach((pt, idx) => {
+          const q = toP(pt[0], pt[1]);
+          if (idx === 0) ctx.moveTo(q.x, q.y);
+          else ctx.lineTo(q.x, q.y);
+        });
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(108, 134, 105, 0.14)';
+        ctx.strokeStyle = isDark && !spec.lightPaper ? '#d4cec0' : '#4a453c';
+        ctx.lineWidth = 0.9;
+        ctx.fill();
+        ctx.stroke();
+      }
+      for (const vol of state.volumes) {
+        const dims = eng.getEffectiveDims(vol, state.useGross);
+        const q = toP(vol.x, vol.y);
+        const pw = dims.w * pxPerMPrev, pd = dims.d * pxPerMPrev;
+        ctx.save();
+        ctx.translate(q.x, q.y);
+        ctx.rotate(-((vol.rot || 0) + rRad));
+        ctx.fillStyle = prog.getSpaceStyle(vol).color;
+        ctx.globalAlpha = 0.72;
+        ctx.fillRect(-pw * 0.5, -pd * 0.5, pw, pd);
+        ctx.restore();
+      }
+    } else if (plane) {
+      const toSP = (s, z) => ({
+        x: sx + sw * 0.5 + (s - spec.cs) * pxPerMPrev,
+        y: sy + sh * 0.5 - (z - spec.cz) * pxPerMPrev
+      });
+      const halfSpan = Math.max(80, Math.min(260, spec.worldW * 0.55 + Math.abs(spec.cs)));
+      const { pts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 1.0);
+      if (pts.length > 1) {
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+          const q = toSP(p.s, p.z);
+          if (i === 0) ctx.moveTo(q.x, q.y);
+          else ctx.lineTo(q.x, q.y);
+        });
+        ctx.strokeStyle = isDark && !spec.lightPaper ? '#cbc4b7' : '#4e483e';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+      for (const vol of state.volumes) {
+        const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross, plane.projDepth || 18);
+        if (!sl || sl.kind !== 'cut') continue;
+        const p1 = toSP(sl.sMin, sl.zTop);
+        const p2 = toSP(sl.sMax, sl.zBase);
+        ctx.fillStyle = prog.getSpaceStyle(vol).color;
+        ctx.globalAlpha = 0.72;
+        ctx.fillRect(p1.x, p1.y, Math.max(2, p2.x - p1.x), Math.max(2, p2.y - p1.y));
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.restore();
+  }
+
+  function buildScaledSVG(cfg = scaledExportCfg) {
+    const spec = computeScaledExportSpec(cfg);
+    if (spec.view === 'section') {
+      return sectionView.exportSVG({
+        scale: spec.scale,
+        pageWmm: spec.pageWmm,
+        pageHmm: spec.pageHmm,
+        cs: spec.cs,
+        cz: spec.cz,
+        includeTitleBlock: spec.includeTitleBlock,
+        lightPaper: spec.lightPaper,
+        paperLabel: spec.paperLabel
+      });
+    }
+    return planView.exportSVG({
+      scale: spec.scale,
+      pageWmm: spec.pageWmm,
+      pageHmm: spec.pageHmm,
+      cx: spec.cx,
+      cy: spec.cy,
+      includeTitleBlock: spec.includeTitleBlock,
+      lightPaper: spec.lightPaper,
+      paperLabel: spec.paperLabel
+    });
+  }
+
+  function buildScaledPNGBlob(cfg = scaledExportCfg) {
+    const spec = computeScaledExportSpec(cfg);
+    const rendered = spec.view === 'section'
+      ? sectionView.renderScaledCanvas({
+        scale: spec.scale,
+        pageWmm: spec.pageWmm,
+        pageHmm: spec.pageHmm,
+        cs: spec.cs,
+        cz: spec.cz,
+        dpi: spec.dpi,
+        includeTitleBlock: spec.includeTitleBlock,
+        lightPaper: spec.lightPaper,
+        paperLabel: spec.paperLabel
+      })
+      : planView.renderScaledCanvas({
+        scale: spec.scale,
+        pageWmm: spec.pageWmm,
+        pageHmm: spec.pageHmm,
+        cx: spec.cx,
+        cy: spec.cy,
+        dpi: spec.dpi,
+        includeTitleBlock: spec.includeTitleBlock,
+        lightPaper: spec.lightPaper,
+        paperLabel: spec.paperLabel
+      });
+    return new Promise((resolve, reject) => {
+      rendered.canvas.toBlob(async (rawBlob) => {
+        if (!rawBlob) return reject(new Error('Failed to encode scaled PNG'));
+        const buf = await rawBlob.arrayBuffer();
+        const blob = injectPngDpi(buf, rendered.effectiveDpi);
+        resolve({ blob, spec, effectiveDpi: rendered.effectiveDpi, widthPx: rendered.widthPx, heightPx: rendered.heightPx });
+      }, 'image/png');
+    });
+  }
+
+  function printScaledSheet(cfg = scaledExportCfg) {
+    const spec = computeScaledExportSpec(cfg);
+    const svg = buildScaledSVG(spec);
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;';
+    document.body.appendChild(frame);
+    const doc = frame.contentDocument || frame.contentWindow.document;
+    doc.open();
+    doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Groundwork ${spec.view} 1:${spec.scale}</title><style>@page{size:${spec.pageWmm.toFixed(2)}mm ${spec.pageHmm.toFixed(2)}mm;margin:0;}html,body{margin:0;padding:0;width:${spec.pageWmm.toFixed(2)}mm;height:${spec.pageHmm.toFixed(2)}mm;overflow:hidden;background:#fff;}svg{display:block;width:${spec.pageWmm.toFixed(2)}mm;height:${spec.pageHmm.toFixed(2)}mm;}</style></head><body>${svg}</body></html>`);
+    doc.close();
+    setTimeout(() => {
+      try {
+        frame.contentWindow.focus();
+        frame.contentWindow.print();
+      } finally {
+        setTimeout(() => frame.remove(), 1500);
+      }
+    }, 100);
+  }
+
+  async function runScaledExport() {
+    const spec = computeScaledExportSpec(scaledExportCfg);
+    const plane = getActivePlane();
+    const tag = spec.view === 'section'
+      ? `section-${(plane ? plane.name : 'A').toLowerCase()}`
+      : 'plan';
+    const baseName = `groundwork-${tag}-1to${spec.scale}-${spec.paper.toLowerCase()}`;
+    if (spec.format === 'svg') {
+      const svg = buildScaledSVG(spec);
+      downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), `${baseName}.svg`);
+      closeScaledExportModal();
+      toast(`Exported Scaled SVG (1:${spec.scale} · ${spec.paperLabel})`);
+    } else if (spec.format === 'png') {
+      try {
+        const res = await buildScaledPNGBlob(spec);
+        downloadBlob(res.blob, `${baseName}-${res.effectiveDpi}dpi.png`);
+        closeScaledExportModal();
+        toast(`Exported Scaled PNG (1:${spec.scale} · ${res.widthPx}×${res.heightPx}px @ ${res.effectiveDpi} DPI)`);
+      } catch (err) {
+        toast('Scaled PNG export failed');
+      }
+    } else {
+      closeScaledExportModal();
+      printScaledSheet(spec);
+      toast(`Opened Print / PDF sheet (1:${spec.scale} · ${spec.paperLabel})`);
+    }
+  }
+
+  function syncScaledExportUI() {
+    if (!scaledExportModal) return;
+    scaledExportModal.querySelectorAll('[data-se-view]').forEach(b => b.classList.toggle('active', b.dataset.seView === scaledExportCfg.view));
+    scaledExportModal.querySelectorAll('[data-se-fmt]').forEach(b => b.classList.toggle('active', b.dataset.seFmt === scaledExportCfg.format));
+    scaledExportModal.querySelectorAll('[data-se-scale]').forEach(b => b.classList.toggle('active', Number(b.dataset.seScale) === Number(scaledExportCfg.scale)));
+    scaledExportModal.querySelectorAll('[data-se-orient]').forEach(b => b.classList.toggle('active', b.dataset.seOrient === scaledExportCfg.orient));
+    scaledExportModal.querySelectorAll('[data-se-center]').forEach(b => b.classList.toggle('active', b.dataset.seCenter === scaledExportCfg.centerMode));
+    scaledExportModal.querySelectorAll('[data-se-dpi]').forEach(b => b.classList.toggle('active', Number(b.dataset.seDpi) === Number(scaledExportCfg.dpi)));
+    const inSc = document.getElementById('inSeScale');
+    if (inSc && document.activeElement !== inSc) inSc.value = String(scaledExportCfg.scale);
+    const selP = document.getElementById('selSePaper');
+    if (selP) selP.value = scaledExportCfg.paper;
+    const chkTb = document.getElementById('chkSeTitleBlock');
+    if (chkTb) chkTb.checked = !!scaledExportCfg.includeTitleBlock;
+    const chkLp = document.getElementById('chkSeLightPaper');
+    if (chkLp) chkLp.checked = !!scaledExportCfg.lightPaper;
+    renderScaledExportPreview();
+  }
+
+  function openScaledExportModal(preferredView = null) {
+    closeAllModals();
+    if (preferredView === 'plan' || preferredView === 'section') {
+      scaledExportCfg.view = preferredView;
+    } else {
+      scaledExportCfg.view = state.layout === 'section' ? 'section' : 'plan';
+    }
+    scaledExportCfg.lightPaper = state.theme === 'dark';
+    if (scaledExportModal) scaledExportModal.classList.add('open');
+    syncScaledExportUI();
+  }
+  function closeScaledExportModal() {
+    if (scaledExportModal) scaledExportModal.classList.remove('open');
+  }
   function toggleShortcutsModal() {
     const wasOpen = shortcutsModal.classList.contains('open');
     closeAllModals();
@@ -7423,6 +8795,227 @@
     closeCustomBubbleModal();
     createCustomBubble({ name, ref, note, customColor, area, areaLocked, floors, floorHeight, roofType });
   });
+
+  // Split Mass Modal logic
+  let _splitModalState = {
+    volId: null,
+    totalArea: 36,
+    baseRef: 'B5',
+    baseShort: 'Sanitary',
+    count: 2,
+    dir: 'auto',
+    parts: []
+  };
+
+  function _computeSplitPreviewIndices(vol, count) {
+    const rootId = vol.splitRootId || vol.id;
+    const used = new Set();
+    for (const v of state.volumes) {
+      if (v.id !== vol.id && v.splitRootId === rootId && Number.isFinite(Number(v.splitIndex))) {
+        used.add(Number(v.splitIndex));
+      }
+    }
+    const nextIdx = () => { let k = 1; while (used.has(k)) k++; used.add(k); return k; };
+    const out = [];
+    if (vol.splitRootId && Number.isFinite(Number(vol.splitIndex)) && !used.has(Number(vol.splitIndex))) {
+      used.add(Number(vol.splitIndex));
+      out.push(Number(vol.splitIndex));
+    } else {
+      out.push(nextIdx());
+    }
+    for (let i = 1; i < count; i++) out.push(nextIdx());
+    return out;
+  }
+
+  function _buildEqualSplitParts(vol, count) {
+    const total = Math.max(2, Math.round(vol.area * 10) / 10);
+    const idxs = _computeSplitPreviewIndices(vol, count);
+    const baseShort = vol.baseShort || vol.short || vol.ref;
+    const baseRef = vol.baseRef || String(vol.ref || vol.id).split('.')[0];
+    const each = Math.round((total / count) * 10) / 10;
+    const parts = [];
+    let running = 0;
+    for (let i = 0; i < count; i++) {
+      const a = i === count - 1 ? Math.max(1, Math.round((total - running) * 10) / 10) : Math.max(1, each);
+      running += a;
+      parts.push({
+        ref: `${baseRef}.${idxs[i]}`,
+        label: `${baseShort} ${idxs[i]}`,
+        area: a
+      });
+    }
+    return parts;
+  }
+
+  function _updateSplitTotalIndicator() {
+    const lbl = document.getElementById('lblSplitTotalCheck');
+    if (!lbl) return;
+    const sum = _splitModalState.parts.reduce((s, p) => s + (Number(p.area) || 0), 0);
+    const target = _splitModalState.totalArea;
+    lbl.textContent = `${sum.toFixed(1)} / ${target.toFixed(1)} m²`;
+    const match = Math.abs(sum - target) < 0.25;
+    lbl.classList.toggle('ok', match);
+    lbl.classList.toggle('warn', !match);
+  }
+
+  function _renderSplitPartsRows() {
+    const listEl = document.getElementById('splitPartsList');
+    if (!listEl) return;
+    const totalSum = Math.max(1, _splitModalState.parts.reduce((s, p) => s + (Number(p.area) || 0), 0));
+    listEl.innerHTML = _splitModalState.parts.map((p, idx) => {
+      const pct = Math.round(((Number(p.area) || 0) / totalSum) * 100);
+      return `
+        <div class="split-part-row">
+          <span class="split-part-ref">${escapeHtml(p.ref)}</span>
+          <input type="text" data-splitlabel="${idx}" value="${escapeHtml(p.label)}" placeholder="Part label" />
+          <input type="number" data-splitarea="${idx}" min="1" max="5000" step="0.5" value="${p.area.toFixed(1)}" />
+          <span class="split-part-pct" data-splitpct="${idx}">${pct}%</span>
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('[data-splitlabel]').forEach(inp => {
+      inp.addEventListener('input', (e) => {
+        const i = parseInt(inp.dataset.splitlabel, 10);
+        if (_splitModalState.parts[i]) _splitModalState.parts[i].label = e.target.value;
+      });
+    });
+
+    listEl.querySelectorAll('[data-splitarea]').forEach(inp => {
+      inp.addEventListener('input', (e) => {
+        const i = parseInt(inp.dataset.splitarea, 10);
+        const val = Math.max(1, parseFloat(e.target.value) || 1);
+        const parts = _splitModalState.parts;
+        if (!parts[i]) return;
+        parts[i].area = Math.round(val * 10) / 10;
+
+        const keepTotal = document.getElementById('chkSplitKeepTotal') && document.getElementById('chkSplitKeepTotal').checked;
+        if (keepTotal && parts.length >= 2) {
+          const others = parts.map((_, j) => j).filter(j => j !== i);
+          const remaining = Math.max(others.length, Math.round((_splitModalState.totalArea - parts[i].area) * 10) / 10);
+          const othersSum = others.reduce((s, j) => s + parts[j].area, 0);
+          let assigned = 0;
+          others.forEach((j, k) => {
+            if (k === others.length - 1) {
+              parts[j].area = Math.max(1, Math.round((remaining - assigned) * 10) / 10);
+            } else {
+              const share = othersSum > 0 ? (parts[j].area / othersSum) : (1 / others.length);
+              parts[j].area = Math.max(1, Math.round(remaining * share * 10) / 10);
+              assigned += parts[j].area;
+            }
+            const otherInp = listEl.querySelector(`[data-splitarea="${j}"]`);
+            if (otherInp && document.activeElement !== otherInp) {
+              otherInp.value = parts[j].area.toFixed(1);
+            }
+          });
+        }
+        const curSum = Math.max(1, parts.reduce((s, p) => s + (Number(p.area) || 0), 0));
+        parts.forEach((p, j) => {
+          const pctEl = listEl.querySelector(`[data-splitpct="${j}"]`);
+          if (pctEl) pctEl.textContent = `${Math.round((p.area / curSum) * 100)}%`;
+        });
+        _updateSplitTotalIndicator();
+      });
+    });
+
+    _updateSplitTotalIndicator();
+  }
+
+  function _setSplitModalCount(nextCount) {
+    const vol = getVolume(_splitModalState.volId);
+    if (!vol) return;
+    const count = Math.max(2, Math.min(10, Math.round(parseFloat(nextCount) || 2)));
+    _splitModalState.count = count;
+    const inCnt = document.getElementById('inSplitCount');
+    if (inCnt) inCnt.value = String(count);
+    if (splitMassModal) {
+      splitMassModal.querySelectorAll('[data-splitcount]').forEach(b => {
+        b.classList.toggle('active', parseInt(b.dataset.splitcount, 10) === count);
+      });
+    }
+    _splitModalState.parts = _buildEqualSplitParts(vol, count);
+    _renderSplitPartsRows();
+  }
+
+  function openSplitMassModal(volId) {
+    const targetId = volId || (state.selectedIds && state.selectedIds[0]);
+    const vol = getVolume(targetId);
+    if (!vol || !splitMassModal) {
+      toast('Select a single mass first to split');
+      return;
+    }
+    closeAllModals();
+    const baseRef = vol.baseRef || String(vol.ref || vol.id).split('.')[0];
+    const baseShort = vol.baseShort || vol.short || baseRef;
+    _splitModalState = {
+      volId: vol.id,
+      totalArea: Math.round(vol.area * 10) / 10,
+      baseRef,
+      baseShort,
+      count: 2,
+      dir: 'auto',
+      parts: _buildEqualSplitParts(vol, 2)
+    };
+    const titleEl = document.getElementById('splitMassModalTitle');
+    if (titleEl) titleEl.textContent = `Split Mass — ${vol.ref} ${vol.short}`;
+    const infoEl = document.getElementById('splitSourceInfo');
+    if (infoEl) {
+      infoEl.innerHTML = `Source: <strong>${escapeHtml(vol.name)}</strong> · ${vol.area.toFixed(1)} m² · ${Math.max(1, vol.floors || 1)} floor${(vol.floors || 1) > 1 ? 's' : ''}. Each split part stays linked to program totals and can move anywhere on site.`;
+    }
+    const chkKeep = document.getElementById('chkSplitKeepTotal');
+    if (chkKeep) chkKeep.checked = true;
+    const inCnt = document.getElementById('inSplitCount');
+    if (inCnt) inCnt.value = '2';
+    splitMassModal.querySelectorAll('[data-splitcount]').forEach(b => {
+      b.classList.toggle('active', parseInt(b.dataset.splitcount, 10) === 2);
+    });
+    splitMassModal.querySelectorAll('[data-splitdir]').forEach(b => {
+      b.classList.toggle('active', b.dataset.splitdir === 'auto');
+    });
+    _renderSplitPartsRows();
+    splitMassModal.classList.add('open');
+  }
+
+  function closeSplitMassModal() {
+    if (splitMassModal) splitMassModal.classList.remove('open');
+  }
+
+  if (splitMassModal) {
+    document.getElementById('btnCloseSplitModal').addEventListener('click', closeSplitMassModal);
+    document.getElementById('btnCancelSplitModal').addEventListener('click', closeSplitMassModal);
+    splitMassModal.addEventListener('click', (e) => {
+      if (e.target === splitMassModal) closeSplitMassModal();
+    });
+    splitMassModal.querySelectorAll('[data-splitcount]').forEach(btn => {
+      btn.addEventListener('click', () => _setSplitModalCount(parseInt(btn.dataset.splitcount, 10)));
+    });
+    document.getElementById('inSplitCount').addEventListener('change', (e) => {
+      _setSplitModalCount(e.target.value);
+    });
+    splitMassModal.querySelectorAll('[data-splitdir]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        _splitModalState.dir = btn.dataset.splitdir || 'auto';
+        splitMassModal.querySelectorAll('[data-splitdir]').forEach(b => {
+          b.classList.toggle('active', b === btn);
+        });
+      });
+    });
+    document.getElementById('btnSplitEqualize').addEventListener('click', () => {
+      const vol = getVolume(_splitModalState.volId);
+      if (vol) {
+        _splitModalState.parts = _buildEqualSplitParts(vol, _splitModalState.count);
+        _renderSplitPartsRows();
+      }
+    });
+    document.getElementById('splitMassForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const vid = _splitModalState.volId;
+      const dir = _splitModalState.dir;
+      const parts = _splitModalState.parts.map(p => ({ area: p.area, label: p.label }));
+      closeSplitMassModal();
+      splitVolume(vid, parts, { dir });
+    });
+  }
 
   document.getElementById('btnExportMenu').addEventListener('click', openProjectModal);
   document.getElementById('btnCloseProjectModal').addEventListener('click', closeProjectModal);
@@ -7476,6 +9069,58 @@
     downloadBlob(new Blob([sectionView.exportSVG()], { type: 'image/svg+xml' }), 'groundwork-section.svg');
     toast('Exported Section SVG');
   });
+  const actScaledEl = document.getElementById('actScaledExport');
+  if (actScaledEl) {
+    actScaledEl.addEventListener('click', () => openScaledExportModal());
+  }
+  if (scaledExportModal) {
+    document.getElementById('btnCloseScaledExport').addEventListener('click', closeScaledExportModal);
+    document.getElementById('btnCancelScaledExport').addEventListener('click', closeScaledExportModal);
+    scaledExportModal.addEventListener('click', (e) => {
+      if (e.target === scaledExportModal) closeScaledExportModal();
+    });
+    scaledExportModal.querySelectorAll('[data-se-view]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.view = b.dataset.seView; syncScaledExportUI(); });
+    });
+    scaledExportModal.querySelectorAll('[data-se-fmt]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.format = b.dataset.seFmt; syncScaledExportUI(); });
+    });
+    scaledExportModal.querySelectorAll('[data-se-scale]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.scale = Number(b.dataset.seScale) || 500; syncScaledExportUI(); });
+    });
+    scaledExportModal.querySelectorAll('[data-se-orient]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.orient = b.dataset.seOrient; syncScaledExportUI(); });
+    });
+    scaledExportModal.querySelectorAll('[data-se-center]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.centerMode = b.dataset.seCenter; syncScaledExportUI(); });
+    });
+    scaledExportModal.querySelectorAll('[data-se-dpi]').forEach(b => {
+      b.addEventListener('click', () => { scaledExportCfg.dpi = Number(b.dataset.seDpi) || 300; syncScaledExportUI(); });
+    });
+    const inScEl = document.getElementById('inSeScale');
+    if (inScEl) {
+      inScEl.addEventListener('input', () => {
+        const v = Number(inScEl.value);
+        if (Number.isFinite(v) && v >= 10) {
+          scaledExportCfg.scale = Math.min(10000, v);
+          syncScaledExportUI();
+        }
+      });
+    }
+    const selPapEl = document.getElementById('selSePaper');
+    if (selPapEl) {
+      selPapEl.addEventListener('change', () => { scaledExportCfg.paper = selPapEl.value; syncScaledExportUI(); });
+    }
+    const chkTbEl = document.getElementById('chkSeTitleBlock');
+    if (chkTbEl) {
+      chkTbEl.addEventListener('change', () => { scaledExportCfg.includeTitleBlock = chkTbEl.checked; renderScaledExportPreview(); });
+    }
+    const chkLpEl = document.getElementById('chkSeLightPaper');
+    if (chkLpEl) {
+      chkLpEl.addEventListener('change', () => { scaledExportCfg.lightPaper = chkLpEl.checked; renderScaledExportPreview(); });
+    }
+    document.getElementById('btnRunScaledExport').addEventListener('click', () => { runScaledExport(); });
+  }
   document.getElementById('actStarterLayout').addEventListener('click', () => { closeProjectModal(); placeStarterProgram(); });
   document.getElementById('actClearBoard').addEventListener('click', () => { closeProjectModal(); clearBoard(); });
 
@@ -7484,15 +9129,18 @@
     state.tool = toolName;
     planView.dimDraft = null;
     planView.lineDraft = null;
+    if (toolName !== 'line') planView.penDraft = null;
     planView.polyDraft = [];
     planView.waterDraft = [];
     view3D.dimDraft = null;
     sectionView.dimDraft = null;
     sectionView.lineDraft = null;
+    if (toolName !== 'line') sectionView.penDraft = null;
     refreshAll();
     const names = {
       select: 'Select tool (V)',
       terrain: 'Terrain Pad / Retaining Wall tool (P)',
+      terrace: 'Parametric Stepped Terrace tool (Shift+T)',
       slab: 'Cantilever / Lifted Slab Terrace tool (Shift+P)',
       canopy: 'Semi-Open Shade Canopy tool (Y)',
       ramp: 'Parametric Ramp tool (K)',
@@ -7515,7 +9163,7 @@
 
   // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && (projectModal.classList.contains('open') || shortcutsModal.classList.contains('open') || customBubbleModal.classList.contains('open'))) {
+    if (e.key === 'Escape' && (projectModal.classList.contains('open') || (scaledExportModal && scaledExportModal.classList.contains('open')) || shortcutsModal.classList.contains('open') || customBubbleModal.classList.contains('open') || (splitMassModal && splitMassModal.classList.contains('open')))) {
       closeAllModals();
       return;
     }
@@ -7552,6 +9200,7 @@
     if (k === 'v') { setTool('select'); }
     else if (k === 'p' && e.shiftKey) { setTool('slab'); }
     else if (k === 'p') { setTool('terrain'); }
+    else if (k === 't' && e.shiftKey) { setTool('terrace'); }
     else if (k === 'y') { setTool('canopy'); }
     else if (k === 'k') { setTool('ramp'); }
     else if (k === 'j') { setTool('stair'); }
@@ -7560,6 +9209,14 @@
     else if (k === 'd') { setTool('dimension'); }
     else if (k === 'l') { setTool('line'); }
     else if (k === 'a') { setTool('text'); }
+    else if (k === 's' && e.shiftKey) {
+      if (state.selectedIds.length === 1) {
+        e.preventDefault();
+        openSplitMassModal(state.selectedIds[0]);
+      } else {
+        toast('Select a single mass to split');
+      }
+    }
     else if (k === 's') { toggleSnapLayer(); }
     else if (k === 'w') { toggleRainwaterLayer(); }
     else if (k === 'o') { toggleSunLayer(); }
@@ -7642,8 +9299,16 @@
         removeVolumes(state.selectedIds);
       } else if (state.selectedItem) {
         e.preventDefault();
-        if (state.selectedItem.kind === 'dim') deleteDimension(state.selectedItem.id);
-        else if (state.selectedItem.kind === 'line' || state.selectedItem.kind === 'text') deleteAnnotation(state.selectedItem.id);
+        if (state.selectedItem.kind === 'line') {
+          const selAnn = (state.annotations || []).find(a => a.id === state.selectedItem.id);
+          const av = selAnn && selAnn.view === 'section' ? sectionView : planView;
+          if (av && typeof av.deleteSelectedAnchor === 'function' && av.deleteSelectedAnchor()) {
+            return;
+          }
+          deleteAnnotation(state.selectedItem.id);
+        }
+        else if (state.selectedItem.kind === 'dim') deleteDimension(state.selectedItem.id);
+        else if (state.selectedItem.kind === 'text') deleteAnnotation(state.selectedItem.id);
         else if (state.selectedItem.kind === 'terrain') deleteTerrainMod(state.selectedItem.id);
         else if (state.selectedItem.kind === 'circulation') deleteCirculation(state.selectedItem.id);
         else if (state.selectedItem.kind === 'slab') deleteSlab(state.selectedItem.id);
@@ -7688,6 +9353,7 @@
     snapVolumeToNearest,
     matchNearestAngle,
     addTerrainMod,
+    createTerraceForD1,
     updateTerrainMod,
     deleteTerrainMod,
     addCirculation,
@@ -7705,6 +9371,9 @@
     addSectionPlane,
     groupSelected,
     ungroupSelected,
+    splitVolume,
+    mergeSplitVolumes,
+    openSplitMassModal,
     captureGroupTransformOrigin,
     applyGroupTransform,
     rotateSelectedGroup,
@@ -7728,6 +9397,7 @@
     getSunAnalysis,
     setRenderMode,
     triggerManualSync,
+    refreshAll,
     setTool,
     duplicateForAltCopy,
     addRefImage,
@@ -7756,6 +9426,8 @@
     addSectionDimension,
     updateDimension,
     addAnnotation,
+    bringAnnotationFront,
+    sendAnnotationBack,
     updateAnnotation,
     set3DProjection,
     saveViewportView,
@@ -7763,10 +9435,15 @@
     deleteViewportView,
     renameViewportView,
     toggleViewsPopover,
+    toggleSecCutFillPopover,
+    openScaledExportModal,
+    computeScaledExportSpec,
+    buildScaledSVG,
+    buildScaledPNGBlob,
+    injectPngDpi,
     planView,
     view3D,
     sectionView,
-    refreshAll,
     exportPlanSVG: () => planView.exportSVG(),
     exportSectionSVG: () => sectionView.exportSVG()
   };

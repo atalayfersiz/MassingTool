@@ -32,7 +32,7 @@
         const py = Array.isArray(p) ? p[1] : p.y;
         return `${(Number(px) || 0).toFixed(3)},${(Number(py) || 0).toFixed(3)}`;
       }).join(';');
-      return `${m.id || ''}|${m.mode || 'flatten'}|${m.retainingWalls !== false ? 1 : 0}|${(Number(m.targetZ) || 0).toFixed(3)}|${(Number(m.deltaZ) || 0).toFixed(3)}|${(Number(m.batterSlope) || 0).toFixed(3)}|${pts}`;
+      return `${m.id || ''}|${m.mode || 'flatten'}|${m.retainingWalls !== false ? 1 : 0}|${(Number(m.targetZ) || 0).toFixed(3)}|${(Number(m.deltaZ) || 0).toFixed(3)}|${(Number(m.batterSlope) || 0).toFixed(3)}|${m.terraceMode || ''}|${m.stepCount || 0}|${(Number(m.maxRiserH) || 0).toFixed(3)}|${m.stepDir || ''}|${m.riserStyle || ''}|${(Number(m.zOffset) || 0).toFixed(3)}|${m.programRef || ''}|${pts}`;
     }).join('||');
   }
 
@@ -118,27 +118,293 @@
     return mod._bbox;
   }
 
+  function _polyXY(pt) {
+    return Array.isArray(pt) ? { x: Number(pt[0]) || 0, y: Number(pt[1]) || 0 } : { x: Number(pt.x) || 0, y: Number(pt.y) || 0 };
+  }
+
+  function _polyAreaAndCentroid(pts) {
+    const n = pts.length;
+    if (n < 3) return { area: 0, cx: 0, cy: 0 };
+    let area2 = 0, cxSum = 0, cySum = 0;
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const cr = a.x * b.y - b.x * a.y;
+      area2 += cr;
+      cxSum += (a.x + b.x) * cr;
+      cySum += (a.y + b.y) * cr;
+    }
+    const area = Math.abs(area2) * 0.5;
+    if (area < 1e-6) {
+      let sx = 0, sy = 0;
+      for (const p of pts) { sx += p.x; sy += p.y; }
+      return { area: 0, cx: sx / n, cy: sy / n };
+    }
+    const inv = 1 / (3 * area2);
+    return { area, cx: cxSum * inv, cy: cySum * inv };
+  }
+
+  function _clipPolyBySlab(pts, cx, cy, dx, dy, sMin, sMax) {
+    const clipHalf = (poly, isLower, bound) => {
+      const out = [];
+      const n = poly.length;
+      if (n < 3) return out;
+      const fn = (p) => {
+        const s = (p.x - cx) * dx + (p.y - cy) * dy;
+        return isLower ? (s - bound) : (bound - s);
+      };
+      for (let i = 0; i < n; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % n];
+        const fa = fn(a);
+        const fb = fn(b);
+        const inA = fa >= -1e-6;
+        const inB = fb >= -1e-6;
+        if (inA && inB) {
+          out.push(b);
+        } else if (inA && !inB) {
+          const denom = fa - fb;
+          const t = Math.abs(denom) > 1e-9 ? Math.max(0, Math.min(1, fa / denom)) : 0.5;
+          out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+        } else if (!inA && inB) {
+          const denom = fa - fb;
+          const t = Math.abs(denom) > 1e-9 ? Math.max(0, Math.min(1, fa / denom)) : 0.5;
+          out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+          out.push(b);
+        }
+      }
+      const clean = [];
+      for (const p of out) {
+        if (!clean.length || Math.hypot(p.x - clean[clean.length - 1].x, p.y - clean[clean.length - 1].y) > 1e-4) {
+          clean.push(p);
+        }
+      }
+      if (clean.length >= 2 && Math.hypot(clean[0].x - clean[clean.length - 1].x, clean[0].y - clean[clean.length - 1].y) <= 1e-4) {
+        clean.pop();
+      }
+      return clean;
+    };
+    const r1 = clipHalf(pts, true, sMin);
+    return clipHalf(r1, false, sMax);
+  }
+
+  function _linePolyCutSegment(pts, cx, cy, dx, dy, sVal) {
+    const pxAxis = -dy, pyAxis = dx;
+    const hits = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const sa = (a.x - cx) * dx + (a.y - cy) * dy - sVal;
+      const sb = (b.x - cx) * dx + (b.y - cy) * dy - sVal;
+      if ((sa >= -1e-5 && sb <= 1e-5) || (sa <= 1e-5 && sb >= -1e-5)) {
+        const denom = sa - sb;
+        const t = Math.abs(denom) > 1e-9 ? Math.max(0, Math.min(1, sa / denom)) : 0.5;
+        const hx = a.x + (b.x - a.x) * t;
+        const hy = a.y + (b.y - a.y) * t;
+        const proj = (hx - cx) * pxAxis + (hy - cy) * pyAxis;
+        hits.push({ x: hx, y: hy, proj });
+      }
+    }
+    if (hits.length < 2) return null;
+    hits.sort((u, v) => u.proj - v.proj);
+    return { a: { x: hits[0].x, y: hits[0].y }, b: { x: hits[hits.length - 1].x, y: hits[hits.length - 1].y } };
+  }
+
+  function computeTerraceLayout(mod) {
+    if (!mod || !mod.pts || mod.pts.length < 3) return null;
+    if (mod._terraceLayout) return mod._terraceLayout;
+    const pts = mod.pts.map(_polyXY);
+    const { area, cx, cy } = _polyAreaAndCentroid(pts);
+    const h = 2.0;
+    const gx = (getOriginalGroundZ(cx + h, cy) - getOriginalGroundZ(cx - h, cy)) / (2 * h);
+    const gy = (getOriginalGroundZ(cx, cy + h) - getOriginalGroundZ(cx, cy - h)) / (2 * h);
+    const gLen = Math.hypot(gx, gy);
+    const downX = gLen > 1e-5 ? (-gx / gLen) : 0;
+    const downY = gLen > 1e-5 ? (-gy / gLen) : -1;
+
+    let dx = downX, dy = downY;
+    const sDir = mod.stepDir || 'auto';
+    if (sDir !== 'contour' && pts.length === 4 && mod.shape !== 'poly') {
+      const e01x = pts[1].x - pts[0].x, e01y = pts[1].y - pts[0].y;
+      const e01L = Math.hypot(e01x, e01y) || 1;
+      const ux = e01x / e01L, uy = e01y / e01L;
+      const vx = -uy, vy = ux;
+      let chosenX = ux, chosenY = uy;
+      if (sDir === 'along-w') {
+        chosenX = ux; chosenY = uy;
+      } else if (sDir === 'along-d') {
+        chosenX = vx; chosenY = vy;
+      } else {
+        const dotU = Math.abs(ux * gx + uy * gy);
+        const dotV = Math.abs(vx * gx + vy * gy);
+        if (dotV >= dotU) { chosenX = vx; chosenY = vy; }
+      }
+      if (chosenX * downX + chosenY * downY < 0) {
+        chosenX = -chosenX; chosenY = -chosenY;
+      }
+      dx = chosenX; dy = chosenY;
+    }
+
+    let sMin = Infinity, sMax = -Infinity;
+    for (const p of pts) {
+      const s = (p.x - cx) * dx + (p.y - cy) * dy;
+      if (s < sMin) sMin = s;
+      if (s > sMax) sMax = s;
+    }
+    const span = Math.max(0.5, sMax - sMin);
+    const probeZ = (sVal) => {
+      const midSlice = _clipPolyBySlab(pts, cx, cy, dx, dy, Math.max(sMin, sVal - 0.5), Math.min(sMax, sVal + 0.5));
+      if (midSlice.length >= 3) {
+        const c = _polyAreaAndCentroid(midSlice);
+        return getOriginalGroundZ(c.cx, c.cy);
+      }
+      return getOriginalGroundZ(cx + dx * sVal, cy + dy * sVal);
+    };
+    const zDrop = Math.abs(probeZ(sMin + span * 0.08) - probeZ(sMax - span * 0.08));
+
+    let N;
+    if (mod.terraceMode === 'count') {
+      N = Math.max(2, Math.min(16, Math.round(Number(mod.stepCount) || 5)));
+    } else {
+      const maxR = Math.max(0.3, Math.min(2.0, Number(mod.maxRiserH) || 0.85));
+      N = Math.max(2, Math.min(16, Math.ceil(Math.max(0.5, zDrop) / maxR)));
+    }
+
+    const benchSpan = span / N;
+    const zOffset = Number(mod.zOffset) || 0;
+    const tiers = [];
+    for (let i = 0; i < N; i++) {
+      const s0 = sMin + i * benchSpan;
+      const s1 = sMin + (i + 1) * benchSpan;
+      const poly = _clipPolyBySlab(pts, cx, cy, dx, dy, s0, s1);
+      const ac = _polyAreaAndCentroid(poly.length >= 3 ? poly : [
+        { x: cx + dx * s0, y: cy + dy * s0 },
+        { x: cx + dx * s1, y: cy + dy * s1 },
+        { x: cx + dx * s1 - dy * 0.5, y: cy + dy * s1 + dx * 0.5 }
+      ]);
+      let zSum = getOriginalGroundZ(ac.cx, ac.cy);
+      let zCnt = 1;
+      for (const vp of poly) {
+        zSum += getOriginalGroundZ(vp.x, vp.y);
+        zCnt++;
+      }
+      const tierZ = Math.round(((zSum / zCnt) + zOffset) * 100) / 100;
+      const divider = i < N - 1 ? _linePolyCutSegment(pts, cx, cy, dx, dy, s1) : null;
+      tiers.push({
+        index: i,
+        s0,
+        s1,
+        sMid: (s0 + s1) * 0.5,
+        poly,
+        area: ac.area,
+        cx: ac.cx,
+        cy: ac.cy,
+        z: tierZ,
+        edgeA: divider ? divider.a : null,
+        edgeB: divider ? divider.b : null
+      });
+    }
+
+    let sumRiser = 0, maxRiser = 0, zMinT = Infinity, zMaxT = -Infinity, totalBenchArea = 0;
+    for (let i = 0; i < tiers.length; i++) {
+      const tz = tiers[i].z;
+      if (tz < zMinT) zMinT = tz;
+      if (tz > zMaxT) zMaxT = tz;
+      totalBenchArea += tiers[i].area;
+      if (i > 0) {
+        const dh = Math.abs(tiers[i - 1].z - tz);
+        sumRiser += dh;
+        if (dh > maxRiser) maxRiser = dh;
+      }
+    }
+    const avgRiserH = tiers.length > 1 ? sumRiser / (tiers.length - 1) : 0;
+    const riserW = (mod.riserStyle === 'stone')
+      ? Math.min(benchSpan * 0.14, 0.22)
+      : Math.min(benchSpan * 0.36, Math.max(0.28, avgRiserH * 0.9));
+
+    const layout = {
+      cx, cy, area, dx, dy, sMin, sMax, span, benchSpan,
+      stepCount: N, tiers, riserW,
+      avgRiserH: Math.round(avgRiserH * 100) / 100,
+      maxRiserH: Math.round(maxRiser * 100) / 100,
+      totalBenchArea,
+      treadWidth: Math.round(benchSpan * 100) / 100,
+      zMin: zMinT,
+      zMax: zMaxT
+    };
+    mod._terraceLayout = layout;
+    return layout;
+  }
+
+  function evalTerrainModZ(mod, x, y, baseZ) {
+    if (!mod || !mod.pts || mod.pts.length < 3) return baseZ;
+    const orig = Number.isFinite(baseZ) ? baseZ : getOriginalGroundZ(x, y);
+    if (mod.mode === 'terrace') {
+      const layout = computeTerraceLayout(mod);
+      if (!layout || !layout.tiers.length) return orig;
+      const evalInside = (px, py) => {
+        const s = (px - layout.cx) * layout.dx + (py - layout.cy) * layout.dy;
+        const N = layout.tiers.length;
+        const idx = Math.max(0, Math.min(N - 1, Math.floor((s - layout.sMin) / layout.benchSpan)));
+        const rw = layout.riserW;
+        const halfR = rw * 0.5;
+        if (rw > 0.02) {
+          const s0 = layout.tiers[idx].s0;
+          const s1 = layout.tiers[idx].s1;
+          if (idx > 0 && s - s0 < halfR) {
+            const t = (s - (s0 - halfR)) / rw;
+            const tc = Math.max(0, Math.min(1, t));
+            const u = tc * tc * (3 - 2 * tc);
+            return layout.tiers[idx - 1].z * (1 - u) + layout.tiers[idx].z * u;
+          }
+          if (idx < N - 1 && s1 - s < halfR) {
+            const t = (s - (s1 - halfR)) / rw;
+            const tc = Math.max(0, Math.min(1, t));
+            const u = tc * tc * (3 - 2 * tc);
+            return layout.tiers[idx].z * (1 - u) + layout.tiers[idx + 1].z * u;
+          }
+        }
+        return layout.tiers[idx].z;
+      };
+      if (pointInPolygon(x, y, mod.pts)) {
+        return evalInside(x, y);
+      }
+      const batter = Math.max(0, Number(mod.batterSlope) || 0);
+      if (batter > 0.05) {
+        const d = distPointToPolygonEdge(x, y, mod.pts);
+        if (d < batter) {
+          const target = evalInside(x, y);
+          const t = d / batter;
+          const u = t * t * (3 - 2 * t);
+          return target * (1 - u) + orig * u;
+        }
+      }
+      return orig;
+    }
+
+    const targetVal = mod.mode === 'offset' ? (orig + (Number(mod.deltaZ) || 0)) : Number(mod.targetZ);
+    if (!Number.isFinite(targetVal)) return orig;
+    if (pointInPolygon(x, y, mod.pts)) {
+      return targetVal;
+    }
+    const batter = Math.max(0, Number(mod.batterSlope) || 0);
+    if (batter > 0.05) {
+      const d = distPointToPolygonEdge(x, y, mod.pts);
+      if (d < batter) {
+        const t = d / batter;
+        const u = t * t * (3 - 2 * t);
+        return targetVal * (1 - u) + orig * u;
+      }
+    }
+    return orig;
+  }
+
   function _evalTerrainModsAt(x, y, baseZ) {
     let z = baseZ;
     for (const mod of _activeTerrainMods) {
       if (!mod || !mod.pts || mod.pts.length < 3) continue;
       const bb = _ensureModBBox(mod);
       if (x < bb.minX || x > bb.maxX || y < bb.minY || y > bb.maxY) continue;
-      const targetVal = mod.mode === 'offset' ? (z + (Number(mod.deltaZ) || 0)) : Number(mod.targetZ);
-      if (!Number.isFinite(targetVal)) continue;
-      if (pointInPolygon(x, y, mod.pts)) {
-        z = targetVal;
-      } else {
-        const batter = Math.max(0, Number(mod.batterSlope) || 0);
-        if (batter > 0.05) {
-          const d = distPointToPolygonEdge(x, y, mod.pts);
-          if (d < batter) {
-            const t = d / batter;
-            const u = t * t * (3 - 2 * t);
-            z = targetVal * (1 - u) + z * u;
-          }
-        }
-      }
+      z = evalTerrainModZ(mod, x, y, z);
     }
     return z;
   }
@@ -228,7 +494,10 @@
     _lastTerrainModSig = sig;
     _activeTerrainMods = nextMods;
     for (const m of _activeTerrainMods) {
-      if (m) delete m._bbox;
+      if (m) {
+        delete m._bbox;
+        delete m._terraceLayout;
+      }
     }
     _terrainVersion++;
     _clearTerrainCaches();
@@ -1165,6 +1434,8 @@
     isBuildingInsidePlot,
     minEdgeDistanceRects,
     computeEarthwork,
+    computeTerraceLayout,
+    evalTerrainModZ,
     getPlaneBasis,
     worldToPlane,
     planeToWorld,

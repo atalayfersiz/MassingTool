@@ -228,6 +228,11 @@
     return spaces;
   }
 
+  function getBaseRef(item) {
+    if (!item) return '';
+    return item.baseRef || String(item.ref || '').split('.')[0];
+  }
+
   function computeRelevance(spaceA, spaceB, activeKeywordIds) {
     if (!spaceA || !spaceB || spaceA.id === spaceB.id) {
       return { score: 0, sharedKeywords: [], hasDirectLink: false, hasConflict: false };
@@ -241,13 +246,15 @@
     const unionCount = new Set([...setA, ...setB]).size;
     const jaccard = unionCount > 0 ? shared.length / unionCount : 0;
 
+    const refA = getBaseRef(spaceA);
+    const refB = getBaseRef(spaceB);
     const hasDirectLink =
-      (spaceA.links && spaceA.links.includes(spaceB.ref)) ||
-      (spaceB.links && spaceB.links.includes(spaceA.ref));
+      (spaceA.links && spaceA.links.includes(refB)) ||
+      (spaceB.links && spaceB.links.includes(refA));
 
     const hasConflict =
-      (spaceA.separations && spaceA.separations.includes(spaceB.ref)) ||
-      (spaceB.separations && spaceB.separations.includes(spaceA.ref));
+      (spaceA.separations && spaceA.separations.includes(refB)) ||
+      (spaceB.separations && spaceB.separations.includes(refA));
 
     // Blend active keyword similarity with explicit roombook relationship
     let score = jaccard * 0.72 + Math.min(1, shared.length / 4) * 0.18 + (hasDirectLink ? 0.25 : 0);
@@ -283,6 +290,7 @@
     createCatalogSpaces,
     computeRelevance,
     getSpaceStyle,
-    isAreaLocked
+    isAreaLocked,
+    getBaseRef
   };
 })();

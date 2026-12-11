@@ -170,7 +170,7 @@
   function normalizeTerrainMod(raw) {
     const pts = Array.isArray(raw && raw.pts) ? raw.pts.map(p => ({ x: Number(_ptXY(p).x) || 0, y: Number(_ptXY(p).y) || 0 })) : [];
     const stats = getPolygonStats(pts);
-    const mode = raw && raw.mode === 'offset' ? 'offset' : 'flatten';
+    const mode = raw && ['terrace', 'offset', 'flatten'].includes(raw.mode) ? raw.mode : 'flatten';
     const targetZ = raw && Number.isFinite(Number(raw.targetZ)) ? Number(raw.targetZ) : Math.round(stats.avgOrigZ * 100) / 100;
     const deltaZ = raw && Number.isFinite(Number(raw.deltaZ)) ? Number(raw.deltaZ) : 0;
     let rotDeg = 0;
@@ -179,11 +179,14 @@
     } else if ((!raw || raw.shape !== 'poly') && pts.length === 4) {
       rotDeg = _normDeg180(Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x) * 180 / Math.PI);
     }
-    const retainingWalls = raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : false;
-    const defaultBatter = retainingWalls ? 0 : 2.4;
+    const isTerrace = mode === 'terrace';
+    const retainingWalls = isTerrace
+      ? false
+      : (raw && raw.retainingWalls !== undefined ? !!raw.retainingWalls : false);
+    const defaultBatter = isTerrace ? 1.8 : (retainingWalls ? 0 : 2.4);
     return {
       id: (raw && raw.id) || ('pad-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5)),
-      name: (raw && raw.name) || 'Terrain Pad',
+      name: (raw && raw.name) || (isTerrace ? 'Stepped Terrace' : 'Terrain Pad'),
       shape: raw && raw.shape === 'poly' ? 'poly' : 'rect',
       pts,
       rotDeg,
@@ -195,8 +198,15 @@
       wallThickness: raw && Number.isFinite(Number(raw.wallThickness)) ? Math.max(0.15, Math.min(1.5, Number(raw.wallThickness))) : 0.35,
       parapetHeight: (raw && raw.parapetHeight !== undefined && raw.parapetHeight !== '' && Number.isFinite(Number(raw.parapetHeight))) ? Math.max(0, Math.min(2.5, Number(raw.parapetHeight))) : 0.25,
       batterSlope: (raw && raw.batterSlope !== undefined && raw.batterSlope !== '' && Number.isFinite(Number(raw.batterSlope))) ? Math.max(0, Math.min(12, Number(raw.batterSlope))) : defaultBatter,
-      planted: !!(raw && raw.planted),
+      planted: isTerrace ? (raw && raw.planted !== undefined ? !!raw.planted : true) : !!(raw && raw.planted),
       plantStyle: (raw && ['terrace', 'meadow', 'orchard'].includes(raw.plantStyle)) ? raw.plantStyle : 'terrace',
+      terraceMode: (raw && raw.terraceMode === 'count') ? 'count' : 'auto-riser',
+      stepCount: (raw && Number.isFinite(Number(raw.stepCount))) ? Math.max(2, Math.min(16, Math.round(Number(raw.stepCount)))) : 5,
+      maxRiserH: (raw && Number.isFinite(Number(raw.maxRiserH))) ? Math.max(0.3, Math.min(2.0, Number(raw.maxRiserH))) : 0.85,
+      stepDir: (raw && ['auto', 'contour', 'along-w', 'along-d'].includes(raw.stepDir)) ? raw.stepDir : 'auto',
+      riserStyle: (raw && raw.riserStyle === 'stone') ? 'stone' : 'vegetated',
+      zOffset: (raw && Number.isFinite(Number(raw.zOffset))) ? Math.max(-6, Math.min(6, Number(raw.zOffset))) : 0,
+      programRef: (raw && raw.programRef) ? String(raw.programRef) : null,
       groupId: (raw && raw.groupId) ? String(raw.groupId) : null
     };
   }
@@ -430,13 +440,15 @@
     }
     const e = eng();
     const ver = e.getTerrainVersion ? e.getTerrainVersion() : 0;
-    const ewKey = `${ver}|${mod.mode}|${(Number(mod.targetZ) || 0).toFixed(3)}|${(Number(mod.deltaZ) || 0).toFixed(3)}|${mod.retainingWalls !== false}|${(Number(mod.parapetHeight) || 0).toFixed(3)}|${mod.pts.map(p => (Number(p.x) || 0).toFixed(2) + ',' + (Number(p.y) || 0).toFixed(2)).join(';')}`;
+    const ewKey = `${ver}|${mod.mode}|${(Number(mod.targetZ) || 0).toFixed(3)}|${(Number(mod.deltaZ) || 0).toFixed(3)}|${mod.retainingWalls !== false}|${(Number(mod.parapetHeight) || 0).toFixed(3)}|${mod.terraceMode || ''}|${mod.stepCount || 0}|${(Number(mod.maxRiserH) || 0).toFixed(3)}|${mod.stepDir || ''}|${mod.riserStyle || ''}|${(Number(mod.zOffset) || 0).toFixed(3)}|${mod.pts.map(p => (Number(p.x) || 0).toFixed(2) + ',' + (Number(p.y) || 0).toFixed(2)).join(';')}`;
     const cached = _modEwCache.get(ewKey);
     if (cached) return cached;
 
     const stats = getPolygonStats(mod.pts);
     const span = Math.max(stats.maxX - stats.minX, stats.maxY - stats.minY, 1);
-    const step = Math.max(0.45, Math.min(1.2, span / 22));
+    const step = mod.mode === 'terrace'
+      ? Math.max(0.35, Math.min(0.85, span / 26))
+      : Math.max(0.45, Math.min(1.2, span / 22));
     const dA = step * step;
 
     let cutVol = 0;
@@ -448,7 +460,9 @@
       for (let x = stats.minX + step * 0.5; x <= stats.maxX; x += step) {
         if (!e.pointInPolygon(x, y, mod.pts)) continue;
         const origZ = e.getOriginalGroundZ(x, y);
-        const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
+        const modZ = (e.evalTerrainModZ && mod.mode === 'terrace')
+          ? e.evalTerrainModZ(mod, x, y, origZ)
+          : (mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ);
         const diff = origZ - modZ;
         if (diff > 0) {
           cutVol += diff * dA;
@@ -463,7 +477,29 @@
 
     let maxWallHeight = 0;
     let wallArea = 0;
-    if (mod.retainingWalls !== false) {
+    let terraceMeta = {};
+    if (mod.mode === 'terrace' && e.computeTerraceLayout) {
+      const tl = e.computeTerraceLayout(mod);
+      if (tl) {
+        terraceMeta = {
+          stepCount: tl.stepCount,
+          avgRiserH: tl.avgRiserH,
+          maxRiserH: tl.maxRiserH,
+          treadWidth: tl.treadWidth
+        };
+        if (mod.riserStyle === 'stone') {
+          maxWallHeight = tl.maxRiserH || 0;
+          for (let i = 0; i < tl.tiers.length - 1; i++) {
+            const tCur = tl.tiers[i];
+            const tNext = tl.tiers[i + 1];
+            if (tCur.edgeA && tCur.edgeB) {
+              const eLen = Math.hypot(tCur.edgeB.x - tCur.edgeA.x, tCur.edgeB.y - tCur.edgeA.y);
+              wallArea += eLen * Math.abs(tCur.z - tNext.z);
+            }
+          }
+        }
+      }
+    } else if (mod.retainingWalls !== false) {
       const parapet = mod.parapetHeight || 0;
       for (let i = 0; i < mod.pts.length; i++) {
         const a = mod.pts[i];
@@ -489,6 +525,7 @@
 
     const ewRes = {
       ...stats,
+      ...terraceMeta,
       cutVol,
       fillVol,
       netVol: cutVol - fillVol,
@@ -578,6 +615,7 @@
     }
     const spans = [];
     const wallStations = [];
+    const riserMarks = [];
     const cutPolys = [];
     const fillPolys = [];
 
@@ -587,20 +625,37 @@
       if (sB - sA < 0.08) continue;
       const wpMid = e.planeToWorld((sA + sB) * 0.5, 0, basis);
       if (!e.pointInPolygon(wpMid.x, wpMid.y, mod.pts)) continue;
-      spans.push({ sMin: sA, sMax: sB });
-      const steps = Math.max(4, Math.min(60, Math.ceil((sB - sA) / 0.25)));
+      const steps = mod.mode === 'terrace'
+        ? Math.max(12, Math.min(120, Math.ceil((sB - sA) / 0.14)))
+        : Math.max(4, Math.min(60, Math.ceil((sB - sA) / 0.25)));
       const samples = [];
       for (let k = 0; k <= steps; k++) {
         const sv = sA + (sB - sA) * (k / steps);
         const wp = e.planeToWorld(sv, 0, basis);
         const origZ = e.getOriginalGroundZ(wp.x, wp.y);
-        const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
+        const modZ = (e.evalTerrainModZ && mod.mode === 'terrace')
+          ? e.evalTerrainModZ(mod, wp.x, wp.y, origZ)
+          : (mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ);
         samples.push({ s: sv, origZ, modZ });
       }
+      spans.push({ sMin: sA, sMax: sB, samples });
       cutPolys.push(..._extractDiffPolysFromSamples(samples, +1));
       fillPolys.push(..._extractDiffPolysFromSamples(samples, -1));
 
-      if (mod.retainingWalls !== false) {
+      if (mod.mode === 'terrace' && mod.riserStyle === 'stone') {
+        for (let k = 1; k < samples.length; k++) {
+          const dz = Math.abs(samples[k].modZ - samples[k - 1].modZ);
+          if (dz > 0.08) {
+            const zLow = Math.min(samples[k].modZ, samples[k - 1].modZ) - 0.15;
+            const zHigh = Math.max(samples[k].modZ, samples[k - 1].modZ) + 0.05;
+            if (!riserMarks.length || Math.abs(samples[k].s - riserMarks[riserMarks.length - 1].s) > 0.35) {
+              riserMarks.push({ s: (samples[k].s + samples[k - 1].s) * 0.5, zLow, zHigh });
+            }
+          }
+        }
+      }
+
+      if (mod.mode !== 'terrace' && mod.retainingWalls !== false) {
         const align = _cleanWallAlign(mod.wallAlign);
         const thick = mod.wallThickness || 0.35;
         const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
@@ -621,7 +676,7 @@
       }
     }
     if (spans.length === 0) return null;
-    return { mod, spans, cutPolys, fillPolys, wallStations };
+    return { mod, spans, cutPolys, fillPolys, wallStations, riserMarks };
   }
 
   /* ============================================================
@@ -1146,16 +1201,30 @@
     };
   }
 
+  function getVolBaseRef(vol) {
+    if (!vol) return '';
+    return vol.baseRef || String(vol.ref || '').split('.')[0];
+  }
+
   function isWetSpace(vol) {
     if (!vol) return false;
-    if (['A1', 'A2', 'A3', 'B3', 'B5', 'B6'].includes(vol.ref)) return true;
+    const bRef = getVolBaseRef(vol);
+    if (['A1', 'A2', 'A3', 'B3', 'B5', 'B6'].includes(bRef)) return true;
     const kws = vol.keywords || [];
     return kws.includes('wet-plumbing') || kws.includes('kitchen') || kws.includes('sanitary');
   }
 
   function getWetSpaceDailyL(vol) {
     const map = { A1: 120, A2: 120, A3: 150, B3: 350, B5: 250, B6: 140 };
-    return (vol && map[vol.ref]) || 120;
+    const bRef = getVolBaseRef(vol);
+    const baseL = (vol && map[bRef]) || 120;
+    if (vol && vol.splitRootId && window.GROUNDWORK_PROGRAM && Array.isArray(window.GROUNDWORK_PROGRAM.PROGRAM_TEMPLATES)) {
+      const tpl = window.GROUNDWORK_PROGRAM.PROGRAM_TEMPLATES.find(t => t.ref === bRef);
+      if (tpl && tpl.area > 0 && Number.isFinite(Number(vol.area))) {
+        return Math.max(30, Math.round(baseL * (Number(vol.area) / tpl.area)));
+      }
+    }
+    return baseL;
   }
 
   function computeRainwaterAnalysis(state, opts = {}) {
@@ -1200,8 +1269,8 @@
         let coeff = 0.30; // natural vegetated slope
         for (const m of mods) {
           if (e.pointInPolygon(wx, wy, m.pts)) {
-            coeff = Math.max(coeff, 0.72);
-          } else if (m.retainingWalls !== false && e.distPointToPolygonEdge(wx, wy, m.pts) < 1.15) {
+            coeff = Math.max(coeff, m.mode === 'terrace' ? 0.38 : 0.72);
+          } else if (m.mode !== 'terrace' && m.retainingWalls !== false && e.distPointToPolygonEdge(wx, wy, m.pts) < 1.15) {
             wallBump = Math.max(wallBump, 0.35 + (m.parapetHeight || 0) * 0.4);
           }
         }
@@ -1210,7 +1279,8 @@
         }
         for (const v of volumes) {
           if (e.pointInFootprint(wx, wy, v, useGross)) {
-            coeff = v.ref === 'D1' ? 0.38 : (v.ref === 'D10' ? 0.78 : 0.85);
+            const bRef = getVolBaseRef(v);
+            coeff = bRef === 'D1' ? 0.38 : (bRef === 'D10' ? 0.78 : 0.85);
             break;
           }
         }
@@ -1417,7 +1487,8 @@
     const riskVolumes = [];
     for (const v of volumes) {
       const dims = e.getEffectiveDims(v, useGross);
-      if (v.ref !== 'D1' && v.ref !== 'D10') {
+      const bRef = getVolBaseRef(v);
+      if (bRef !== 'D1' && bRef !== 'D10') {
         roofAreaM2 += dims.footprintArea;
       }
       const vAcc = sampleGridAcc(v.x, v.y);
@@ -1450,9 +1521,20 @@
     const totalStormM3 = siteWeightedC * ((intensity * duration) / 1000);
 
     // Full Kotagiri Water Collection & Greywater Routing System
-    const d7Vol = volumes.find(v => v.ref === 'D7');
-    const d1Vol = volumes.find(v => v.ref === 'D1');
-    const d6Vol = volumes.find(v => v.ref === 'D6');
+    const d7Vol = volumes.find(v => getVolBaseRef(v) === 'D7');
+    const d1Vol = volumes.find(v => getVolBaseRef(v) === 'D1');
+    const d1Terraces = mods.filter(m => m.programRef === 'D1');
+    const d1PrimaryMod = d1Terraces[0] || mods.find(m => m.mode === 'terrace') || null;
+    const d1Target = d1Vol
+      ? { x: d1Vol.x, y: d1Vol.y, zBase: d1Vol.zBase, area: e.getEffectiveDims(d1Vol, useGross).footprintArea }
+      : (d1PrimaryMod ? (() => {
+          const st1 = getPolygonStats(d1PrimaryMod.pts);
+          const sumA = d1Terraces.length
+            ? d1Terraces.reduce((s, m) => s + getPolygonStats(m.pts).padArea, 0)
+            : st1.padArea;
+          return { x: st1.cx, y: st1.cy, zBase: st1.avgOrigZ + (Number(d1PrimaryMod.zOffset) || 0), area: sumA };
+        })() : null);
+    const d6Vol = volumes.find(v => getVolBaseRef(v) === 'D6');
 
     const effectiveNodes = userNodes.map(n => ({ ...n, z: e.getGroundZ(n.x, n.y), virtual: false }));
     if (d7Vol) {
@@ -1505,7 +1587,8 @@
     const roofCaptureNodes = effectiveNodes.filter(n => n.kind === 'first-flush' || n.kind === 'check-soak' || n.kind === 'cistern');
 
     for (const v of volumes) {
-      if (v.ref === 'D1' || v.ref === 'D10') continue;
+      const bRef = getVolBaseRef(v);
+      if (bRef === 'D1' || bRef === 'D10') continue;
       const dims = e.getEffectiveDims(v, useGross);
       const vStorm = dims.footprintArea * 0.85 * ((intensity * duration) / 1000);
       const wr = v.waterRoute || { mode: 'auto', targetId: null };
@@ -1682,17 +1765,17 @@
       }
     }
 
-    if (d1Vol && reedBeds.length > 0) {
+    if (d1Target && reedBeds.length > 0) {
       const rb0 = reedBeds[0];
       routes.push({
         fromPt: { x: rb0.x, y: rb0.y },
-        toPt: { x: d1Vol.x, y: d1Vol.y },
+        toPt: { x: d1Target.x, y: d1Target.y },
         kind: 'irrigation',
         label: `${rb0.name} → D1 Terraces`,
-        uphillWarn: d1Vol.zBase > rb0.z + 1.0
+        uphillWarn: d1Target.zBase > rb0.z + 1.0
       });
     }
-    const d1AreaM2 = d1Vol ? e.getEffectiveDims(d1Vol, useGross).footprintArea : 200;
+    const d1AreaM2 = d1Target ? d1Target.area : 200;
     const terraceDemandDailyL = Math.round(d1AreaM2 * 4);
     const irrigationCoveragePct = terraceDemandDailyL > 0 ? Math.min(100, Math.round((greywaterDailyL / terraceDemandDailyL) * 100)) : 0;
 
@@ -1778,8 +1861,12 @@
     const site = window.GROUNDWORK_SITE;
 
     // Identify key anchors: D7 Water/Services, D1 Terraces, upper volumes, natural stream outlet
-    const d7 = volumes.find(v => v.ref === 'D7');
-    const d1 = volumes.find(v => v.ref === 'D1');
+    const d7 = volumes.find(v => getVolBaseRef(v) === 'D7');
+    const d1Mod = mods.find(m => m.programRef === 'D1') || mods.find(m => m.mode === 'terrace');
+    const d1 = volumes.find(v => getVolBaseRef(v) === 'D1') || (d1Mod ? (() => {
+      const st1 = getPolygonStats(d1Mod.pts);
+      return { x: st1.cx, y: st1.cy, zBase: st1.avgOrigZ };
+    })() : null);
     const sortedByZ = volumes.slice().sort((a, b) => (b.zBase || 0) - (a.zBase || 0));
     const upperRef = sortedByZ[0] || { x: -24, y: -12, zBase: 1984 };
     const midRef = d7 || sortedByZ[Math.floor(sortedByZ.length * 0.65)] || { x: 10, y: -4, zBase: 1973 };
@@ -1844,7 +1931,10 @@
 
     // 3. Greywater pipe: mid wet cluster -> Reed-bed (D7)
     const wetList = volumes.filter(isWetSpace);
-    const wetAnchor = wetList.find(v => v.ref === 'B3' || v.ref === 'B5') || wetList[0] || { x: cisternPt.x - 14, y: cisternPt.y - 16 };
+    const wetAnchor = wetList.find(v => {
+      const br = getVolBaseRef(v);
+      return br === 'B3' || br === 'B5';
+    }) || wetList[0] || { x: cisternPt.x - 14, y: cisternPt.y - 16 };
     waterways.push(normalizeWaterway({
       kind: 'greywater',
       name: 'Greywater Trunk Line',
@@ -1869,7 +1959,8 @@
     // Estimate suggested cistern capacity & reed-bed sizing
     let roofArea = 0;
     for (const v of volumes) {
-      if (v.ref !== 'D1' && v.ref !== 'D10') roofArea += e.getEffectiveDims(v, state.useGross).footprintArea;
+      const bRef = getVolBaseRef(v);
+      if (bRef !== 'D1' && bRef !== 'D10') roofArea += e.getEffectiveDims(v, state.useGross).footprintArea;
     }
     const cfg = (state && state.rainConfig) || { intensityMmHr: 50, durationHr: 1.0 };
     const stormVol = roofArea * 0.85 * ((cfg.intensityMmHr || 50) * (cfg.durationHr || 1.0) / 1000);
@@ -2056,15 +2147,16 @@
       sumSun += sunHours;
 
       const kws = m.vol.keywords || [];
+      const bRef = getVolBaseRef(m.vol);
       let briefFit = 'good';
       let fitNote = 'Balanced daylight';
-      if (m.vol.ref === 'C2' || kws.includes('dark-stable')) {
+      if (bRef === 'C2' || kws.includes('dark-stable')) {
         if (sunHours > 6.5) { briefFit = 'warn'; fitNote = 'High sun — add earth-shelter/shade for Seedbank'; warnCount++; }
         else fitNote = 'Low-gain sheltered exposure (good for Seedbank)';
-      } else if (m.vol.ref === 'D1' || kws.includes('daylit')) {
+      } else if (bRef === 'D1' || kws.includes('daylit')) {
         if (sunHours < 4.5) { briefFit = 'warn'; fitNote = 'Shaded (< 4.5h) — needs more direct daylight/sun'; warnCount++; }
-        else fitNote = m.vol.ref === 'D1' ? 'Strong terrace crop sun exposure' : 'Well daylit';
-      } else if (m.vol.ref === 'C1' || kws.includes('indirect-daylight')) {
+        else fitNote = bRef === 'D1' ? 'Strong terrace crop sun exposure' : 'Well daylit';
+      } else if (bRef === 'C1' || kws.includes('indirect-daylight')) {
         if (afternoonHrs >= 4) { briefFit = 'info'; fitNote = 'Strong afternoon sun — consider N/E glazing'; }
         else fitNote = 'Controlled indirect morning light';
       }

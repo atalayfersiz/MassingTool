@@ -16,6 +16,9 @@
       this.dragState = null;
       this.dimDraft = null;
       this.lineDraft = null;
+      this.penDraft = null;
+      this.selectedAnchor = null;
+      this.hoverPenHint = null;
       this.dimHitBoxes = [];
       this.annHitBoxes = [];
       this._refImgLockBtns = [];
@@ -36,6 +39,8 @@
       this._wheelSession = { mode: null, lastTs: 0 };
       this._refImgCache = new Map();
       this.imgCalibrate = null;
+      this._exportSize = null;
+      this._exportLightPaper = false;
       this._lastSecCursor = null;
 
       this._bindEvents();
@@ -68,9 +73,13 @@
       this.render();
     }
 
+    _getViewSize() {
+      if (this._exportSize) return { w: this._exportSize.w, h: this._exportSize.h };
+      return { w: this.canvas.clientWidth || 1, h: this.canvas.clientHeight || 1 };
+    }
+
     secToScreen(s, z) {
-      const w = this.canvas.clientWidth || 1;
-      const h = this.canvas.clientHeight || 1;
+      const { w, h } = this._getViewSize();
       return {
         x: w * 0.5 + (s - this.cam.cs) * this.cam.pxPerM,
         y: h * 0.5 - (z - this.cam.cz) * this.cam.pxPerM
@@ -78,8 +87,7 @@
     }
 
     screenToSec(sx, sy) {
-      const w = this.canvas.clientWidth || 1;
-      const h = this.canvas.clientHeight || 1;
+      const { w, h } = this._getViewSize();
       return {
         s: this.cam.cs + (sx - w * 0.5) / this.cam.pxPerM,
         z: this.cam.cz - (sy - h * 0.5) / this.cam.pxPerM
@@ -177,6 +185,21 @@
       this.canvas.addEventListener('dblclick', (e) => {
         const pos = this._getPointerPos(e);
         const state = this.api.getState();
+        if (state.tool !== 'line') {
+          const selAnn = this._getEditableLineAnnotation(state);
+          const epHit = this._hitTestSelectedLineEndpoint(pos.x, pos.y);
+          if (epHit && epHit.ann && epHit.handleKind === 'anchor' && Number.isInteger(epHit.idx)) {
+            this._toggleAnchorSmoothSec(epHit.ann, epHit.idx);
+            return;
+          }
+          if (selAnn && selAnn.anchors && selAnn.anchors.length >= 2) {
+            const segHit = this._hitTestLineSegment(selAnn, pos.x, pos.y, 9);
+            if (segHit) {
+              this._insertAnchorOnSecPath(selAnn, segHit.segIdx, segHit.t, true);
+              return;
+            }
+          }
+        }
         if (!state.layers.annotations) return;
         const annHit = this._hitTestAnnotations(pos.x, pos.y);
         if (annHit && annHit.kind === 'text') {
@@ -252,7 +275,7 @@
             origCs: this.cam.cs,
             origCz: this.cam.cz
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           return;
         }
 
@@ -295,9 +318,83 @@
           return;
         }
 
-        // Illustrator-style Pen Tool in Section (click for corners, click+drag for cubic Bézier curves, click 1st point to close, Enter/Esc to finish)
+        // Illustrator-style Pen Tool in Section (click for corners, click+drag for cubic Bézier curves,
+        // click vertex to delete/resume, Alt+Drag vertex for handles, Alt+Click vertex for corner, click segment to insert vertex)
         if (state.tool === 'line') {
           if (!this.penDraft || this.penDraft.planeId !== planeId) {
+            const epHit = this._hitTestSelectedLineEndpoint(pos.x, pos.y);
+            if (epHit && epHit.ann && epHit.ann.anchors && epHit.ann.anchors.length >= 2) {
+              const ann = epHit.ann;
+              if (epHit.handleKind === 'in' || epHit.handleKind === 'out') {
+                this.api.pushUndo();
+                this.dragState = {
+                  type: 'line-endpoint',
+                  annId: ann.id,
+                  handleKind: epHit.handleKind,
+                  idx: epHit.idx
+                };
+                try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+                this.render();
+                return;
+              }
+              if (epHit.handleKind === 'anchor' && Number.isInteger(epHit.idx)) {
+                const idx = epHit.idx;
+                this.selectedAnchor = { annId: ann.id, idx };
+                if (e.altKey) {
+                  this.api.pushUndo();
+                  this.dragState = {
+                    type: 'pen-convert-anchor',
+                    annId: ann.id,
+                    idx,
+                    startPos: pos,
+                    dragged: false
+                  };
+                  try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+                  this.render();
+                  return;
+                }
+                const isOpenEnd = !ann.closed && (idx === 0 || idx === ann.anchors.length - 1);
+                this.dragState = {
+                  type: 'pen-anchor-or-action',
+                  action: isOpenEnd ? 'resume' : 'delete',
+                  annId: ann.id,
+                  idx,
+                  startPos: pos,
+                  startSec: sec,
+                  origAnchor: { ...ann.anchors[idx] },
+                  undoPushed: false,
+                  dragged: false
+                };
+                try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+                this.render();
+                return;
+              }
+            }
+            const selAnn = this._getEditableLineAnnotation(state);
+            let segHit = (selAnn && selAnn.anchors && selAnn.anchors.length >= 2) ? this._hitTestLineSegment(selAnn, pos.x, pos.y, 9) : null;
+            if (!segHit && state.layers.annotations) {
+              const cands = (state.annotations || [])
+                .filter(a => a.view === 'section' && a.planeId === planeId && a.type === 'line' && a.anchors && a.anchors.length >= 2)
+                .sort((a, b) => ((a.front !== false ? 1 : 0) - (b.front !== false ? 1 : 0)) || ((a.zOrder || 0) - (b.zOrder || 0)));
+              for (let i = cands.length - 1; i >= 0; i--) {
+                segHit = this._hitTestLineSegment(cands[i], pos.x, pos.y, 8);
+                if (segHit) break;
+              }
+            }
+            if (segHit) {
+              const insertedIdx = this._insertAnchorOnSecPath(segHit.ann, segHit.segIdx, segHit.t, false);
+              if (insertedIdx !== null) {
+                this.dragState = {
+                  type: 'line-endpoint',
+                  annId: segHit.ann.id,
+                  handleKind: 'anchor',
+                  idx: insertedIdx
+                };
+                try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+                this.render();
+                return;
+              }
+            }
             this.penDraft = {
               planeId,
               anchors: [{ s: sec.s, z: sec.z, inS: 0, inZ: 0, outS: 0, outZ: 0 }],
@@ -305,7 +402,7 @@
               draggingHandle: true
             };
             this.dragState = { type: 'pen-handle', idx: 0 };
-            this.canvas.setPointerCapture(e.pointerId);
+            try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           } else {
             const first = this.penDraft.anchors[0];
             const firstScr = this.secToScreen(first.s, first.z);
@@ -327,7 +424,7 @@
             this.penDraft.cursor = { s: pt.s, z: pt.z };
             this.penDraft.draggingHandle = true;
             this.dragState = { type: 'pen-handle', idx: this.penDraft.anchors.length - 1 };
-            this.canvas.setPointerCapture(e.pointerId);
+            try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           }
           this.render();
           return;
@@ -345,11 +442,12 @@
           return;
         }
 
-        // Section Terrain Pad or Cantilever Slab draw tool
-        if (state.tool === 'terrain' || state.tool === 'slab') {
+        // Section Terrain Pad, Stepped Terrace, or Cantilever Slab draw tool
+        if (state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab') {
           const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
           this.dragState = {
             type: state.tool === 'slab' ? 'slab-sec-draw' : 'tmod-sec-draw',
+            toolKind: state.tool,
             startPos: pos,
             currPos: pos,
             startSec: sec,
@@ -357,7 +455,7 @@
             plane,
             basis
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -393,22 +491,37 @@
             dimId: dimEpHit.dim.id,
             endKey: dimEpHit.endpoint
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           return;
         }
 
         // 2. Selected pen / line annotation anchors & Bézier handles
         const lineEpHit = this._hitTestSelectedLineEndpoint(pos.x, pos.y);
         if (lineEpHit) {
+          if (lineEpHit.handleKind === 'anchor' && Number.isInteger(lineEpHit.idx)) {
+            this.selectedAnchor = { annId: lineEpHit.ann.id, idx: lineEpHit.idx };
+          }
           this.api.pushUndo();
-          this.dragState = {
-            type: 'line-endpoint',
-            annId: lineEpHit.ann.id,
-            endpoint: lineEpHit.endpoint,
-            handleKind: lineEpHit.handleKind,
-            idx: lineEpHit.idx
-          };
-          this.canvas.setPointerCapture(e.pointerId);
+          if (e.altKey && lineEpHit.handleKind === 'anchor' && Number.isInteger(lineEpHit.idx)) {
+            this.dragState = {
+              type: 'pen-convert-anchor',
+              annId: lineEpHit.ann.id,
+              idx: lineEpHit.idx,
+              startPos: pos,
+              dragged: false
+            };
+          } else {
+            this.dragState = {
+              type: 'line-endpoint',
+              annId: lineEpHit.ann.id,
+              endpoint: lineEpHit.endpoint,
+              handleKind: lineEpHit.handleKind,
+              idx: lineEpHit.idx,
+              moved: false
+            };
+          }
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+          this.render();
           return;
         }
 
@@ -438,7 +551,7 @@
               orig: { s1: targetDim.s1, z1: targetDim.z1, s2: targetDim.s2, z2: targetDim.z2 },
               altCopied
             };
-            this.canvas.setPointerCapture(e.pointerId);
+            try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
             this.render();
             return;
           }
@@ -477,7 +590,7 @@
                   },
               altCopied
             };
-            this.canvas.setPointerCapture(e.pointerId);
+            try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
             this.render();
             return;
           }
@@ -500,7 +613,7 @@
             startSec: sec,
             startDist: Math.max(0.2, Math.hypot(sec.s - im.s, sec.z - im.z))
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           return;
         }
 
@@ -570,7 +683,7 @@
               };
             }
           }
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -591,7 +704,7 @@
             sPos: circLiftHit.end === 'start' ? circLiftHit.cs.sStart : circLiftHit.cs.sEnd,
             autoTerrainZ: circLiftHit.cs.circ.autoTerrainZ
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -617,7 +730,7 @@
             origLocals,
             basis
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -641,9 +754,10 @@
             origPadZ: padHit.padZMid,
             padMidS: sp0 ? (sp0.sMin + sp0.sMax) * 0.5 : sec.s,
             origTargetZ: padHit.mod.targetZ,
-            origDeltaZ: padHit.mod.deltaZ || 0
+            origDeltaZ: padHit.mod.deltaZ || 0,
+            origZOffset: padHit.mod.zOffset || 0
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -665,7 +779,7 @@
             origZTop: slabHit.slab.zTop,
             midS: (slabHit.sMin + slabHit.sMax) * 0.5
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -686,7 +800,7 @@
             startZ: sec.z,
             origZEave: canopyHit.zEave
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -728,7 +842,7 @@
             basis,
             altCopied
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -754,7 +868,7 @@
             origZ: targetImg.z,
             altCopied
           };
-          this.canvas.setPointerCapture(e.pointerId);
+          try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
         }
@@ -769,7 +883,7 @@
           currPos: pos,
           shiftKey: !!e.shiftKey
         };
-        this.canvas.setPointerCapture(e.pointerId);
+        try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
         this.render();
       });
 
@@ -805,11 +919,39 @@
             this.render();
             return;
           }
+          const prevHintKey = this.hoverPenHint ? `${this.hoverPenHint.badge}:${Math.round(this.hoverPenHint.x)}:${Math.round(this.hoverPenHint.y)}` : '';
+          let nextHint = null;
+          if (state.tool === 'line' && !this.penDraft) {
+            const ep = this._hitTestSelectedLineEndpoint(pos.x, pos.y);
+            if (ep && ep.ann && ep.handleKind === 'anchor' && Number.isInteger(ep.idx)) {
+              const isOpenEnd = !ep.ann.closed && (ep.idx === 0 || ep.idx === ep.ann.anchors.length - 1);
+              nextHint = { x: pos.x, y: pos.y, badge: isOpenEnd ? '◇' : '−' };
+            } else if (ep && (ep.handleKind === 'in' || ep.handleKind === 'out')) {
+              nextHint = { x: pos.x, y: pos.y, badge: '●' };
+            } else {
+              const selAnn = this._getEditableLineAnnotation(state);
+              let seg = (selAnn && selAnn.anchors && selAnn.anchors.length >= 2) ? this._hitTestLineSegment(selAnn, pos.x, pos.y, 9) : null;
+              if (!seg && state.layers.annotations) {
+                const cands = (state.annotations || [])
+                  .filter(a => a.view === 'section' && a.planeId === planeId && a.type === 'line' && a.anchors && a.anchors.length >= 2);
+                for (let i = cands.length - 1; i >= 0; i--) {
+                  seg = this._hitTestLineSegment(cands[i], pos.x, pos.y, 8);
+                  if (seg) break;
+                }
+              }
+              if (seg) nextHint = { x: pos.x, y: pos.y, badge: '+' };
+            }
+          }
+          this.hoverPenHint = nextHint;
+          const nextHintKey = nextHint ? `${nextHint.badge}:${Math.round(nextHint.x)}:${Math.round(nextHint.y)}` : '';
+          if (prevHintKey !== nextHintKey) this.render();
+
           const hit = this._hitTestSlice(pos.x, pos.y, sec);
           this.hoverItem = hit ? { id: hit.slice.vol.id, mode: hit.mode } : null;
           if (this.spaceHeld) this.canvas.style.cursor = 'grab';
           else if (state.tool === 'text') this.canvas.style.cursor = 'text';
-          else if (state.tool === 'dimension' || state.tool === 'line') this.canvas.style.cursor = 'crosshair';
+          else if (state.tool === 'line') this.canvas.style.cursor = nextHint ? 'pointer' : 'crosshair';
+          else if (state.tool === 'dimension') this.canvas.style.cursor = 'crosshair';
           else if (this._hitTestSelectedDimEndpoint(pos.x, pos.y) || this._hitTestSelectedLineEndpoint(pos.x, pos.y) || this._hitTestDimTextBox(pos.x, pos.y)) this.canvas.style.cursor = 'pointer';
           else if (this._hitTestCircLiftHandle(pos.x, pos.y) || this._hitTestTerrainModSlice(sec) || this._hitTestSlabSlice(sec) || this._hitTestCanopySlice(sec)) this.canvas.style.cursor = 'ns-resize';
           else if (state.layers.annotations && this._hitTestAnnotations(pos.x, pos.y)) this.canvas.style.cursor = 'move';
@@ -879,7 +1021,56 @@
           return;
         }
 
+        if (this.dragState.type === 'pen-convert-anchor') {
+          const ann = state.annotations.find(a => a.id === this.dragState.annId);
+          if (!ann || !ann.anchors || !ann.anchors[this.dragState.idx]) return;
+          if (Math.hypot(pos.x - this.dragState.startPos.x, pos.y - this.dragState.startPos.y) > 3) {
+            this.dragState.dragged = true;
+          }
+          if (this.dragState.dragged) {
+            const anchors = ann.anchors.map(a => ({ ...a }));
+            const cur = anchors[this.dragState.idx];
+            const pt = e.shiftKey ? this._snapAngleSec(cur, sec, true) : sec;
+            const os = pt.s - cur.s;
+            const oz = pt.z - cur.z;
+            cur.outS = os;
+            cur.outZ = oz;
+            cur.inS = -os;
+            cur.inZ = -oz;
+            this.api.updateAnnotation(ann.id, { anchors }, { silentUndo: true });
+          }
+          return;
+        }
+
+        if (this.dragState.type === 'pen-anchor-or-action') {
+          const ann = state.annotations.find(a => a.id === this.dragState.annId);
+          if (!ann || !ann.anchors || !ann.anchors[this.dragState.idx]) return;
+          if (!this.dragState.dragged && Math.hypot(pos.x - this.dragState.startPos.x, pos.y - this.dragState.startPos.y) > 2.5) {
+            this.dragState.dragged = true;
+            if (!this.dragState.undoPushed) {
+              this.api.pushUndo();
+              this.dragState.undoPushed = true;
+            }
+          }
+          if (this.dragState.dragged) {
+            const anchors = ann.anchors.map(a => ({ ...a }));
+            const cur = anchors[this.dragState.idx];
+            let ds = sec.s - this.dragState.startSec.s;
+            let dz = sec.z - this.dragState.startSec.z;
+            if (e.shiftKey) { if (Math.abs(ds) >= Math.abs(dz)) dz = 0; else ds = 0; }
+            cur.s = this.dragState.origAnchor.s + ds;
+            cur.z = this.dragState.origAnchor.z + dz;
+            this.api.updateAnnotation(ann.id, {
+              anchors,
+              p1: { s: anchors[0].s, z: anchors[0].z },
+              p2: { s: anchors[anchors.length - 1].s, z: anchors[anchors.length - 1].z }
+            }, { silentUndo: true });
+          }
+          return;
+        }
+
         if (this.dragState.type === 'line-endpoint') {
+          this.dragState.moved = true;
           const ann = state.annotations.find(a => a.id === this.dragState.annId);
           if (!ann) return;
           if (ann.anchors && ann.anchors.length >= 2 && Number.isInteger(this.dragState.idx)) {
@@ -1156,9 +1347,11 @@
             this.snapGuides = [];
           }
           const effDz = rawZ - this.dragState.origPadZ;
-          const patch = this.dragState.mode === 'offset'
-            ? { deltaZ: Math.round((this.dragState.origDeltaZ + effDz) * 100) / 100 }
-            : { targetZ: Math.round((this.dragState.origTargetZ + effDz) * 100) / 100 };
+          const patch = this.dragState.mode === 'terrace'
+            ? { zOffset: Math.round(((this.dragState.origZOffset || 0) + effDz) * 100) / 100 }
+            : (this.dragState.mode === 'offset'
+              ? { deltaZ: Math.round((this.dragState.origDeltaZ + effDz) * 100) / 100 }
+              : { targetZ: Math.round((this.dragState.origTargetZ + effDz) * 100) / 100 });
           this.api.updateTerrainMod(this.dragState.modId, patch, { silentUndo: true, sourceView: 'section' });
           return;
         }
@@ -1197,11 +1390,22 @@
               supportMode: 'cantilever',
               rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10
             });
+          } else if (d.toolKind === 'terrace') {
+            this.api.addTerrainMod({
+              shape: 'poly',
+              pts,
+              mode: 'terrace',
+              planted: true,
+              plantStyle: 'terrace',
+              batterSlope: 1.8,
+              rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10,
+              retainingWalls: false
+            });
           } else {
             this.api.addTerrainMod({
               shape: 'poly',
               pts,
-              mode: 'level',
+              mode: 'flatten',
               targetZ: Math.round(d.currSec.z * 100) / 100,
               rotDeg: Math.round(((d.plane && d.plane.angleDeg) || 0) * 10) / 10,
               retainingWalls: false
@@ -1276,6 +1480,57 @@
         }
         if (this.dragState.type === 'pen-handle' && this.penDraft) {
           this.penDraft.draggingHandle = false;
+        }
+        if (this.dragState.type === 'pen-convert-anchor') {
+          const st = this.api.getState();
+          const ann = (st.annotations || []).find(a => a.id === this.dragState.annId);
+          if (ann && ann.anchors && ann.anchors[this.dragState.idx]) {
+            if (!this.dragState.dragged) {
+              const anchors = ann.anchors.map(a => ({ ...a }));
+              anchors[this.dragState.idx] = { ...anchors[this.dragState.idx], inS: 0, inZ: 0, outS: 0, outZ: 0 };
+              this.api.updateAnnotation(ann.id, { anchors }, { silentUndo: true, forceSidebar: true });
+            } else {
+              this.api.refreshAll({ forceSidebar: true });
+            }
+          }
+        }
+        if (this.dragState.type === 'pen-anchor-or-action') {
+          const st = this.api.getState();
+          const ann = (st.annotations || []).find(a => a.id === this.dragState.annId);
+          if (ann && ann.anchors) {
+            if (this.dragState.dragged) {
+              this.api.refreshAll({ forceSidebar: true });
+            } else if (this.dragState.action === 'delete' && ann.anchors.length > 2) {
+              const idx = this.dragState.idx;
+              const next = ann.anchors.filter((_, i) => i !== idx).map(a => ({ ...a }));
+              this.selectedAnchor = null;
+              this.api.updateAnnotation(ann.id, {
+                anchors: next,
+                p1: { s: next[0].s, z: next[0].z },
+                p2: { s: next[next.length - 1].s, z: next[next.length - 1].z }
+              }, { forceSidebar: true });
+            } else if (this.dragState.action === 'resume' && !ann.closed) {
+              let nextAnchors = ann.anchors.map(a => ({ ...a }));
+              if (this.dragState.idx === 0) {
+                nextAnchors = nextAnchors.reverse().map(a => ({
+                  ...a,
+                  inS: a.outS || 0, inZ: a.outZ || 0,
+                  outS: a.inS || 0, outZ: a.inZ || 0
+                }));
+              }
+              const lastA = nextAnchors[nextAnchors.length - 1];
+              this.penDraft = {
+                resumeAnnId: ann.id,
+                planeId: ann.planeId,
+                anchors: nextAnchors,
+                cursor: { s: lastA.s, z: lastA.z },
+                draggingHandle: false
+              };
+            }
+          }
+        }
+        if (this.dragState.type === 'line-endpoint' && !this.dragState.moved) {
+          this.api.refreshAll({ forceSidebar: true });
         }
         if (this.dragState.type === 'line-draw' && this.lineDraft && this.lineDraft.moved) {
           const p2 = this.lineDraft.p2;
@@ -1370,9 +1625,22 @@
         this.render();
         return;
       }
+      const resumeId = this.penDraft.resumeAnnId || null;
       const anchors = this.penDraft.anchors.map(a => ({ ...a }));
       const planeId = this.penDraft.planeId;
       this.penDraft = null;
+      if (resumeId) {
+        this.api.updateAnnotation(resumeId, {
+          anchors,
+          closed: !!closed,
+          p1: { s: anchors[0].s, z: anchors[0].z },
+          p2: { s: anchors[anchors.length - 1].s, z: anchors[anchors.length - 1].z }
+        }, { forceSidebar: true });
+        this.api.selectItem('line', resumeId);
+        this.selectedAnchor = { annId: resumeId, idx: anchors.length - 1 };
+        this.render();
+        return;
+      }
       const ann = this.api.addAnnotation({
         type: 'line',
         view: 'section',
@@ -1387,31 +1655,180 @@
         strokeWidth: 1.8,
         color: 'ink'
       });
-      if (ann) this.api.selectItem('line', ann.id);
+      if (ann) {
+        this.api.selectItem('line', ann.id);
+        this.selectedAnchor = { annId: ann.id, idx: anchors.length - 1 };
+      }
       this.render();
+    }
+
+    _getEditableLineAnnotation(state) {
+      const plane = this.api.getActivePlane();
+      if (!plane || !state || !state.layers.annotations) return null;
+      if (state.selectedItem && state.selectedItem.kind === 'line') {
+        return (state.annotations || []).find(a => a.id === state.selectedItem.id && a.view === 'section' && a.planeId === plane.id) || null;
+      }
+      const ms = state.multiSelected && state.multiSelected.annotation;
+      if (Array.isArray(ms) && ms.length === 1) {
+        return (state.annotations || []).find(a => a.id === ms[0] && a.view === 'section' && a.planeId === plane.id && a.type === 'line') || null;
+      }
+      return null;
+    }
+
+    _splitCubicSec(a, b, t) {
+      const clampedT = Math.max(0.05, Math.min(0.95, t));
+      const mt = 1 - clampedT;
+      const p0s = a.s, p0z = a.z;
+      const p1s = a.s + (a.outS || 0), p1z = a.z + (a.outZ || 0);
+      const p2s = b.s + (b.inS || 0), p2z = b.z + (b.inZ || 0);
+      const p3s = b.s, p3z = b.z;
+      const q0s = mt * p0s + clampedT * p1s, q0z = mt * p0z + clampedT * p1z;
+      const q1s = mt * p1s + clampedT * p2s, q1z = mt * p1z + clampedT * p2z;
+      const q2s = mt * p2s + clampedT * p3s, q2z = mt * p2z + clampedT * p3z;
+      const r0s = mt * q0s + clampedT * q1s, r0z = mt * q0z + clampedT * q1z;
+      const r1s = mt * q1s + clampedT * q2s, r1z = mt * q1z + clampedT * q2z;
+      const ss = mt * r0s + clampedT * r1s, sz = mt * r0z + clampedT * r1z;
+      return {
+        aOutS: q0s - p0s,
+        aOutZ: q0z - p0z,
+        mid: {
+          s: ss,
+          z: sz,
+          inS: r0s - ss,
+          inZ: r0z - sz,
+          outS: r1s - ss,
+          outZ: r1z - sz
+        },
+        bInS: q2s - p3s,
+        bInZ: q2z - p3z
+      };
+    }
+
+    _hitTestLineSegment(ann, sx, sy, tol = 9) {
+      if (!ann || !ann.anchors || ann.anchors.length < 2) return null;
+      const nSeg = ann.closed ? ann.anchors.length : ann.anchors.length - 1;
+      let best = null;
+      const steps = 16;
+      for (let k = 0; k < nSeg; k++) {
+        const a = ann.anchors[k];
+        const b = ann.anchors[(k + 1) % ann.anchors.length];
+        const p0 = this.secToScreen(a.s, a.z);
+        const c1 = this.secToScreen(a.s + (a.outS || 0), a.z + (a.outZ || 0));
+        const c2 = this.secToScreen(b.s + (b.inS || 0), b.z + (b.inZ || 0));
+        const p3 = this.secToScreen(b.s, b.z);
+        let prev = p0;
+        for (let stp = 1; stp <= steps; stp++) {
+          const t = stp / steps, mt = 1 - t;
+          const qx = mt * mt * mt * p0.x + 3 * mt * mt * t * c1.x + 3 * mt * t * t * c2.x + t * t * t * p3.x;
+          const qy = mt * mt * mt * p0.y + 3 * mt * mt * t * c1.y + 3 * mt * t * t * c2.y + t * t * t * p3.y;
+          const dist = this._distPointToSegment(sx, sy, prev.x, prev.y, qx, qy);
+          if (dist <= tol && (!best || dist < best.dist)) {
+            const tPrev = (stp - 1) / steps;
+            const dx = qx - prev.x, dy = qy - prev.y;
+            const len2 = dx * dx + dy * dy;
+            const localFrac = len2 > 1e-6 ? Math.max(0, Math.min(1, ((sx - prev.x) * dx + (sy - prev.y) * dy) / len2)) : 0.5;
+            const tEst = tPrev + localFrac * (t - tPrev);
+            best = { ann, segIdx: k, t: Math.max(0.05, Math.min(0.95, tEst)), dist };
+          }
+          prev = { x: qx, y: qy };
+        }
+      }
+      return best;
+    }
+
+    _insertAnchorOnSecPath(ann, segIdx, t, forceSidebar = false) {
+      if (!ann || !ann.anchors || ann.anchors.length < 2) return null;
+      const anchors = ann.anchors.map(a => ({ ...a }));
+      const nextIdx = (segIdx + 1) % anchors.length;
+      const a = anchors[segIdx];
+      const b = anchors[nextIdx];
+      const split = this._splitCubicSec(a, b, t);
+      a.outS = split.aOutS;
+      a.outZ = split.aOutZ;
+      b.inS = split.bInS;
+      b.inZ = split.bInZ;
+      const insIdx = segIdx + 1;
+      anchors.splice(insIdx, 0, split.mid);
+      this.api.selectItem('line', ann.id);
+      this.selectedAnchor = { annId: ann.id, idx: insIdx };
+      this.api.updateAnnotation(ann.id, {
+        anchors,
+        p1: { s: anchors[0].s, z: anchors[0].z },
+        p2: { s: anchors[anchors.length - 1].s, z: anchors[anchors.length - 1].z }
+      }, { forceSidebar });
+      return insIdx;
+    }
+
+    _toggleAnchorSmoothSec(ann, idx) {
+      if (!ann || !ann.anchors || idx < 0 || idx >= ann.anchors.length) return;
+      const anchors = ann.anchors.map(a => ({ ...a }));
+      const cur = anchors[idx];
+      const hasHandles = Math.hypot(cur.inS || 0, cur.inZ || 0) > 0.05 || Math.hypot(cur.outS || 0, cur.outZ || 0) > 0.05;
+      if (hasHandles) {
+        cur.inS = 0; cur.inZ = 0; cur.outS = 0; cur.outZ = 0;
+      } else {
+        const n = anchors.length;
+        const prev = anchors[ann.closed ? (idx - 1 + n) % n : Math.max(0, idx - 1)];
+        const nxt = anchors[ann.closed ? (idx + 1) % n : Math.min(n - 1, idx + 1)];
+        const ts = (nxt.s - prev.s) * 0.25;
+        const tz = (nxt.z - prev.z) * 0.25;
+        cur.inS = -ts; cur.inZ = -tz; cur.outS = ts; cur.outZ = tz;
+      }
+      this.selectedAnchor = { annId: ann.id, idx };
+      this.api.updateAnnotation(ann.id, { anchors }, { forceSidebar: true });
+    }
+
+    deleteSelectedAnchor() {
+      const state = this.api.getState();
+      const ann = this._getEditableLineAnnotation(state);
+      if (!ann || !ann.anchors || ann.anchors.length <= 2 || !this.selectedAnchor || this.selectedAnchor.annId !== ann.id) {
+        return false;
+      }
+      const idx = this.selectedAnchor.idx;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= ann.anchors.length) return false;
+      const next = ann.anchors.filter((_, i) => i !== idx).map(a => ({ ...a }));
+      this.selectedAnchor = { annId: ann.id, idx: Math.min(idx, next.length - 1) };
+      this.api.updateAnnotation(ann.id, {
+        anchors: next,
+        p1: { s: next[0].s, z: next[0].z },
+        p2: { s: next[next.length - 1].s, z: next[next.length - 1].z }
+      }, { forceSidebar: true });
+      return true;
     }
 
     _hitTestSelectedLineEndpoint(sx, sy) {
       const state = this.api.getState();
-      const plane = this.api.getActivePlane();
-      if (!plane || !state.layers.annotations || !state.selectedItem || state.selectedItem.kind !== 'line') return null;
-      const ann = state.annotations.find(a => a.id === state.selectedItem.id && a.view === 'section' && a.planeId === plane.id);
+      const ann = this._getEditableLineAnnotation(state);
       if (!ann) return null;
       if (ann.anchors && ann.anchors.length >= 2) {
+        let bestAnchor = null;
+        let bestHandle = null;
         for (let i = 0; i < ann.anchors.length; i++) {
           const a = ann.anchors[i];
+          const sp = this.secToScreen(a.s, a.z);
+          const dA = Math.hypot(sx - sp.x, sy - sp.y);
+          if (dA <= 7 && (!bestAnchor || dA < bestAnchor.dist)) {
+            bestAnchor = { ann, handleKind: 'anchor', idx: i, dist: dA };
+          }
           if (Math.hypot(a.inS || 0, a.inZ || 0) > 0.05) {
             const si = this.secToScreen(a.s + a.inS, a.z + a.inZ);
-            if (Math.hypot(sx - si.x, sy - si.y) <= 8) return { ann, handleKind: 'in', idx: i };
+            const dI = Math.hypot(sx - si.x, sy - si.y);
+            if (dI <= 6 && (!bestHandle || dI < bestHandle.dist)) {
+              bestHandle = { ann, handleKind: 'in', idx: i, dist: dI };
+            }
           }
           if (Math.hypot(a.outS || 0, a.outZ || 0) > 0.05) {
             const so = this.secToScreen(a.s + a.outS, a.z + a.outZ);
-            if (Math.hypot(sx - so.x, sy - so.y) <= 8) return { ann, handleKind: 'out', idx: i };
+            const dO = Math.hypot(sx - so.x, sy - so.y);
+            if (dO <= 6 && (!bestHandle || dO < bestHandle.dist)) {
+              bestHandle = { ann, handleKind: 'out', idx: i, dist: dO };
+            }
           }
-          const sp = this.secToScreen(a.s, a.z);
-          if (Math.hypot(sx - sp.x, sy - sp.y) <= 9) return { ann, handleKind: 'anchor', idx: i };
         }
-        return null;
+        if (bestAnchor && bestHandle) {
+          return bestAnchor.dist <= bestHandle.dist + 0.5 ? bestAnchor : bestHandle;
+        }
+        return bestAnchor || bestHandle;
       }
       const p1 = this.secToScreen(ann.p1.s, ann.p1.z);
       const p2 = this.secToScreen(ann.p2.s, ann.p2.z);
@@ -1431,7 +1848,9 @@
           if (ann) return { kind: 'text', ann };
         }
       }
-      const lines = (state.annotations || []).filter(a => a.view === 'section' && a.planeId === plane.id && a.type === 'line');
+      const lines = (state.annotations || [])
+        .filter(a => a.view === 'section' && a.planeId === plane.id && a.type === 'line')
+        .sort((a, b) => ((a.front !== false ? 1 : 0) - (b.front !== false ? 1 : 0)) || ((a.zOrder || 0) - (b.zOrder || 0)));
       for (let i = lines.length - 1; i >= 0; i--) {
         const ann = lines[i];
         if (ann.anchors && ann.anchors.length >= 2) {
@@ -1530,7 +1949,7 @@
     }
 
     _palette() {
-      const dark = this.api.getState().theme === 'dark';
+      const dark = this._exportLightPaper ? false : (this.api.getState().theme === 'dark');
       const colOf = (k, fb) => (this.api.getLayerColor ? this.api.getLayerColor(k) : fb) || fb;
       const cutC = colOf('cut', dark ? '#d47a61' : '#b85d43');
       const fillC = colOf('fill', dark ? '#d8b463' : '#b58a2d');
@@ -1570,7 +1989,7 @@
         summaryBg: 'rgba(33, 32, 29, 0.92)',
         summaryBorder: '#36332e'
       } : {
-        bg: '#f6f4ef',
+        bg: this._exportLightPaper ? '#ffffff' : '#f6f4ef',
         bldgCutFill: this._rgba(bldgC, 0.42),
         bldgProjFill: this._rgba(bldgC, 0.20),
         bldgCutStroke: bldgC,
@@ -1606,9 +2025,9 @@
 
     render() {
       const ctx = this.ctx;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = this.canvas.width / dpr;
-      const h = this.canvas.height / dpr;
+      const dpr = this._exportSize ? this._exportSize.dpr : Math.min(window.devicePixelRatio || 1, 2);
+      const w = this._exportSize ? this._exportSize.w : (this.canvas.width / dpr);
+      const h = this._exportSize ? this._exportSize.h : (this.canvas.height / dpr);
       if (w <= 0 || h <= 0) return;
 
       const pal = this._palette();
@@ -1632,12 +2051,23 @@
       // Determine visible horizontal span in section coordinates
       const sLeft = this.screenToSec(0, 0).s;
       const sRight = this.screenToSec(w, 0).s;
-      const halfSpan = Math.max(80, Math.min(180, Math.max(Math.abs(sLeft), Math.abs(sRight)) + 15));
+      const halfSpan = Math.max(80, Math.min(320, Math.max(Math.abs(sLeft), Math.abs(sRight)) + 20));
 
       this._drawElevationGrid(ctx, w, h, pal);
 
-      // Imported Case-Study Section Reference Images (Back layer)
+      // Imported Case-Study Section Reference Images (Back layer) + Back-layer Annotations
       this._drawRefImages(ctx, state, plane, false, pal);
+      const secAnnsSorted = (state.layers.annotations ? (state.annotations || []).filter(a => a.view === 'section' && a.planeId === plane.id) : [])
+        .sort((a, b) => (a.zOrder || 0) - (b.zOrder || 0));
+      if (state.layers.annotations) {
+        for (const ann of secAnnsSorted) {
+          if (ann.front !== false) continue;
+          const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id) ||
+            !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id));
+          if (ann.type === 'line') this._drawLineAnnotation(ctx, ann, false, isSelAnn, pal, { drawBody: true, drawHandles: false });
+          else if (ann.type === 'text') this._drawTextAnnotation(ctx, ann, isSelAnn, pal);
+        }
+      }
 
       // Terrain profile along clipping plane
       const { basis, pts: groundPts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.35);
@@ -1723,6 +2153,16 @@
       }
 
       // 2. Draw earth fill below terrain line
+      const showSecCF = state.layers.sectionCutFill !== false;
+      const cfStyle = state.layers.sectionCutFillStyle || 'both';
+      const cfOpts = {
+        showColor: cfStyle !== 'hatch',
+        showHatch: cfStyle !== 'color',
+        monoStroke: pal.inkSub
+      };
+      const showSecBadges = showSecCF && state.layers.sectionCutFillBadges !== false;
+      const showEarthHatch = state.layers.sectionEarthHatch !== false;
+
       if (groundPts.length >= 2) {
         ctx.save();
         ctx.beginPath();
@@ -1740,17 +2180,19 @@
         ctx.fill();
 
         // Subtle diagonal earth hatch clipped inside soil body
-        ctx.save();
-        ctx.clip();
-        ctx.strokeStyle = pal.earthHatch;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let x = -h; x < w + h; x += 14) {
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x + h, h);
+        if (showEarthHatch) {
+          ctx.save();
+          ctx.clip();
+          ctx.strokeStyle = pal.earthHatch;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let x = -h; x < w + h; x += 14) {
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x + h, h);
+          }
+          ctx.stroke();
+          ctx.restore();
         }
-        ctx.stroke();
-        ctx.restore();
 
         // Existing ground line
         ctx.beginPath();
@@ -1782,12 +2224,12 @@
         cutSectionTotal += sl.earth.cutVol;
         fillSectionTotal += sl.earth.fillVol;
 
-        if (state.layers.cutFill) {
+        if (showSecCF) {
           for (const poly of sl.cutPolys) {
-            this._drawSoilPoly(ctx, poly, pal.cutFill, pal.cutStroke, +1);
+            this._drawSoilPoly(ctx, poly, pal.cutFill, pal.cutStroke, +1, cfOpts);
           }
           for (const poly of sl.fillPolys) {
-            this._drawSoilPoly(ctx, poly, pal.fillFill, pal.fillStroke, -1);
+            this._drawSoilPoly(ctx, poly, pal.fillFill, pal.fillStroke, -1, cfOpts);
           }
         }
       }
@@ -1945,7 +2387,7 @@
         }
 
         // Earthwork Cut & Fill volume badges right beneath/beside the sliced volume
-        if (state.layers.cutFill && (sl.earth.cutVol >= 0.5 || sl.earth.fillVol >= 0.5)) {
+        if (showSecBadges && (sl.earth.cutVol >= 0.5 || sl.earth.fillVol >= 0.5)) {
           const ewParts = [];
           if (sl.earth.cutVol >= 0.5) ewParts.push(`Cut ${sl.earth.cutVol.toFixed(1)} m³`);
           if (sl.earth.fillVol >= 0.5) ewParts.push(`Fill ${sl.earth.fillVol.toFixed(1)} m³`);
@@ -1958,7 +2400,7 @@
           ctx.lineWidth = 1;
           ctx.fillRect(cx - tw * 0.5, by - 8, tw, 15);
           ctx.strokeRect(cx - tw * 0.5, by - 8, tw, 15);
-          ctx.fillStyle = sl.earth.cutVol > sl.earth.fillVol ? pal.cutText : pal.fillText;
+          ctx.fillStyle = cfStyle === 'hatch' ? pal.ink : (sl.earth.cutVol > sl.earth.fillVol ? pal.cutText : pal.fillText);
           ctx.fillText(ewText, cx, by);
         }
 
@@ -2060,14 +2502,34 @@
         this._drawSectionDimension(ctx, this.dimDraft, true, false, pal);
       }
 
-      // 7. Section Annotations (Lines/Arrows & Text)
+      // 7. Section Annotations (Front-layer Bodies/Text + Selected Back-layer Handles on top)
       if (state.layers.annotations) {
-        for (const ann of (state.annotations || []).filter(a => a.view === 'section' && a.planeId === plane.id)) {
+        for (const ann of secAnnsSorted) {
           const isSelAnn = !!(state.selectedItem && state.selectedItem.id === ann.id) ||
             !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('annotation', ann.id));
-          if (ann.type === 'line') this._drawLineAnnotation(ctx, ann, false, isSelAnn, pal);
+          if (ann.front === false) {
+            if (isSelAnn && ann.type === 'line') {
+              this._drawLineAnnotation(ctx, ann, false, true, pal, { drawBody: false, drawHandles: true });
+            }
+            continue;
+          }
+          if (ann.type === 'line') this._drawLineAnnotation(ctx, ann, false, isSelAnn, pal, { drawBody: true, drawHandles: true });
           else if (ann.type === 'text') this._drawTextAnnotation(ctx, ann, isSelAnn, pal);
         }
+      }
+      if (this.hoverPenHint && state.tool === 'line' && !this.penDraft) {
+        ctx.save();
+        ctx.font = '700 10px ui-monospace, monospace';
+        ctx.fillStyle = '#2f6f9e';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(this.hoverPenHint.x + 10, this.hoverPenHint.y - 18, 15, 15);
+        ctx.strokeRect(this.hoverPenHint.x + 10, this.hoverPenHint.y - 18, 15, 15);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(this.hoverPenHint.badge, this.hoverPenHint.x + 17.5, this.hoverPenHint.y - 10.5);
+        ctx.restore();
       }
       if (this.penDraft && this.penDraft.planeId === plane.id && this.penDraft.anchors.length > 0) {
         const draftAnchors = this.penDraft.draggingHandle
@@ -2084,8 +2546,10 @@
         }, true, true, pal);
       }
 
-      // 8. Scale bar + Section earthwork summary readout
-      this._drawSectionOverlay(ctx, w, h, plane, cutSectionTotal, fillSectionTotal, slices, pal);
+      // 8. Scale bar + Section earthwork summary readout (skip interactive chrome during scaled sheet export)
+      if (!this._exportSize) {
+        this._drawSectionOverlay(ctx, w, h, plane, cutSectionTotal, fillSectionTotal, slices, pal);
+      }
 
       ctx.restore();
     }
@@ -2154,8 +2618,11 @@
       ctx.restore();
     }
 
-    _drawSoilPoly(ctx, poly, fillRgba, strokeColor, dir) {
+    _drawSoilPoly(ctx, poly, fillRgba, strokeColor, dir, opts = {}) {
       if (!poly || poly.length < 3) return;
+      const showColor = opts.showColor !== false;
+      const showHatch = opts.showHatch !== false;
+      const strokeCol = showColor ? strokeColor : (opts.monoStroke || strokeColor);
       const tracePoly = () => {
         ctx.beginPath();
         for (let i = 0; i < poly.length; i++) {
@@ -2167,42 +2634,47 @@
       };
 
       ctx.save();
-      tracePoly();
-      ctx.fillStyle = fillRgba;
-      ctx.fill();
+      if (showColor) {
+        tracePoly();
+        ctx.fillStyle = fillRgba;
+        ctx.fill();
+      }
 
       // Clean diagonal hatch clipped strictly inside Cut/Fill region
-      ctx.save();
-      ctx.clip();
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const pt of poly) {
-        const sp = this.secToScreen(pt.s, pt.z);
-        if (sp.x < minX) minX = sp.x;
-        if (sp.x > maxX) maxX = sp.x;
-        if (sp.y < minY) minY = sp.y;
-        if (sp.y > maxY) maxY = sp.y;
-      }
-      ctx.strokeStyle = strokeColor;
-      ctx.globalAlpha = 0.42;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      const span = (maxY - minY) + 20;
-      for (let x = minX - span; x <= maxX + span; x += 6) {
-        if (dir > 0) {
-          ctx.moveTo(x, minY - 4);
-          ctx.lineTo(x + span, minY - 4 + span);
-        } else {
-          ctx.moveTo(x + span, minY - 4);
-          ctx.lineTo(x, minY - 4 + span);
+      if (showHatch) {
+        tracePoly();
+        ctx.save();
+        ctx.clip();
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const pt of poly) {
+          const sp = this.secToScreen(pt.s, pt.z);
+          if (sp.x < minX) minX = sp.x;
+          if (sp.x > maxX) maxX = sp.x;
+          if (sp.y < minY) minY = sp.y;
+          if (sp.y > maxY) maxY = sp.y;
         }
+        ctx.strokeStyle = strokeCol;
+        ctx.globalAlpha = showColor ? 0.42 : 0.36;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const span = (maxY - minY) + 20;
+        for (let x = minX - span; x <= maxX + span; x += 6) {
+          if (dir > 0) {
+            ctx.moveTo(x, minY - 4);
+            ctx.lineTo(x + span, minY - 4 + span);
+          } else {
+            ctx.moveTo(x + span, minY - 4);
+            ctx.lineTo(x, minY - 4 + span);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
       }
-      ctx.stroke();
-      ctx.restore();
 
       // Rebuild polygon path because ctx.restore() does not restore canvas path
       tracePoly();
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = showColor ? 1.25 : 1.0;
       ctx.stroke();
       ctx.restore();
     }
@@ -2369,9 +2841,11 @@
       ctx.restore();
     }
 
-    _drawLineAnnotation(ctx, ann, isDraft, isSelected, pal) {
+    _drawLineAnnotation(ctx, ann, isDraft, isSelected, pal, opts = {}) {
       const col = this._resolveAnnColor(ann.color, pal);
       const sw = ann.strokeWidth || 1.5;
+      const drawBody = opts.drawBody !== false;
+      const drawHandles = opts.drawHandles !== false;
 
       // Illustrator-style Cubic Bézier Pen Path in Section
       if (ann.anchors && ann.anchors.length >= 1) {
@@ -2382,7 +2856,7 @@
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
         if (ann.dashed) ctx.setLineDash([5, 4]);
-        if (anchors.length >= 2) {
+        if (drawBody && anchors.length >= 2) {
           ctx.beginPath();
           const p0 = this.secToScreen(anchors[0].s, anchors[0].z);
           ctx.moveTo(p0.x, p0.y);
@@ -2407,10 +2881,11 @@
           ctx.stroke();
           ctx.setLineDash([]);
         }
-        if (isSelected || isDraft) {
+        if (drawHandles && (isSelected || isDraft)) {
           for (let i = 0; i < anchors.length; i++) {
             const a = anchors[i];
             const sp = this.secToScreen(a.s, a.z);
+            const isSelPt = !isDraft && this.selectedAnchor && this.selectedAnchor.annId === ann.id && this.selectedAnchor.idx === i;
             ctx.strokeStyle = '#2f6f9e';
             ctx.lineWidth = 1.1;
             if (Math.hypot(a.inS || 0, a.inZ || 0) > 0.05) {
@@ -2425,11 +2900,12 @@
               ctx.fillStyle = '#2f6f9e';
               ctx.beginPath(); ctx.arc(so.x, so.y, 3.6, 0, Math.PI * 2); ctx.fill();
             }
-            ctx.fillStyle = (isDraft && i === 0 && anchors.length >= 3) ? '#d97706' : '#ffffff';
-            ctx.strokeStyle = '#2f6f9e';
+            const sz = isSelPt ? 4.4 : 3.8;
+            ctx.fillStyle = isSelPt ? '#2f6f9e' : ((isDraft && i === 0 && anchors.length >= 3) ? '#d97706' : '#ffffff');
+            ctx.strokeStyle = isSelPt ? '#ffffff' : '#2f6f9e';
             ctx.lineWidth = 1.5;
-            ctx.fillRect(sp.x - 3.8, sp.y - 3.8, 7.6, 7.6);
-            ctx.strokeRect(sp.x - 3.8, sp.y - 3.8, 7.6, 7.6);
+            ctx.fillRect(sp.x - sz, sp.y - sz, sz * 2, sz * 2);
+            ctx.strokeRect(sp.x - sz, sp.y - sz, sz * 2, sz * 2);
           }
         }
         ctx.restore();
@@ -2440,24 +2916,26 @@
       const p2 = this.secToScreen(ann.p2.s, ann.p2.z);
 
       ctx.save();
-      ctx.strokeStyle = col;
-      ctx.lineWidth = isSelected ? sw + 0.8 : sw;
-      if (ann.dashed || isDraft) ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(p1.x, p1.y);
-      ctx.lineTo(p2.x, p2.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (drawBody) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isSelected ? sw + 0.8 : sw;
+        if (ann.dashed || isDraft) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
-      const dx = p2.x - p1.x, dy = p2.y - p1.y;
-      const len = Math.hypot(dx, dy);
-      if (len > 4) {
-        const ux = dx / len, uy = dy / len;
-        this._drawCap(ctx, p1, -ux, -uy, ann.startCap || 'none', sw, col);
-        this._drawCap(ctx, p2, ux, uy, ann.endCap || 'arrow', sw, col);
+        const dx = p2.x - p1.x, dy = p2.y - p1.y;
+        const len = Math.hypot(dx, dy);
+        if (len > 4) {
+          const ux = dx / len, uy = dy / len;
+          this._drawCap(ctx, p1, -ux, -uy, ann.startCap || 'none', sw, col);
+          this._drawCap(ctx, p2, ux, uy, ann.endCap || 'arrow', sw, col);
+        }
       }
 
-      if (isSelected) {
+      if (drawHandles && isSelected) {
         for (const p of [p1, p2]) {
           ctx.fillStyle = pal.gripFill;
           ctx.strokeStyle = pal.ink;
@@ -2536,7 +3014,11 @@
 
       // Legend & Cut/Fill tally for this Section bottom left
       const cutCount = slices.filter(s => s.kind === 'cut').length;
-      const summary = `Sec ${plane.name}–${plane.name}' (${cutCount} cut) · Cut: ${cutSectionTotal.toFixed(1)} m³ · Fill: ${fillSectionTotal.toFixed(1)} m³ · Net: ${(cutSectionTotal - fillSectionTotal >= 0 ? '+' : '')}${(cutSectionTotal - fillSectionTotal).toFixed(1)} m³`;
+      const stOverlay = this.api.getState();
+      const showCfTally = stOverlay.layers.sectionCutFill !== false && stOverlay.layers.sectionCutFillBadges !== false;
+      const summary = showCfTally
+        ? `Sec ${plane.name}–${plane.name}' (${cutCount} cut) · Cut: ${cutSectionTotal.toFixed(1)} m³ · Fill: ${fillSectionTotal.toFixed(1)} m³ · Net: ${(cutSectionTotal - fillSectionTotal >= 0 ? '+' : '')}${(cutSectionTotal - fillSectionTotal).toFixed(1)} m³`
+        : `Sec ${plane.name}–${plane.name}' (${cutCount} cut)`;
       ctx.font = '11px ui-monospace, monospace';
       const sw = ctx.measureText(summary).width + 16;
       ctx.fillStyle = pal.summaryBg;
@@ -2557,26 +3039,198 @@
       return `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})`;
     }
 
-    exportSVG() {
-      const w = Math.max(900, this.canvas.clientWidth || 1000);
-      const h = Math.max(360, this.canvas.clientHeight || 420);
+    _drawScaledSheetFrame(ctx, w, h, dpr, plane, opts) {
+      const cssPxPerMm = opts.cssPxPerMm || (96 / 25.4);
+      const scale = Math.max(10, Number(opts.scale) || 500);
+      const pad = 6 * cssPxPerMm;
+      const prevLight = this._exportLightPaper;
+      this._exportLightPaper = !!opts.lightPaper;
+      const pal = this._palette();
+      this._exportLightPaper = prevLight;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      // 6 mm inset sheet border
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 0.35 * cssPxPerMm;
+      ctx.strokeRect(pad, pad, w - pad * 2, h - pad * 2);
+
+      // Pick architectural bar length (20..65 mm on sheet)
+      let barM = 1;
+      for (const s of [1, 2, 5, 10, 20, 25, 50, 100, 200]) {
+        const mm = s * (1000 / scale);
+        if (mm <= 65) barM = s;
+      }
+      const barMm = barM * (1000 / scale);
+      const barPx = barMm * cssPxPerMm;
+      const boxH = 17 * cssPxPerMm;
+      const boxW = Math.max(barPx + 22 * cssPxPerMm, 98 * cssPxPerMm);
+      const bx = w - pad - boxW - 4 * cssPxPerMm;
+      const by = h - pad - boxH - 4 * cssPxPerMm;
+
+      ctx.fillStyle = opts.lightPaper ? 'rgba(255,255,255,0.94)' : pal.badgeBg;
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 0.25 * cssPxPerMm;
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeRect(bx, by, boxW, boxH);
+
+      const tx = bx + 3.5 * cssPxPerMm;
+      ctx.fillStyle = pal.ink;
+      ctx.font = `700 ${(2.8 * cssPxPerMm).toFixed(2)}px sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      const secName = plane ? `${plane.name}–${plane.name}'` : 'A–A\'';
+      ctx.fillText(`GROUNDWORK KOTAGIRI · SECTION ${secName} · 1:${scale}`, tx, by + 2.4 * cssPxPerMm);
+
+      ctx.fillStyle = pal.inkSub;
+      ctx.font = `${(2.2 * cssPxPerMm).toFixed(2)}px ui-monospace, monospace`;
+      ctx.fillText(`${opts.paperLabel || `${Math.round(opts.pageWmm)}×${Math.round(opts.pageHmm)} mm`} · 1:1 H/V`, tx, by + 6.0 * cssPxPerMm);
+
+      // 4-segment architectural graphic scale bar
+      const sbx = tx;
+      const sby = by + boxH - 4.8 * cssPxPerMm;
+      const barH = 1.8 * cssPxPerMm;
+      const segW = barPx / 4;
+      for (let i = 0; i < 4; i++) {
+        ctx.fillStyle = (i % 2 === 0) ? pal.ink : (opts.lightPaper ? '#ffffff' : pal.bg);
+        ctx.fillRect(sbx + i * segW, sby, segW, barH);
+      }
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 0.22 * cssPxPerMm;
+      ctx.strokeRect(sbx, sby, barPx, barH);
+      ctx.fillStyle = pal.ink;
+      ctx.font = `600 ${(2.1 * cssPxPerMm).toFixed(2)}px ui-monospace, monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('0', sbx, sby - 0.6 * cssPxPerMm);
+      ctx.textAlign = 'right';
+      ctx.fillText(`${barM} m`, sbx + barPx, sby - 0.6 * cssPxPerMm);
+
+      ctx.restore();
+    }
+
+    renderScaledCanvas(opts) {
+      const scale = Math.max(10, Number(opts.scale) || 500);
+      const pageWmm = Math.max(50, Number(opts.pageWmm) || 420);
+      const pageHmm = Math.max(50, Number(opts.pageHmm) || 297);
+      const cssPxPerMm = 96 / 25.4;
+      const logicalW = pageWmm * cssPxPerMm;
+      const logicalH = pageHmm * cssPxPerMm;
+      const rawDpr = Math.max(72, Math.min(600, Number(opts.dpi) || 300)) / 96;
+      const dpr = Math.min(rawDpr, 8192 / Math.max(logicalW, logicalH));
+      const effectiveDpi = Math.round(dpr * 96);
+
+      const offCanvas = document.createElement('canvas');
+      offCanvas.width = Math.max(1, Math.round(logicalW * dpr));
+      offCanvas.height = Math.max(1, Math.round(logicalH * dpr));
+      const offCtx = offCanvas.getContext('2d');
+
+      const prevCanvas = this.canvas;
+      const prevCtx = this.ctx;
+      const prevCam = { ...this.cam };
+      const prevExportSize = this._exportSize;
+      const prevLightPaper = this._exportLightPaper;
+      const prevDimHit = this.dimHitBoxes;
+      const prevAnnHit = this.annHitBoxes;
+      const prevRefBtns = this._refImgLockBtns;
+      const prevSlices = this.lastSlices;
+      const prevPadSlices = this.lastPadSlices;
+      const prevPadEdges = this.padEdgeHandles;
+      const prevCircSlices = this.lastCircSlices;
+      const prevSlabSlices = this.lastSlabSlices;
+      const prevCanopySlices = this.lastCanopySlices;
+      const prevTreeBoxes = this.lastTreeBoxes;
+      const prevWwBoxes = this.lastWaterwayBoxes;
+      const prevWnBoxes = this.lastWaterNodeBoxes;
+
+      try {
+        this.canvas = offCanvas;
+        this.ctx = offCtx;
+        this._exportSize = { w: logicalW, h: logicalH, dpr };
+        this._exportLightPaper = !!opts.lightPaper;
+        this.cam = {
+          cs: opts.cs !== undefined ? opts.cs : prevCam.cs,
+          cz: opts.cz !== undefined ? opts.cz : prevCam.cz,
+          pxPerM: (1000 / scale) * cssPxPerMm
+        };
+        this.render();
+        if (opts.includeTitleBlock !== false) {
+          this._drawScaledSheetFrame(offCtx, logicalW, logicalH, dpr, this.api.getActivePlane(), {
+            scale,
+            pageWmm,
+            pageHmm,
+            paperLabel: opts.paperLabel,
+            lightPaper: !!opts.lightPaper,
+            cssPxPerMm
+          });
+        }
+      } finally {
+        this.canvas = prevCanvas;
+        this.ctx = prevCtx;
+        this.cam = prevCam;
+        this._exportSize = prevExportSize;
+        this._exportLightPaper = prevLightPaper;
+        this.dimHitBoxes = prevDimHit;
+        this.annHitBoxes = prevAnnHit;
+        this._refImgLockBtns = prevRefBtns;
+        this.lastSlices = prevSlices;
+        this.lastPadSlices = prevPadSlices;
+        this.padEdgeHandles = prevPadEdges;
+        this.lastCircSlices = prevCircSlices;
+        this.lastSlabSlices = prevSlabSlices;
+        this.lastCanopySlices = prevCanopySlices;
+        this.lastTreeBoxes = prevTreeBoxes;
+        this.lastWaterwayBoxes = prevWwBoxes;
+        this.lastWaterNodeBoxes = prevWnBoxes;
+      }
+
+      return {
+        canvas: offCanvas,
+        effectiveDpi,
+        pageWmm,
+        pageHmm,
+        widthPx: offCanvas.width,
+        heightPx: offCanvas.height
+      };
+    }
+
+    exportSVG(opts = null) {
+      const isScaled = !!(opts && opts.scale);
+      const scale = isScaled ? Math.max(10, Number(opts.scale) || 500) : null;
+      const w = isScaled ? Math.max(50, Number(opts.pageWmm) || 420) : Math.max(900, this.canvas.clientWidth || 1000);
+      const h = isScaled ? Math.max(50, Number(opts.pageHmm) || 297) : Math.max(360, this.canvas.clientHeight || 420);
+      const unitPerM = isScaled ? (1000 / scale) : this.cam.pxPerM;
+      const u = isScaled ? (25.4 / 96) : 1;
+      const camCs = isScaled && opts.cs !== undefined ? opts.cs : this.cam.cs;
+      const camCz = isScaled && opts.cz !== undefined ? opts.cz : this.cam.cz;
+
       const state = this.api.getState();
       const eng = window.GROUNDWORK_ENGINE;
       const prog = window.GROUNDWORK_PROGRAM;
+      const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const plane = this.api.getActivePlane();
       if (!plane) return '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
 
+      const prevLight = this._exportLightPaper;
+      this._exportLightPaper = !!(opts && opts.lightPaper);
       const pal = this._palette();
+      this._exportLightPaper = prevLight;
+
       const toS = (s, z) => ({
-        x: (w * 0.5 + (s - this.cam.cs) * this.cam.pxPerM).toFixed(2),
-        y: (h * 0.5 - (z - this.cam.cz) * this.cam.pxPerM).toFixed(2)
+        x: (w * 0.5 + (s - camCs) * unitPerM).toFixed(2),
+        y: (h * 0.5 - (z - camCz) * unitPerM).toFixed(2)
       });
 
       const parts = [];
-      parts.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`);
-      parts.push(`<rect width="${w}" height="${h}" fill="${pal.bg}"/>`);
+      const dimAttrs = isScaled
+        ? `width="${w.toFixed(2)}mm" height="${h.toFixed(2)}mm" viewBox="0 0 ${w.toFixed(2)} ${h.toFixed(2)}"`
+        : `width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"`;
+      parts.push(`<svg xmlns="http://www.w3.org/2000/svg" ${dimAttrs}>`);
+      parts.push(`<rect width="${w.toFixed(2)}" height="${h.toFixed(2)}" fill="${pal.bg}"/>`);
 
-      const { pts } = eng.sliceTerrainAlongPlane(plane, 110, 0.4);
+      const halfSpan = Math.max(110, Math.min(340, Math.ceil((w * 0.5) / unitPerM) + Math.abs(camCs) + 20));
+      const { basis, pts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.4);
       if (pts.length > 1) {
         const dLine = pts.map((p, i) => {
           const sp = toS(p.s, p.z);
@@ -2584,8 +3238,59 @@
         }).join(' ');
         const first = toS(pts[0].s, pts[0].z);
         const last = toS(pts[pts.length - 1].s, pts[pts.length - 1].z);
-        parts.push(`<path d="M${first.x},${h} ${dLine.replace(/^M/, 'L')} L${last.x},${h} Z" fill="${pal.earthFill}"/>`);
-        parts.push(`<path d="${dLine}" fill="none" stroke="${pal.groundLine}" stroke-width="1.6"/>`);
+        parts.push(`<path d="M${first.x},${h.toFixed(2)} ${dLine.replace(/^M/, 'L')} L${last.x},${h.toFixed(2)} Z" fill="${pal.earthFill}"/>`);
+        parts.push(`<path d="${dLine}" fill="none" stroke="${pal.groundLine}" stroke-width="${(1.6 * u).toFixed(3)}"/>`);
+      }
+
+      const showSecCfSvg = state.layers.sectionCutFill !== false;
+      const svgCfStyle = state.layers.sectionCutFillStyle || 'both';
+      const showOrigGroundSvg = showSecCfSvg && state.layers.sectionOrigGround !== false;
+
+      // Terrain Mods & Stepped Terraces in Section (SVG)
+      if (siteTools && siteTools.sliceTerrainModWithPlane) {
+        for (const mod of (state.terrainMods || [])) {
+          const mSl = siteTools.sliceTerrainModWithPlane(mod, plane);
+          if (!mSl) continue;
+          if (showSecCfSvg) {
+            for (const poly of (mSl.cutPolys || [])) {
+              const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
+              if (svgCfStyle === 'hatch') {
+                parts.push(`<path d="${d}" fill="none" stroke="${pal.inkSub}" stroke-width="${(1 * u).toFixed(3)}" stroke-dasharray="${(3 * u).toFixed(2)} ${(2 * u).toFixed(2)}"/>`);
+              } else {
+                parts.push(`<path d="${d}" fill="${pal.cutStroke}" fill-opacity="0.38" stroke="${pal.cutStroke}" stroke-width="${(1.2 * u).toFixed(3)}"/>`);
+              }
+            }
+            for (const poly of (mSl.fillPolys || [])) {
+              const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
+              if (svgCfStyle === 'hatch') {
+                parts.push(`<path d="${d}" fill="none" stroke="${pal.inkSub}" stroke-width="${(1 * u).toFixed(3)}" stroke-dasharray="${(3 * u).toFixed(2)} ${(2 * u).toFixed(2)}"/>`);
+              } else {
+                parts.push(`<path d="${d}" fill="${pal.fillStroke}" fill-opacity="0.42" stroke="${pal.fillStroke}" stroke-width="${(1.2 * u).toFixed(3)}"/>`);
+              }
+            }
+          }
+          if (showOrigGroundSvg && mSl.spans) {
+            for (const sp of mSl.spans) {
+              const ptsOrig = [];
+              for (let i = 0; i <= 12; i++) {
+                const sv = sp.sMin + (sp.sMax - sp.sMin) * (i / 12);
+                const wp = eng.planeToWorld(sv, 0, basis);
+                const oz = eng.getOriginalGroundZ(wp.x, wp.y);
+                const sc = toS(sv, oz);
+                ptsOrig.push(`${sc.x},${sc.y}`);
+              }
+              parts.push(`<polyline points="${ptsOrig.join(' ')}" fill="none" stroke="${pal.groundLine}" stroke-opacity="0.45" stroke-width="${(1.2 * u).toFixed(3)}" stroke-dasharray="${(4 * u).toFixed(2)} ${(4 * u).toFixed(2)}"/>`);
+            }
+          }
+          if (mod.mode === 'terrace' && mSl.spans) {
+            const plantCol = (this._exportLightPaper || opts && opts.lightPaper || state.theme !== 'dark') ? '#437538' : '#78ab67';
+            for (const sp of mSl.spans) {
+              if (!sp.samples || sp.samples.length < 2) continue;
+              const pStr = sp.samples.map(pt => { const sc = toS(pt.s, pt.modZ); return `${sc.x},${sc.y}`; }).join(' ');
+              parts.push(`<polyline points="${pStr}" fill="none" stroke="${plantCol}" stroke-width="${(2.2 * u).toFixed(3)}"/>`);
+            }
+          }
+        }
       }
 
       const slices = [];
@@ -2596,18 +3301,28 @@
 
       for (const sl of slices) {
         if (sl.kind !== 'cut') continue;
-        for (const poly of sl.cutPolys) {
-          const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
-          parts.push(`<path d="${d}" fill="${pal.cutStroke}" fill-opacity="0.38" stroke="${pal.cutStroke}" stroke-width="1.2"/>`);
-        }
-        for (const poly of sl.fillPolys) {
-          const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
-          parts.push(`<path d="${d}" fill="${pal.fillStroke}" fill-opacity="0.42" stroke="${pal.fillStroke}" stroke-width="1.2"/>`);
+        if (showSecCfSvg) {
+          for (const poly of sl.cutPolys) {
+            const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
+            if (svgCfStyle === 'hatch') {
+              parts.push(`<path d="${d}" fill="none" stroke="${pal.inkSub}" stroke-width="${(1 * u).toFixed(3)}" stroke-dasharray="${(3 * u).toFixed(2)} ${(2 * u).toFixed(2)}"/>`);
+            } else {
+              parts.push(`<path d="${d}" fill="${pal.cutStroke}" fill-opacity="0.38" stroke="${pal.cutStroke}" stroke-width="${(1.2 * u).toFixed(3)}"/>`);
+            }
+          }
+          for (const poly of sl.fillPolys) {
+            const d = poly.map((p, i) => { const sp = toS(p.s, p.z); return `${i ? 'L' : 'M'}${sp.x},${sp.y}`; }).join(' ') + ' Z';
+            if (svgCfStyle === 'hatch') {
+              parts.push(`<path d="${d}" fill="none" stroke="${pal.inkSub}" stroke-width="${(1 * u).toFixed(3)}" stroke-dasharray="${(3 * u).toFixed(2)} ${(2 * u).toFixed(2)}"/>`);
+            } else {
+              parts.push(`<path d="${d}" fill="${pal.fillStroke}" fill-opacity="0.42" stroke="${pal.fillStroke}" stroke-width="${(1.2 * u).toFixed(3)}"/>`);
+            }
+          }
         }
         const p1 = toS(sl.sMin, sl.zTop);
         const p2 = toS(sl.sMax, sl.zBase);
-        const bw = Math.max(4, parseFloat(p2.x) - parseFloat(p1.x));
-        const bh = Math.max(4, parseFloat(p2.y) - parseFloat(p1.y));
+        const bw = Math.max(4 * u, parseFloat(p2.x) - parseFloat(p1.x));
+        const bh = Math.max(4 * u, parseFloat(p2.y) - parseFloat(p1.y));
         const cat = prog.getSpaceStyle(sl.vol);
         const topPts = (sl.wallRoofPts && sl.wallRoofPts.length >= 2)
           ? sl.wallRoofPts
@@ -2618,29 +3333,79 @@
           const sp = toS(pt.s, pt.z);
           return `${sp.x},${sp.y}`;
         })].join(' ');
-        parts.push(`<polygon points="${polyPts}" fill="${cat.color}" fill-opacity="0.25" stroke="${cat.color}" stroke-width="1.6"/>`);
+        parts.push(`<polygon points="${polyPts}" fill="${cat.color}" fill-opacity="0.25" stroke="${cat.color}" stroke-width="${(1.6 * u).toFixed(3)}"/>`);
         const capPts = sl.roofCapPts || topPts;
         if (sl.roof && (sl.roof.type !== 'flat' || sl.roof.overhang > 0.01) && capPts.length >= 2) {
           const capStr = capPts.map(pt => { const sp = toS(pt.s, pt.z); return `${sp.x},${sp.y}`; }).join(' ');
-          parts.push(`<polyline points="${capStr}" fill="none" stroke="${this._darkenHex(cat.color, 0.7)}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`);
+          parts.push(`<polyline points="${capStr}" fill="none" stroke="${this._darkenHex(cat.color, 0.7)}" stroke-width="${(2.6 * u).toFixed(3)}" stroke-linecap="round" stroke-linejoin="round"/>`);
         }
-        const cx = (parseFloat(p1.x) + bw * 0.5).toFixed(1);
-        const cy = (parseFloat(p1.y) + bh * 0.5).toFixed(1);
-        parts.push(`<text x="${cx}" y="${cy}" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="600" fill="${pal.ink}">${this._esc((sl.vol.ref || sl.vol.id) + ' ' + sl.vol.short + ' (' + sl.dims.totalArea.toFixed(0) + 'm²)')}</text>`);
+        const cx = (parseFloat(p1.x) + bw * 0.5).toFixed(2);
+        const cy = (parseFloat(p1.y) + bh * 0.5).toFixed(2);
+        parts.push(`<text x="${cx}" y="${cy}" text-anchor="middle" font-family="sans-serif" font-size="${(10.5 * u).toFixed(2)}" font-weight="600" fill="${pal.ink}">${this._esc((sl.vol.ref || sl.vol.id) + ' ' + sl.vol.short + ' (' + sl.dims.totalArea.toFixed(0) + 'm²)')}</text>`);
       }
 
       if (state.layers.annotations) {
         for (const ann of (state.annotations || []).filter(a => a.view === 'section' && a.planeId === plane.id)) {
           const col = this._resolveAnnColor(ann.color, pal);
           if (ann.type === 'line') {
-            const p1 = toS(ann.p1.s, ann.p1.z), p2 = toS(ann.p2.s, ann.p2.z);
-            const dash = ann.dashed ? ' stroke-dasharray="5 4"' : '';
-            parts.push(`<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${col}" stroke-width="${ann.strokeWidth || 1.5}"${dash}/>`);
+            const sw = ((ann.strokeWidth || 1.5) * u).toFixed(3);
+            const dash = ann.dashed ? ` stroke-dasharray="${(5 * u).toFixed(2)} ${(4 * u).toFixed(2)}"` : '';
+            if (ann.anchors && ann.anchors.length >= 2) {
+              const nSeg = ann.closed ? ann.anchors.length : ann.anchors.length - 1;
+              const pFirst = toS(ann.anchors[0].s, ann.anchors[0].z);
+              let d = `M${pFirst.x},${pFirst.y}`;
+              for (let k = 0; k < nSeg; k++) {
+                const a = ann.anchors[k];
+                const b = ann.anchors[(k + 1) % ann.anchors.length];
+                const c1 = toS(a.s + (a.outS || 0), a.z + (a.outZ || 0));
+                const c2 = toS(b.s + (b.inS || 0), b.z + (b.inZ || 0));
+                const p3 = toS(b.s, b.z);
+                d += ` C${c1.x},${c1.y} ${c2.x},${c2.y} ${p3.x},${p3.y}`;
+              }
+              if (ann.closed) d += ' Z';
+              const fillAttr = ann.closed && ann.fillColor && ann.fillColor !== 'none'
+                ? `fill="${this._resolveAnnColor(ann.fillColor, pal)}" fill-opacity="0.24"`
+                : 'fill="none"';
+              parts.push(`<path d="${d}" ${fillAttr} stroke="${col}" stroke-width="${sw}"${dash}/>`);
+            } else if (ann.p1 && ann.p2) {
+              const p1 = toS(ann.p1.s, ann.p1.z), p2 = toS(ann.p2.s, ann.p2.z);
+              parts.push(`<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${col}" stroke-width="${sw}"${dash}/>`);
+            }
           } else if (ann.type === 'text') {
             const p = toS(ann.s, ann.z);
-            parts.push(`<text x="${p.x}" y="${p.y}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="${ann.fontSize || 12}" font-weight="600" fill="${col}">${this._esc(ann.text || '')}</text>`);
+            parts.push(`<text x="${p.x}" y="${p.y}" text-anchor="middle" dominant-baseline="central" font-family="sans-serif" font-size="${((ann.fontSize || 12) * u).toFixed(2)}" font-weight="600" fill="${col}">${this._esc(ann.text || '')}</text>`);
           }
         }
+      }
+
+      // Scaled Architectural Border, Exact Scale Bar (mm) & Title Block
+      if (isScaled && opts.includeTitleBlock !== false) {
+        const pad = 6;
+        parts.push(`<rect x="${pad}" y="${pad}" width="${(w - pad * 2).toFixed(2)}" height="${(h - pad * 2).toFixed(2)}" fill="none" stroke="${pal.ink}" stroke-width="0.35"/>`);
+        let barM = 1;
+        for (const s of [1, 2, 5, 10, 20, 25, 50, 100, 200]) {
+          if (s * unitPerM <= 65) barM = s;
+        }
+        const barMm = barM * unitPerM;
+        const boxH = 17;
+        const boxW = Math.max(barMm + 22, 98);
+        const bx = w - pad - boxW - 4;
+        const by = h - pad - boxH - 4;
+        parts.push(`<rect x="${bx.toFixed(2)}" y="${by.toFixed(2)}" width="${boxW.toFixed(2)}" height="${boxH.toFixed(2)}" fill="${opts.lightPaper ? '#ffffff' : pal.bg}" fill-opacity="0.94" stroke="${pal.ink}" stroke-width="0.25"/>`);
+
+        const tx = bx + 3.5;
+        parts.push(`<text x="${tx.toFixed(2)}" y="${(by + 4.5).toFixed(2)}" font-family="sans-serif" font-size="2.8" font-weight="700" fill="${pal.ink}">GROUNDWORK KOTAGIRI · SECTION ${this._esc(plane.name)}–${this._esc(plane.name)}' · 1:${scale}</text>`);
+        parts.push(`<text x="${tx.toFixed(2)}" y="${(by + 8.0).toFixed(2)}" font-family="monospace" font-size="2.2" fill="${pal.inkSub}">${this._esc(opts.paperLabel || `${Math.round(w)}×${Math.round(h)} mm`)} · 1:1 H/V</text>`);
+
+        const sby = by + boxH - 4.8;
+        const barH = 1.8;
+        const segW = barMm / 4;
+        for (let i = 0; i < 4; i++) {
+          const fillSeg = (i % 2 === 0) ? pal.ink : (opts.lightPaper ? '#ffffff' : pal.bg);
+          parts.push(`<rect x="${(tx + i * segW).toFixed(2)}" y="${sby.toFixed(2)}" width="${segW.toFixed(2)}" height="${barH.toFixed(2)}" fill="${fillSeg}" stroke="${pal.ink}" stroke-width="0.22"/>`);
+        }
+        parts.push(`<text x="${tx.toFixed(2)}" y="${(sby - 0.8).toFixed(2)}" font-family="monospace" font-size="2.1" font-weight="600" fill="${pal.ink}">0</text>`);
+        parts.push(`<text x="${(tx + barMm).toFixed(2)}" y="${(sby - 0.8).toFixed(2)}" text-anchor="end" font-family="monospace" font-size="2.1" font-weight="600" fill="${pal.ink}">${barM} m</text>`);
       }
 
       parts.push('</svg>');
@@ -2933,44 +3698,118 @@
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const isDark = state.theme === 'dark';
 
+      const showSecCF = state.layers.sectionCutFill !== false;
+      const cfStyle = state.layers.sectionCutFillStyle || 'both';
+      const cfOpts = {
+        showColor: cfStyle !== 'hatch',
+        showHatch: cfStyle !== 'color',
+        monoStroke: pal.inkSub
+      };
+      const showOrigGround = showSecCF && state.layers.sectionOrigGround !== false;
+
       for (const mod of mods) {
         const sl = siteTools.sliceTerrainModWithPlane(mod, plane);
         if (!sl) continue;
         const stats = siteTools.getPolygonStats(mod.pts);
-        const padZMid = mod.mode === 'offset' ? stats.avgOrigZ + (mod.deltaZ || 0) : mod.targetZ;
+        const padZMid = mod.mode === 'terrace'
+          ? (stats.avgOrigZ + (mod.zOffset || 0))
+          : (mod.mode === 'offset' ? stats.avgOrigZ + (mod.deltaZ || 0) : mod.targetZ);
         this.lastPadSlices.push({ mod, spans: sl.spans, padZMid });
         const isSel = !!(state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mod.id) ||
           !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('terrain', mod.id));
 
-        if (state.layers.cutFill) {
-          for (const poly of sl.cutPolys) this._drawSoilPoly(ctx, poly, pal.cutFill, pal.cutStroke, +1);
-          for (const poly of sl.fillPolys) this._drawSoilPoly(ctx, poly, pal.fillFill, pal.fillStroke, -1);
+        if (showSecCF) {
+          for (const poly of sl.cutPolys) this._drawSoilPoly(ctx, poly, pal.cutFill, pal.cutStroke, +1, cfOpts);
+          for (const poly of sl.fillPolys) this._drawSoilPoly(ctx, poly, pal.fillFill, pal.fillStroke, -1, cfOpts);
         }
 
         // Draw dashed original terrain profile over cut span
         ctx.save();
-        ctx.strokeStyle = pal.groundLine;
-        ctx.globalAlpha = 0.45;
-        ctx.setLineDash([4, 4]);
-        ctx.lineWidth = 1.2;
-        for (const sp of sl.spans) {
-          ctx.beginPath();
-          const n = 12;
-          for (let i = 0; i <= n; i++) {
-            const sv = sp.sMin + (sp.sMax - sp.sMin) * (i / n);
-            const wp = eng.planeToWorld(sv, 0, basis);
-            const oz = eng.getOriginalGroundZ(wp.x, wp.y);
-            const pt = this.secToScreen(sv, oz);
-            if (i === 0) ctx.moveTo(pt.x, pt.y);
-            else ctx.lineTo(pt.x, pt.y);
+        if (showOrigGround) {
+          ctx.strokeStyle = pal.groundLine;
+          ctx.globalAlpha = 0.45;
+          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 1.2;
+          for (const sp of sl.spans) {
+            ctx.beginPath();
+            const n = 12;
+            for (let i = 0; i <= n; i++) {
+              const sv = sp.sMin + (sp.sMax - sp.sMin) * (i / n);
+              const wp = eng.planeToWorld(sv, 0, basis);
+              const oz = eng.getOriginalGroundZ(wp.x, wp.y);
+              const pt = this.secToScreen(sv, oz);
+              if (i === 0) ctx.moveTo(pt.x, pt.y);
+              else ctx.lineTo(pt.x, pt.y);
+            }
+            ctx.stroke();
           }
-          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
         }
-        ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
 
-        // Plantation turf strip + abstract botanical planting silhouettes in Section
-        if (mod.planted) {
+        // Stepped Terrace profile cap, flat-tread crops, and dry-stone risers in Section
+        if (mod.mode === 'terrace') {
+          const plantCol = isDark ? '#78ab67' : '#437538';
+          const turfCol = isDark ? 'rgba(92,140,78,0.34)' : 'rgba(67,117,56,0.28)';
+          for (const sp of sl.spans) {
+            const samples = sp.samples || [];
+            if (samples.length < 2) continue;
+            ctx.beginPath();
+            samples.forEach((pt, idx) => {
+              const scr = this.secToScreen(pt.s, pt.modZ);
+              if (idx === 0) ctx.moveTo(scr.x, scr.y);
+              else ctx.lineTo(scr.x, scr.y);
+            });
+            ctx.strokeStyle = isSel ? pal.ink : plantCol;
+            ctx.lineWidth = isSel ? 3.2 : 2.6;
+            ctx.stroke();
+
+            // Thin turf bed band along the stepped terrace top
+            ctx.beginPath();
+            samples.forEach((pt, idx) => {
+              const scr = this.secToScreen(pt.s, pt.modZ + 0.08);
+              if (idx === 0) ctx.moveTo(scr.x, scr.y);
+              else ctx.lineTo(scr.x, scr.y);
+            });
+            for (let idx = samples.length - 1; idx >= 0; idx--) {
+              const scr = this.secToScreen(samples[idx].s, samples[idx].modZ - 0.14);
+              ctx.lineTo(scr.x, scr.y);
+            }
+            ctx.closePath();
+            ctx.fillStyle = turfCol;
+            ctx.fill();
+
+            // Small crop silhouettes ONLY along flat bench treads
+            ctx.strokeStyle = plantCol;
+            ctx.lineWidth = 1.25;
+            let lastCropS = -1e9;
+            for (let k = 1; k < samples.length - 1; k++) {
+              const prev = samples[k - 1], cur = samples[k], nxt = samples[k + 1];
+              const slope = Math.abs(nxt.modZ - prev.modZ) / Math.max(0.05, Math.abs(nxt.s - prev.s));
+              if (slope < 0.14 && cur.s - lastCropS >= 1.8) {
+                lastCropS = cur.s;
+                const base = this.secToScreen(cur.s, cur.modZ);
+                ctx.beginPath();
+                ctx.arc(base.x, base.y - 2.5, 4.5, Math.PI, 0);
+                ctx.arc(base.x + 5, base.y - 2, 3.5, Math.PI, 0);
+                ctx.stroke();
+              }
+            }
+          }
+          if (sl.riserMarks && sl.riserMarks.length) {
+            for (const rm of sl.riserMarks) {
+              const pTop = this.secToScreen(rm.s, rm.zHigh);
+              const pBot = this.secToScreen(rm.s, rm.zLow);
+              const rw = 5;
+              const rh = Math.max(4, pBot.y - pTop.y);
+              ctx.fillStyle = pal.padWall || (isDark ? '#8a8275' : '#6e685d');
+              ctx.strokeStyle = isSel ? pal.ink : pal.groundLine;
+              ctx.lineWidth = 1.1;
+              ctx.fillRect(pTop.x - rw * 0.5, pTop.y, rw, rh);
+              ctx.strokeRect(pTop.x - rw * 0.5, pTop.y, rw, rh);
+            }
+          }
+        } else if (mod.planted) {
           const plantCol = isDark ? '#69995a' : '#437538';
           const turfCol = isDark ? 'rgba(92,140,78,0.28)' : 'rgba(67,117,56,0.24)';
           const style = mod.plantStyle || 'terrace';

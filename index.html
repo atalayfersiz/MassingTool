@@ -26,6 +26,7 @@
         <div class="segmented" id="toolSwitch">
           <button class="seg-btn active" data-tool="select" title="Select, Move, Resize, Box Select (V)">Select</button>
           <button class="seg-btn" data-tool="terrain" title="Grade Terrain Pad (no walls by default; toggle walls in Inspector) (P)">Pad</button>
+          <button class="seg-btn" data-tool="terrace" title="Draw Parametric Stepped Terrace (Shift+T)">Terrace</button>
           <button class="seg-btn" data-tool="slab" title="Draw Cantilever / Lifted Slab Terrace (Shift+P)">Slab</button>
           <button class="seg-btn" data-tool="canopy" title="Draw Semi-Open Shaded Canopy (Y)">Canopy</button>
           <button class="seg-btn" data-tool="ramp" title="Draw Parametric Ramp Border (K)">Ramp</button>
@@ -225,12 +226,17 @@
             <div class="vp-controls">
               <div id="secQuickTabs" style="display:inline-flex;gap:2px;"></div>
               <button class="vp-btn active" id="btnSecSnapToggle" title="Toggle Magnetic Snap &amp; Alignment Guides (S)">Snap</button>
+              <span class="hud-split-wrap" id="secCutFillWrap">
+                <button class="vp-btn active" id="btnSecCutFillToggle" title="Toggle Cut &amp; Fill Colors, Hatches &amp; Badges in Section">Cut/Fill</button>
+                <button class="vp-btn hud-caret-btn" id="btnSecCutFillOpts" title="Section Cut/Fill &amp; Ground Display Options">▾</button>
+              </span>
               <button class="vp-btn active" id="btnSecAnnToggle" title="Toggle Text &amp; Line annotations">Annotations</button>
               <button class="vp-btn" id="btnSecFlip" title="Flip Section Direction (X)">Flip</button>
               <button class="vp-btn" id="btnSecFit" title="Fit Section (F)">Fit Section</button>
             </div>
           </div>
           <div class="views-popover" id="secViewsPopover" style="display:none;"></div>
+          <div class="views-popover sec-cf-popover" id="secCutFillPopover" style="display:none;"></div>
         </div>
       </div>
 
@@ -305,6 +311,10 @@
               <strong>Export Section SVG</strong>
               <span>Vector slope cut with soil volumes</span>
             </button>
+            <button class="modal-action" id="actScaledExport" style="grid-column:span 2;border-color:var(--ink);">
+              <strong>Scaled Export (1:50 – 1:1000)…</strong>
+              <span>True-to-scale SVG (mm), 300 DPI PNG, or Print / PDF sheet (A4–A0)</span>
+            </button>
           </div>
         </div>
         <div class="modal-group">
@@ -324,6 +334,110 @@
     </div>
   </div>
 
+  <!-- Centered Scaled Export Modal -->
+  <div class="modal-backdrop" id="scaledExportModal" role="dialog" aria-modal="true" aria-labelledby="scaledExportModalTitle">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-head">
+        <span class="modal-title" id="scaledExportModalTitle">Scaled Export (True Architectural Scale)</span>
+        <button class="btn subtle" id="btnCloseScaledExport" style="padding:2px 8px;">Close</button>
+      </div>
+      <div class="modal-body" style="gap:10px;">
+        <div class="se-row">
+          <div class="field" style="flex:1;">
+            <label>View</label>
+            <div class="segmented" id="seViewSwitch" style="display:flex;">
+              <button type="button" class="seg-btn active" data-se-view="plan" style="flex:1;">Plan</button>
+              <button type="button" class="seg-btn" data-se-view="section" id="seSecTabBtn" style="flex:1;">Section A–A'</button>
+            </div>
+          </div>
+          <div class="field" style="flex:1.35;">
+            <label>Format</label>
+            <div class="segmented" id="seFormatSwitch" style="display:flex;">
+              <button type="button" class="seg-btn active" data-se-fmt="svg" style="flex:1;">Scaled SVG (mm)</button>
+              <button type="button" class="seg-btn" data-se-fmt="png" style="flex:1;">Scaled PNG (DPI)</button>
+              <button type="button" class="seg-btn" data-se-fmt="pdf" style="flex:1;">Print / PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Architectural Scale (1 : N)</label>
+          <div class="se-row" style="align-items:center;">
+            <div class="segmented se-presets" id="seScalePresets" style="display:flex;flex:1;">
+              <button type="button" class="seg-btn" data-se-scale="50">1:50</button>
+              <button type="button" class="seg-btn" data-se-scale="100">1:100</button>
+              <button type="button" class="seg-btn" data-se-scale="200">1:200</button>
+              <button type="button" class="seg-btn" data-se-scale="250">1:250</button>
+              <button type="button" class="seg-btn active" data-se-scale="500">1:500</button>
+              <button type="button" class="seg-btn" data-se-scale="1000">1:1000</button>
+            </div>
+            <div style="display:inline-flex;align-items:center;gap:4px;">
+              <span style="font-size:11px;font-family:var(--mono);color:var(--ink-muted);">1 :</span>
+              <input type="number" id="inSeScale" min="10" max="10000" step="10" value="500" style="width:70px;" />
+            </div>
+          </div>
+        </div>
+
+        <div class="se-row">
+          <div class="field" style="flex:1.15;">
+            <label>Paper Size</label>
+            <select id="selSePaper">
+              <option value="A4">A4 (210 × 297 mm)</option>
+              <option value="A3" selected>A3 (297 × 420 mm)</option>
+              <option value="A2">A2 (420 × 594 mm)</option>
+              <option value="A1">A1 (594 × 841 mm)</option>
+              <option value="A0">A0 (841 × 1189 mm)</option>
+              <option value="FIT">Fit Current View (Exact Scale)</option>
+            </select>
+          </div>
+          <div class="field" style="flex:0.85;">
+            <label>Orientation</label>
+            <div class="segmented" id="seOrientSwitch" style="display:flex;">
+              <button type="button" class="seg-btn active" data-se-orient="landscape" style="flex:1;">Landscape</button>
+              <button type="button" class="seg-btn" data-se-orient="portrait" style="flex:1;">Portrait</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="se-row">
+          <div class="field" style="flex:1.25;">
+            <label>Framing Center</label>
+            <div class="segmented" id="seCenterSwitch" style="display:flex;">
+              <button type="button" class="seg-btn active" data-se-center="view" style="flex:1;">Current View Center</button>
+              <button type="button" class="seg-btn" data-se-center="site" style="flex:1;">Fit Site / Section</button>
+            </div>
+          </div>
+          <div class="field" id="seDpiWrap" style="flex:0.75;display:none;">
+            <label>PNG Density</label>
+            <div class="segmented" id="seDpiSwitch" style="display:flex;">
+              <button type="button" class="seg-btn" data-se-dpi="150" style="flex:1;">150 DPI</button>
+              <button type="button" class="seg-btn active" data-se-dpi="300" style="flex:1;">300 DPI</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="se-row" style="gap:12px;">
+          <label class="kw-check-row" style="flex:1;padding:2px 0;">
+            <span class="kw-check-left"><input type="checkbox" id="chkSeTitleBlock" checked /><span>Include Architectural Scale Bar &amp; Title Block</span></span>
+          </label>
+          <label class="kw-check-row" style="padding:2px 0;">
+            <span class="kw-check-left"><input type="checkbox" id="chkSeLightPaper" /><span>Light Paper (Print)</span></span>
+          </label>
+        </div>
+
+        <div class="se-preview-box">
+          <canvas id="sePreviewCanvas" width="460" height="118"></canvas>
+          <div class="se-coverage-text" id="seCoverageText"></div>
+        </div>
+
+        <div class="row-between" style="justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn subtle" id="btnCancelScaledExport">Cancel</button>
+          <button type="button" class="btn active" id="btnRunScaledExport">Export Scaled SVG</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Centered Keyboard Shortcuts Reference Modal -->
   <div class="modal-backdrop" id="shortcutsModal" role="dialog" aria-modal="true" aria-labelledby="shortcutsModalTitle">
     <div class="modal-card">
@@ -337,7 +451,7 @@
             <div class="modal-group-title">Tools &amp; Views</div>
             <div class="shortcut-list">
               <div class="shortcut-row"><span>Select / Box Select</span><span class="kbd">V (U in 3D / Shift)</span></div>
-              <div class="shortcut-row"><span>Pad / Cantilever Slab</span><span class="kbd">P / Shift+P</span></div>
+              <div class="shortcut-row"><span>Pad / Terrace / Slab</span><span class="kbd">P / Shift+T / Shift+P</span></div>
               <div class="shortcut-row"><span>Shade Canopy Tool</span><span class="kbd">Y</span></div>
               <div class="shortcut-row"><span>Parametric Ramp / Stair</span><span class="kbd">K / J</span></div>
               <div class="shortcut-row"><span>Tree Placer Tool</span><span class="kbd">T</span></div>
@@ -364,6 +478,7 @@
             <div class="modal-group-title">Space Editing &amp; Project</div>
             <div class="shortcut-list">
               <div class="shortcut-row"><span>Group / Ungroup Assembly</span><span class="kbd">G / Shift+G</span></div>
+              <div class="shortcut-row"><span>Split selected mass</span><span class="kbd">Shift + S</span></div>
               <div class="shortcut-row"><span>Touchpad Pan / 3D Orbit</span><span class="kbd">2-Finger Swipe / Alt+Drag</span></div>
               <div class="shortcut-row"><span>Touchpad Pinch Zoom</span><span class="kbd">Pinch / Ctrl+Scroll</span></div>
               <div class="shortcut-row"><span>Snap Base Z to slope</span><span class="kbd">Z</span></div>
@@ -450,6 +565,57 @@
         <div class="row-between" style="justify-content:flex-end;gap:8px;padding-top:4px;">
           <button class="btn subtle" type="button" id="btnCancelCustomModal">Cancel</button>
           <button class="btn active" type="submit">Create &amp; Place Mass</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Centered Split Mass Modal -->
+  <div class="modal-backdrop" id="splitMassModal" role="dialog" aria-modal="true" aria-labelledby="splitMassModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="splitMassModalTitle">Split Mass</span>
+        <button class="btn subtle" id="btnCloseSplitModal" type="button" style="padding:2px 8px;">Close</button>
+      </div>
+      <form class="modal-body" id="splitMassForm">
+        <div class="note-box" id="splitSourceInfo"></div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Number of Parts</label>
+            <div class="row-between" style="gap:4px;">
+              <div class="segmented" style="display:flex;flex:1;">
+                <button type="button" class="seg-btn active" data-splitcount="2" style="flex:1;">2</button>
+                <button type="button" class="seg-btn" data-splitcount="3" style="flex:1;">3</button>
+                <button type="button" class="seg-btn" data-splitcount="4" style="flex:1;">4</button>
+                <button type="button" class="seg-btn" data-splitcount="5" style="flex:1;">5</button>
+              </div>
+              <input type="number" id="inSplitCount" min="2" max="10" step="1" value="2" style="width:48px;" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Layout / Geometry</label>
+            <div class="segmented" style="display:flex;">
+              <button type="button" class="seg-btn active" data-splitdir="auto" style="flex:1;">Auto</button>
+              <button type="button" class="seg-btn" data-splitdir="w" style="flex:1;">Slice W</button>
+              <button type="button" class="seg-btn" data-splitdir="d" style="flex:1;">Slice D</button>
+              <button type="button" class="seg-btn" data-splitdir="compact" style="flex:1;">Compact</button>
+            </div>
+          </div>
+        </div>
+        <div class="row-between" style="gap:8px;align-items:center;">
+          <label class="kw-check-row" style="border:1px solid var(--border);border-radius:4px;padding:3px 7px;background:var(--bg);margin:0;">
+            <span class="kw-check-left">
+              <input type="checkbox" id="chkSplitKeepTotal" checked />
+              <span>Keep total area</span>
+            </span>
+          </label>
+          <span class="split-total-pill ok" id="lblSplitTotalCheck">36.0 / 36.0 m²</span>
+          <button type="button" class="btn subtle" id="btnSplitEqualize">Equalize</button>
+        </div>
+        <div class="split-parts-list" id="splitPartsList"></div>
+        <div class="row-between" style="justify-content:flex-end;gap:8px;padding-top:4px;">
+          <button class="btn subtle" type="button" id="btnCancelSplitModal">Cancel</button>
+          <button class="btn active" type="submit">Split Mass</button>
         </div>
       </form>
     </div>

@@ -783,7 +783,7 @@
       const slopedPads = [];
       for (const mod of rawMods) {
         if (!mod || !mod.pts || mod.pts.length < 3) continue;
-        if ((Number(mod.batterSlope) || 0) > 0.15) {
+        if (mod.mode === 'terrace' || (Number(mod.batterSlope) || 0) > 0.15) {
           slopedPads.push(mod);
           continue;
         }
@@ -1021,6 +1021,10 @@
       const evalOutsideBaseZ = (px, py) => {
         let z = eng.getOriginalGroundZ(px, py);
         for (const sm of slopedPads) {
+          if (eng.evalTerrainModZ && sm.mode === 'terrace') {
+            z = eng.evalTerrainModZ(sm, px, py, z);
+            continue;
+          }
           const targetVal = sm.mode === 'offset' ? (z + (Number(sm.deltaZ) || 0)) : Number(sm.targetZ);
           if (!Number.isFinite(targetVal)) continue;
           if (eng.pointInPolygon(px, py, sm.pts)) {
@@ -1487,7 +1491,7 @@
             const siteTools = window.GROUNDWORK_SITE_TOOLS;
             const ew = mod ? siteTools.computeTerrainModEarthwork(mod) : null;
             const obb = mod ? siteTools.getTerrainModOBB(mod) : null;
-            const padZ = mod ? (mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ) : 1975;
+            const padZ = mod ? (mod.mode === 'terrace' ? (ew.avgOrigZ + (mod.zOffset || 0)) : (mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ)) : 1975;
             this.transformOrig = mod ? {
               itemKind: 'terrain',
               itemId: mod.id,
@@ -1503,6 +1507,7 @@
               origPts: mod.pts.map(p => ({ x: p.x, y: p.y })),
               origTargetZ: mod.targetZ,
               origDeltaZ: mod.deltaZ || 0,
+              origZOffset: mod.zOffset || 0,
               mode: mod.mode,
               altCopied
             } : null;
@@ -1794,7 +1799,9 @@
 
           const pts = this.transformOrig.origPts.map(p => ({ x: p.x + dx, y: p.y + dy }));
           const patch = { pts };
-          if (this.transformOrig.mode === 'offset') {
+          if (this.transformOrig.mode === 'terrace') {
+            patch.zOffset = Math.round(((this.transformOrig.origZOffset || 0) + dz) * 100) / 100;
+          } else if (this.transformOrig.mode === 'offset') {
             const newAvgOrig = siteTools.getPolygonStats(pts).avgOrigZ;
             patch.deltaZ = Math.round((newPadZ - newAvgOrig) * 100) / 100;
           } else {
@@ -3551,7 +3558,7 @@
       const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
       const selId = state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '';
       const msT = (state.multiSelected && state.multiSelected.terrain ? state.multiSelected.terrain : []).join(',');
-      const modSig = `${isDark}|${wallHex}|${selId}|${msT}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight}:${m.planted ? 1 : 0}:${m.plantStyle || 'terrace'}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      const modSig = `${isDark}|${wallHex}|${selId}|${msT}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight}:${m.planted ? 1 : 0}:${m.plantStyle || 'terrace'}:${m.terraceMode || ''}:${m.stepCount || 0}:${(Number(m.maxRiserH) || 0).toFixed(2)}:${m.stepDir || ''}:${m.riserStyle || ''}:${(Number(m.zOffset) || 0).toFixed(2)}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
       if (this._modSig === modSig && !opts.skip3DTransformSync) {
         return this._lastModTargets;
       }
@@ -3570,7 +3577,9 @@
         const ew = siteTools.computeTerrainModEarthwork(mod);
         const isSel = !!(state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mod.id) ||
           !!(this.api.isItemMultiSelected && this.api.isItemMultiSelected('terrain', mod.id));
-        const padZ = mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ;
+        const padZ = mod.mode === 'terrace'
+          ? (ew.avgOrigZ + (mod.zOffset || 0))
+          : (mod.mode === 'offset' ? (ew.avgOrigZ + (mod.deltaZ || 0)) : mod.targetZ);
 
         let grp = this.terrainModGroups.get(mod.id);
         if (!grp) {
@@ -3603,7 +3612,109 @@
         }
         grp.add(visualSub);
 
-        // Horizontal graded surface cap relative to centroid (so Y transform moves cap cleanly)
+        // Horizontal graded surface cap (or Stepped Terrace multi-bench caps + risers) relative to centroid
+        if (mod.mode === 'terrace') {
+          try {
+            const eng = window.GROUNDWORK_ENGINE;
+            const tl = eng && eng.computeTerraceLayout ? eng.computeTerraceLayout(mod) : null;
+            if (tl && tl.tiers && tl.tiers.length) {
+              const shrubGeom = new THREE.SphereGeometry(0.32, 6, 5);
+              const foliageMat = new THREE.MeshStandardMaterial({
+                color: isDark ? 0x6ba05e : 0x56824b,
+                roughness: 0.88,
+                clippingPlanes: this.activeClipPlanes
+              });
+              const edgeLineCol = isSel ? 0xf2eee6 : (isDark ? 0x89b87a : 0x496346);
+              const riserLineMat = new THREE.LineBasicMaterial({ color: edgeLineCol, clippingPlanes: this.activeClipPlanes });
+
+              for (let ti = 0; ti < tl.tiers.length; ti++) {
+                const tier = tl.tiers[ti];
+                if (!tier.poly || tier.poly.length < 3) continue;
+                const sh = new THREE.Shape();
+                tier.poly.forEach((p, idx) => {
+                  const lx = p.x - ew.cx, ly = p.y - ew.cy;
+                  if (idx === 0) sh.moveTo(lx, ly);
+                  else sh.lineTo(lx, ly);
+                });
+                sh.closePath();
+                const tGeom = new THREE.ShapeGeometry(sh);
+                tGeom.rotateX(-Math.PI * 0.5);
+                const even = ti % 2 === 0;
+                const benchCol = isSel ? 0xb85d43 : (isDark ? (even ? 0x4b6e44 : 0x3e5d38) : (even ? 0x769a68 : 0x678a5a));
+                const tMat = new THREE.MeshStandardMaterial({
+                  color: benchCol,
+                  roughness: 0.9,
+                  transparent: true,
+                  opacity: isSel ? 0.86 : 0.78,
+                  side: THREE.DoubleSide,
+                  depthWrite: true,
+                  polygonOffset: true,
+                  polygonOffsetFactor: -1,
+                  clippingPlanes: this.activeClipPlanes
+                });
+                const tMesh = new THREE.Mesh(tGeom, tMat);
+                tMesh.position.y = (tier.z - padZ) + 0.035;
+                tMesh.receiveShadow = true;
+                tMesh.userData.itemKind = 'terrain';
+                tMesh.userData.itemId = mod.id;
+                visualSub.add(tMesh);
+                this.terrainModPickers.push(tMesh);
+
+                // Bench crop row accents seated at each tier's exact height
+                const nCols = Math.max(1, Math.min(5, Math.floor(Math.sqrt(tier.area) / 2.2)));
+                const pxA = -tl.dy, pyA = tl.dx;
+                for (let ci = 0; ci < nCols; ci++) {
+                  const off = (ci - (nCols - 1) * 0.5) * 1.9;
+                  const sx = tier.cx + pxA * off, sy = tier.cy + pyA * off;
+                  if (!eng.pointInPolygon(sx, sy, tier.poly)) continue;
+                  const sm = new THREE.Mesh(shrubGeom, foliageMat);
+                  sm.scale.set(1.1, 0.55, 1.1);
+                  sm.position.set(sx - ew.cx, (tier.z - padZ) + 0.2, -(sy - ew.cy));
+                  visualSub.add(sm);
+                }
+
+                // Step riser face (dry-stone wall OR vegetated riser batter strip)
+                if (tier.edgeA && tier.edgeB && ti + 1 < tl.tiers.length) {
+                  const nextTier = tl.tiers[ti + 1];
+                  const zA = tier.z - padZ + 0.035;
+                  const zB = nextTier.z - padZ + 0.035;
+                  const halfT = mod.riserStyle === 'stone' ? 0.11 : Math.min(0.45, tl.riserW * 0.45);
+                  const ax = tier.edgeA.x - ew.cx, ay = -(tier.edgeA.y - ew.cy);
+                  const bx = tier.edgeB.x - ew.cx, by = -(tier.edgeB.y - ew.cy);
+                  const dx3 = tl.dx, dy3 = -tl.dy;
+                  const p0 = [ax - dx3 * halfT, zA, ay - dy3 * halfT];
+                  const p1 = [bx - dx3 * halfT, zA, by - dy3 * halfT];
+                  const p2 = [bx + dx3 * halfT, zB, by + dy3 * halfT];
+                  const p3 = [ax + dx3 * halfT, zB, ay + dy3 * halfT];
+                  const rPos = [
+                    ...p0, ...p1, ...p2,
+                    ...p0, ...p2, ...p3
+                  ];
+                  const rGeom = new THREE.BufferGeometry();
+                  rGeom.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
+                  rGeom.computeVertexNormals();
+                  const rMat = new THREE.MeshStandardMaterial({
+                    color: mod.riserStyle === 'stone' ? (isDark ? 0x8d8374 : 0x7b7264) : (isDark ? 0x3b5935 : 0x557549),
+                    roughness: 0.92,
+                    side: THREE.DoubleSide,
+                    clippingPlanes: this.activeClipPlanes
+                  });
+                  const rMesh = new THREE.Mesh(rGeom, rMat);
+                  rMesh.userData.itemKind = 'terrain';
+                  rMesh.userData.itemId = mod.id;
+                  visualSub.add(rMesh);
+                  this.terrainModPickers.push(rMesh);
+
+                  const lineGeom = new THREE.BufferGeometry().setFromPoints([
+                    new THREE.Vector3(ax, zA + 0.02, ay),
+                    new THREE.Vector3(bx, zA + 0.02, by)
+                  ]);
+                  visualSub.add(new THREE.Line(lineGeom, riserLineMat));
+                }
+              }
+            }
+          } catch (_) {}
+        } else {
         try {
           const shape = new THREE.Shape();
           mod.pts.forEach((p, idx) => {
@@ -3666,9 +3777,10 @@
             }
           }
         } catch (_) {}
+        }
 
-        // Single monolithic retaining wall ribbon with sharp mitered corners
-        if (mod.retainingWalls !== false) {
+        // Single monolithic retaining wall ribbon with sharp mitered corners (only for pad mode)
+        if (mod.mode !== 'terrace' && mod.retainingWalls !== false) {
           const wallData = siteTools.buildMonolithicRetainingWallData(mod);
           if (wallData && wallData.positions.length > 0) {
             const wallMat = new THREE.MeshStandardMaterial({
