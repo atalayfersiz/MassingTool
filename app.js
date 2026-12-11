@@ -194,7 +194,10 @@
       splitIndex: v && Number.isFinite(Number(v.splitIndex)) ? Number(v.splitIndex) : null,
       baseRef: v && v.baseRef ? String(v.baseRef) : null,
       baseName: v && v.baseName ? String(v.baseName) : null,
-      baseShort: v && v.baseShort ? String(v.baseShort) : null
+      baseShort: v && v.baseShort ? String(v.baseShort) : null,
+      mergedParts: Array.isArray(v && v.mergedParts) && v.mergedParts.length >= 2
+        ? v.mergedParts.map(p => ({ ...p }))
+        : null
     };
   }
 
@@ -782,6 +785,12 @@
       toast('Placed D1 Vegetable terraces (200 m² stepped contour benches)');
       return;
     }
+    const mergedOwner = findMergedOwnerOfSpace(spaceId);
+    if (mergedOwner) {
+      selectVolume(mergedOwner.id, false);
+      toast(`${spaceId} is merged inside ${mergedOwner.ref} — Unmerge in Inspector to separate`);
+      return;
+    }
     const family = state.volumes.filter(v => v.id === spaceId || v.splitRootId === spaceId);
     if (family.length > 1 || (family.length === 1 && family[0].splitRootId)) {
       state.selectedIds = family.map(v => v.id);
@@ -827,6 +836,12 @@
         return;
       }
       placeSpaceAt('D1', 27, 8);
+      return;
+    }
+    const mergedOwner = findMergedOwnerOfSpace(spaceId);
+    if (mergedOwner) {
+      selectVolume(mergedOwner.id, true);
+      toast(`${spaceId} is merged inside ${mergedOwner.ref} — Unmerge in Inspector to separate`);
       return;
     }
     const family = state.volumes.filter(v => v.id === spaceId || v.splitRootId === spaceId);
@@ -1236,6 +1251,338 @@
     refreshAll({ silentUndo: true, forceSidebar: true });
     toast(`Merged ${targets.length} parts → ${merged.ref} (${sumArea.toFixed(0)} m²)`);
     return merged;
+  }
+
+  function findMergedOwnerOfSpace(spaceId) {
+    if (!spaceId) return null;
+    for (const v of (state.volumes || [])) {
+      if (!Array.isArray(v.mergedParts)) continue;
+      if (v.mergedParts.some(p => p && (p.id === spaceId || p.splitRootId === spaceId))) {
+        return v;
+      }
+    }
+    return null;
+  }
+
+  function mergeVolumes(ids) {
+    const seen = new Set();
+    const targets = (Array.isArray(ids) ? ids : state.selectedIds)
+      .map(getVolume)
+      .filter(v => {
+        if (!v || seen.has(v.id)) return false;
+        seen.add(v.id);
+        return true;
+      });
+    if (targets.length < 2) {
+      toast('Select 2 or more masses to merge');
+      return null;
+    }
+
+    // If all selected targets are split parts of the exact same parent space, use mergeSplitVolumes cleanly
+    const firstRoot = targets[0].splitRootId;
+    if (firstRoot && targets.every(v => v.splitRootId === firstRoot)) {
+      return mergeSplitVolumes(targets.map(v => v.id));
+    }
+
+    pushUndo();
+
+    const parts = [];
+    for (const v of targets) {
+      if (Array.isArray(v.mergedParts) && v.mergedParts.length >= 2) {
+        const prevSum = v.mergedParts.reduce((s, p) => s + (Number(p.area) || 0), 0);
+        const scaleA = prevSum > 0.01 ? ((Number(v.area) || 0) / prevSum) : 1;
+        for (const mp of v.mergedParts) {
+          const scaledArea = Math.max(1, Math.round((Number(mp.area) || 1) * scaleA * 10) / 10);
+          parts.push({ ...mp, area: scaledArea });
+        }
+      } else {
+        parts.push({
+          id: v.id,
+          ref: v.ref || v.id,
+          name: v.name || v.short || v.ref || v.id,
+          short: v.short || v.name || v.ref || v.id,
+          cat: v.cat || 'CUSTOM',
+          customColor: v.customColor || null,
+          isCustom: !!v.isCustom,
+          area: Math.round((Number(v.area) || 1) * 10) / 10,
+          aspect: v.d > 0.01 ? Math.max(0.35, Math.min(3.0, v.w / v.d)) : 1.4,
+          areaLocked: prog.isAreaLocked(v),
+          excludeFromNetTotal: !!v.excludeFromNetTotal,
+          floors: Math.max(1, v.floors || 1),
+          floorHeight: v.floorHeight || prog.DEFAULT_FLOOR_HEIGHT,
+          roofType: v.roofType || 'flat',
+          roofAngle: Number.isFinite(Number(v.roofAngle)) ? Number(v.roofAngle) : 22,
+          roofDir: Number.isFinite(Number(v.roofDir)) ? Number(v.roofDir) : 0,
+          roofOverhang: Number.isFinite(Number(v.roofOverhang)) ? Number(v.roofOverhang) : 0,
+          foundationMode: v.foundationMode === 'posts' ? 'posts' : 'fill',
+          postSpacing: Number.isFinite(Number(v.postSpacing)) ? Number(v.postSpacing) : 3.5,
+          splitRootId: v.splitRootId || null,
+          splitIndex: Number.isFinite(Number(v.splitIndex)) ? Number(v.splitIndex) : null,
+          baseRef: v.baseRef || null,
+          baseName: v.baseName || null,
+          baseShort: v.baseShort || null,
+          note: v.note || '',
+          keywords: (v.keywords || []).slice(),
+          links: (v.links || []).slice(),
+          separations: (v.separations || []).slice()
+        });
+      }
+    }
+
+    // Primary mass by largest area (tie broken by selection order)
+    let primary = targets[0];
+    for (let i = 1; i < targets.length; i++) {
+      if ((Number(targets[i].area) || 0) > (Number(primary.area) || 0)) {
+        primary = targets[i];
+      }
+    }
+
+    const sumArea = Math.max(1, Math.round(targets.reduce((s, v) => s + (Number(v.area) || 0), 0) * 10) / 10);
+    const floors = Math.max(1, primary.floors || 1);
+    const floorHeight = primary.floorHeight || prog.DEFAULT_FLOOR_HEIGHT;
+    const rot = primary.rot || 0;
+    const cos = Math.cos(rot), sin = Math.sin(rot);
+
+    // Area-weighted centroid
+    let totalW = 0, sumX = 0, sumY = 0;
+    for (const v of targets) {
+      const a = Math.max(1, Number(v.area) || 1);
+      totalW += a;
+      sumX += v.x * a;
+      sumY += v.y * a;
+    }
+    const cx = totalW > 0 ? sumX / totalW : primary.x;
+    const cy = totalW > 0 ? sumY / totalW : primary.y;
+
+    // Oriented bounding aspect in primary's frame
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const v of targets) {
+      const hw = Math.max(0.4, (v.w || 4) * 0.5);
+      const hd = Math.max(0.4, (v.d || 4) * 0.5);
+      const vr = v.rot || 0;
+      const cv = Math.cos(vr), sv = Math.sin(vr);
+      for (const [lx, ly] of [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]]) {
+        const wx = v.x + lx * cv - ly * sv;
+        const wy = v.y + lx * sv + ly * cv;
+        const dx = wx - cx, dy = wy - cy;
+        const lu = dx * cos + dy * sin;
+        const lv = -dx * sin + dy * cos;
+        if (lu < minU) minU = lu;
+        if (lu > maxU) maxU = lu;
+        if (lv < minV) minV = lv;
+        if (lv > maxV) maxV = lv;
+      }
+    }
+    const extU = Math.max(1, maxU - minU);
+    const extV = Math.max(1, maxV - minV);
+    const aspect = Math.max(0.45, Math.min(2.6, extU / Math.max(0.5, extV)));
+    const fpArea = sumArea / floors;
+    const nw = Math.round(Math.sqrt(fpArea * aspect) * 100) / 100;
+    const nd = Math.round((fpArea / nw) * 100) / 100;
+
+    const primGZ = eng.getGroundZ(primary.x, primary.y);
+    const newGZ = eng.getGroundZ(cx, cy);
+    const newZBase = Math.round((newGZ + (primary.zBase - primGZ)) * 100) / 100;
+
+    const refs = parts.map(p => p.ref || p.id);
+    const shorts = parts.map(p => p.short || p.name || p.ref);
+    const combinedRef = refs.length <= 3 ? refs.join('+') : `${refs[0]}+${refs[1]}+…(${refs.length})`;
+    const combinedShort = shorts.length <= 2 ? shorts.join(' + ') : `${shorts[0]} + ${shorts[1]} + …`;
+    const combinedName = parts.map(p => p.name || p.short || p.ref).join(' + ');
+
+    const internalRefs = new Set();
+    for (const p of parts) {
+      internalRefs.add(String(p.ref || p.id).split('.')[0]);
+      if (p.baseRef) internalRefs.add(String(p.baseRef));
+    }
+    const kwSet = new Set();
+    const linkSet = new Set();
+    const sepSet = new Set();
+    for (const p of parts) {
+      for (const k of (p.keywords || [])) kwSet.add(k);
+      for (const l of (p.links || [])) if (!internalRefs.has(l)) linkSet.add(l);
+      for (const sp of (p.separations || [])) if (!internalRefs.has(sp)) sepSet.add(sp);
+    }
+
+    const excludeFromNetTotal = targets.every(v => !!v.excludeFromNetTotal);
+    const areaLocked = targets.every(v => prog.isAreaLocked(v));
+    const mergedId = 'merged-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5);
+    const merged = normalizeVolume({
+      ...primary,
+      id: mergedId,
+      ref: combinedRef,
+      name: combinedName,
+      short: combinedShort,
+      cat: primary.cat || 'CUSTOM',
+      customColor: primary.customColor || null,
+      isCustom: targets.every(v => !!v.isCustom),
+      area: sumArea,
+      w: nw,
+      d: nd,
+      x: Math.round(cx * 100) / 100,
+      y: Math.round(cy * 100) / 100,
+      zBase: newZBase,
+      rot,
+      floors,
+      floorHeight,
+      areaLocked,
+      freeResize: !areaLocked,
+      excludeFromNetTotal,
+      groupId: null,
+      zOrder: state.nextZOrder++,
+      splitRootId: null,
+      splitIndex: null,
+      baseRef: null,
+      baseName: null,
+      baseShort: null,
+      mergedParts: parts,
+      note: `Merged mass: ${combinedName} (${sumArea.toFixed(0)} m²)`,
+      keywords: [...kwSet],
+      links: [...linkSet],
+      separations: [...sepSet]
+    });
+
+    const dropIds = new Set(targets.map(v => v.id));
+    const firstIdx = state.volumes.findIndex(v => dropIds.has(v.id));
+    const nextVols = [];
+    let inserted = false;
+    state.volumes.forEach((v, i) => {
+      if (i === firstIdx) {
+        nextVols.push(merged);
+        inserted = true;
+      }
+      if (!dropIds.has(v.id)) nextVols.push(v);
+    });
+    if (!inserted) nextVols.push(merged);
+    state.volumes = nextVols;
+
+    state.selectedIds = [merged.id];
+    state.selectedItem = null;
+    state.multiSelected = { ...emptyMultiSelected(), volumes: [merged.id] };
+    refreshAll({ silentUndo: true, forceSidebar: true });
+    toast(`Merged ${parts.length} masses → ${combinedRef} (${sumArea.toFixed(0)} m²)`);
+    return merged;
+  }
+
+  function unmergeVolume(volId) {
+    const vol = getVolume(volId);
+    if (!vol || !Array.isArray(vol.mergedParts) || vol.mergedParts.length < 2) return null;
+
+    pushUndo();
+
+    const parts = vol.mergedParts;
+    const origSum = parts.reduce((s, p) => s + (Number(p.area) || 1), 0);
+    const areaScale = origSum > 0.01 ? ((Number(vol.area) || origSum) / origSum) : 1;
+    const rot = vol.rot || 0;
+    const cos = Math.cos(rot), sin = Math.sin(rot);
+    const baseGZ = eng.getGroundZ(vol.x, vol.y);
+    const zOff = vol.zBase - baseGZ;
+    const gap = 1.0;
+
+    const dimsList = parts.map(p => {
+      const partArea = Math.max(1, Math.round((Number(p.area) || 1) * areaScale * 10) / 10);
+      const fl = Math.max(1, p.floors || 1);
+      const fp = partArea / fl;
+      const asp = Math.max(0.4, Math.min(2.6, Number(p.aspect) || 1.4));
+      const pw = Math.round(Math.sqrt(fp * asp) * 100) / 100;
+      const pd = Math.round((fp / pw) * 100) / 100;
+      return { part: p, area: partArea, w: pw, d: pd };
+    });
+
+    const offsets = [];
+    if (dimsList.length <= 3) {
+      const totalU = dimsList.reduce((s, d) => s + d.w, 0) + gap * (dimsList.length - 1);
+      let cursor = -totalU * 0.5;
+      for (const d of dimsList) {
+        offsets.push({ du: cursor + d.w * 0.5, dv: 0 });
+        cursor += d.w + gap;
+      }
+    } else {
+      const cols = 2;
+      const rows = Math.ceil(dimsList.length / cols);
+      const colWidths = Array(cols).fill(0);
+      const rowDepths = Array(rows).fill(0);
+      dimsList.forEach((d, idx) => {
+        const r = Math.floor(idx / cols), c = idx % cols;
+        if (d.w > colWidths[c]) colWidths[c] = d.w;
+        if (d.d > rowDepths[r]) rowDepths[r] = d.d;
+      });
+      const totalW = colWidths.reduce((s, x) => s + x, 0) + gap * (cols - 1);
+      const totalD = rowDepths.reduce((s, x) => s + x, 0) + gap * (rows - 1);
+      const colC = [];
+      let cx = -totalW * 0.5;
+      for (let c = 0; c < cols; c++) { colC.push(cx + colWidths[c] * 0.5); cx += colWidths[c] + gap; }
+      const rowC = [];
+      let cy = totalD * 0.5;
+      for (let r = 0; r < rows; r++) { rowC.push(cy - rowDepths[r] * 0.5); cy -= rowDepths[r] + gap; }
+      dimsList.forEach((_, idx) => {
+        offsets.push({ du: colC[idx % cols], dv: rowC[Math.floor(idx / cols)] });
+      });
+    }
+
+    const existingIds = new Set(state.volumes.filter(v => v.id !== vol.id).map(v => v.id));
+    const restored = dimsList.map((item, idx) => {
+      const p = item.part;
+      let pid = p.id || `unmerged-${Date.now()}-${idx}`;
+      while (existingIds.has(pid)) pid = `${pid}_${Math.random().toString(36).slice(2, 5)}`;
+      existingIds.add(pid);
+      const { du, dv } = offsets[idx];
+      const nx = Math.round((vol.x + du * cos - dv * sin) * 100) / 100;
+      const ny = Math.round((vol.y + du * sin + dv * cos) * 100) / 100;
+      const newGZ = eng.getGroundZ(nx, ny);
+      const nz = Math.round((newGZ + zOff) * 100) / 100;
+      const locked = typeof p.areaLocked === 'boolean' ? p.areaLocked : prog.isAreaLocked(p);
+      return normalizeVolume({
+        id: pid,
+        ref: p.ref || pid,
+        name: p.name || p.short || pid,
+        short: p.short || p.name || p.ref || pid,
+        cat: p.cat || 'CUSTOM',
+        customColor: p.customColor || null,
+        isCustom: !!p.isCustom,
+        area: item.area,
+        w: item.w,
+        d: item.d,
+        x: nx,
+        y: ny,
+        zBase: nz,
+        rot,
+        floors: Math.max(1, p.floors || 1),
+        floorHeight: p.floorHeight || prog.DEFAULT_FLOOR_HEIGHT,
+        roofType: p.roofType || 'flat',
+        roofAngle: Number.isFinite(Number(p.roofAngle)) ? Number(p.roofAngle) : 22,
+        roofDir: Number.isFinite(Number(p.roofDir)) ? Number(p.roofDir) : 0,
+        roofOverhang: Number.isFinite(Number(p.roofOverhang)) ? Number(p.roofOverhang) : 0,
+        foundationMode: p.foundationMode === 'posts' ? 'posts' : 'fill',
+        postSpacing: Number.isFinite(Number(p.postSpacing)) ? Number(p.postSpacing) : 3.5,
+        areaLocked: locked,
+        freeResize: !locked,
+        excludeFromNetTotal: !!p.excludeFromNetTotal,
+        groupId: null,
+        zOrder: state.nextZOrder++,
+        splitRootId: p.splitRootId || null,
+        splitIndex: p.splitIndex !== undefined ? p.splitIndex : null,
+        baseRef: p.baseRef || null,
+        baseName: p.baseName || null,
+        baseShort: p.baseShort || null,
+        mergedParts: null,
+        note: p.note || '',
+        keywords: (p.keywords || []).slice(),
+        links: (p.links || []).slice(),
+        separations: (p.separations || []).slice()
+      });
+    });
+
+    const pos = state.volumes.findIndex(v => v.id === vol.id);
+    if (pos >= 0) state.volumes.splice(pos, 1, ...restored);
+    else state.volumes.push(...restored);
+
+    state.selectedIds = restored.map(r => r.id);
+    state.selectedItem = null;
+    state.multiSelected = { ...emptyMultiSelected(), volumes: state.selectedIds.slice() };
+    refreshAll({ silentUndo: true, forceSidebar: true });
+    toast(`Unmerged ${vol.ref} into ${restored.length} masses`);
+    return restored;
   }
 
   // Rhino-style Alt+Drag copy: clones predefined catalog masses as editable Custom Masses + duplicates pads/slabs/canopies/stairs/ramps/trees/groups
@@ -3952,7 +4299,10 @@
     const d1Mods = (state.terrainMods || []).filter(m => m.programRef === 'D1');
     const selTerrSig = (state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '') + ':' + ((state.multiSelected && state.multiSelected.terrain) || []).join(',');
     const d1Sig = d1Mods.map(m => `${m.id}:${siteTools.getPolygonStats(m.pts).padArea.toFixed(1)}`).join(';');
-    const placedSig = state.volumes.map(v => `${v.id}:${v.splitRootId || ''}:${v.area.toFixed(1)}:${v.ref || ''}:${v.short || ''}:${v.customColor || ''}`).join(';');
+    const placedSig = state.volumes.map(v => {
+      const mIds = Array.isArray(v.mergedParts) ? v.mergedParts.map(p => `${p.id}:${p.area}`).join('+') : '';
+      return `${v.id}:${v.splitRootId || ''}:${mIds}:${v.area.toFixed(1)}:${v.ref || ''}:${v.short || ''}:${v.customColor || ''}`;
+    }).join(';');
     const customSig = state.customSpaces.map(c => `${c.id}:${c.area}:${c.ref}:${c.short}:${c.customColor}`).join(';');
     const dockSig = `${state.dockSort}|${state.selectedIds.join(',')}|${selTerrSig}|${kwSig}|${placedSig}|${d1Sig}|${customSig}`;
     if (_lastDockSig === dockSig) return;
@@ -3970,21 +4320,45 @@
           sp,
           parts: [],
           d1ModIds: d1Mods.map(m => m.id),
+          mergedOwner: null,
           placedCount: d1Mods.length,
           placed: true,
           isSplit: d1Mods.length > 1,
+          isMerged: false,
           current,
           relScore: rel.score
         };
       }
       const parts = state.volumes.filter(v => v.id === sp.id || v.splitRootId === sp.id);
+      const mergedOwner = parts.length === 0 ? findMergedOwnerOfSpace(sp.id) : null;
       const placed = parts[0] || null;
-      const sumArea = parts.length ? parts.reduce((s, p) => s + (Number(p.area) || 0), 0) : sp.area;
-      const current = placed ? { ...placed, area: sumArea, ref: sp.ref, name: sp.name, short: sp.short } : sp;
+      const sumArea = parts.length
+        ? parts.reduce((s, p) => s + (Number(p.area) || 0), 0)
+        : (mergedOwner ? (() => {
+          const origM = mergedOwner.mergedParts.reduce((s, p) => s + (Number(p.area) || 0), 0);
+          const sc = origM > 0.01 ? ((Number(mergedOwner.area) || origM) / origM) : 1;
+          return mergedOwner.mergedParts
+            .filter(p => p.id === sp.id || p.splitRootId === sp.id)
+            .reduce((s, p) => s + (Number(p.area) || 0) * sc, 0);
+        })() : sp.area);
+      const current = placed
+        ? { ...placed, area: sumArea, ref: sp.ref, name: sp.name, short: sp.short }
+        : (mergedOwner ? { ...sp, area: sumArea } : sp);
       const rel = focusSpace && focusSpace.id !== sp.id && focusSpace.splitRootId !== sp.id
         ? prog.computeRelevance(focusSpace, current, activeKws)
         : { score: 0 };
-      return { sp, parts, d1ModIds: null, placedCount: parts.length, placed: parts.length > 0, isSplit: parts.length > 1 || (parts.length === 1 && !!parts[0].splitRootId), current, relScore: rel.score };
+      return {
+        sp,
+        parts,
+        d1ModIds: null,
+        mergedOwner,
+        placedCount: parts.length || (mergedOwner ? 1 : 0),
+        placed: parts.length > 0 || !!mergedOwner,
+        isSplit: parts.length > 1 || (parts.length === 1 && !!parts[0].splitRootId),
+        isMerged: !!mergedOwner,
+        current,
+        relScore: rel.score
+      };
     });
 
     if (state.dockSort === 'relevance' && focusSpace) {
@@ -3999,20 +4373,25 @@
 
     container.innerHTML = '';
     for (const item of items) {
-      const { sp, parts, d1ModIds, placedCount, placed, isSplit, current, relScore } = item;
+      const { sp, parts, d1ModIds, mergedOwner, placedCount, placed, isSplit, isMerged, current, relScore } = item;
       const style = prog.getSpaceStyle(current);
       const isSelected = state.selectedIds.includes(sp.id) || parts.some(p => state.selectedIds.includes(p.id)) ||
+        !!(mergedOwner && state.selectedIds.includes(mergedOwner.id)) ||
         (d1ModIds && d1ModIds.some(mid => (state.selectedItem && state.selectedItem.kind === 'terrain' && state.selectedItem.id === mid) || isItemMultiSelected('terrain', mid)));
 
       const chip = document.createElement('div');
       chip.className = 'space-chip' + (placed ? ' placed' : '') + (isSelected ? ' selected' : '');
       chip.draggable = true;
       const titleNote = current.note || 'Custom space';
-      chip.title = isSplit
-        ? `${current.name} — Split into ${placedCount} parts (${current.area.toFixed(0)} m² total) — Click to select all`
-        : `${current.name} (${current.area.toFixed(0)} m²) — ${titleNote}`;
+      chip.title = isMerged
+        ? `${current.name} — Merged inside ${mergedOwner.ref} (${mergedOwner.area.toFixed(0)} m²) — Click to select`
+        : (isSplit
+          ? `${current.name} — Split into ${placedCount} parts (${current.area.toFixed(0)} m² total) — Click to select all`
+          : `${current.name} (${current.area.toFixed(0)} m²) — ${titleNote}`);
 
-      const splitBadge = isSplit ? `<span class="chip-split">×${placedCount}</span>` : '';
+      const splitBadge = isMerged
+        ? `<span class="chip-split" title="Merged inside ${escapeHtml(mergedOwner.ref)}">M</span>`
+        : (isSplit ? `<span class="chip-split">×${placedCount}</span>` : '');
       const relBadge = (focusSpace && focusSpace.id !== sp.id && focusSpace.splitRootId !== sp.id && relScore >= 0.12)
         ? `<span class="chip-rel">${Math.round(relScore * 100)}%</span>`
         : '';
@@ -6344,7 +6723,10 @@
           <div class="row-between">
             <button class="btn" id="sbGrpBtn" style="flex:1">Group Selected</button>
             <button class="btn" id="sbUngrpBtn" style="flex:1">Ungroup</button>
-            ${mergeableRootId ? `<button class="btn active" id="sbMergeSplitParts" style="flex:1">Merge Split</button>` : ''}
+          </div>
+          <div class="row-between">
+            <button class="btn active" id="sbMergeMasses" style="flex:1" title="Merge selected masses into one movable/resizable mass (Shift+M)">Merge into 1 Mass</button>
+            ${mergeableRootId && selVols.some(v => v.splitRootId !== mergeableRootId) ? `<button class="btn" id="sbMergeSplitParts" style="flex:1">Merge Split</button>` : ''}
           </div>
           <div class="field">
             <label>Align &amp; Snap Masses (to First Selected)</label>
@@ -6408,6 +6790,10 @@
       body.appendChild(multiWrap);
       document.getElementById('sbGrpBtn').addEventListener('click', groupSelected);
       document.getElementById('sbUngrpBtn').addEventListener('click', ungroupSelected);
+      const mergeMassesBtn = document.getElementById('sbMergeMasses');
+      if (mergeMassesBtn) {
+        mergeMassesBtn.addEventListener('click', () => mergeVolumes(state.selectedIds));
+      }
       const mergeSplitBtn = document.getElementById('sbMergeSplitParts');
       if (mergeSplitBtn) {
         mergeSplitBtn.addEventListener('click', () => mergeSplitVolumes(state.selectedIds));
@@ -6475,12 +6861,21 @@
           </label>
         </div>
       </div>
-    ` : `<div style="font-weight:600;font-size:12px;">${escapeHtml(vol.name)}</div>`;
+    ` : (Array.isArray(vol.mergedParts) && vol.mergedParts.length >= 2 ? `
+      <div class="field">
+        <label>Merged Mass Name</label>
+        <input type="text" id="inMergedName" value="${escapeHtml(vol.name || '')}" placeholder="e.g. Reception & Hall" />
+      </div>
+    ` : `<div style="font-weight:600;font-size:12px;">${escapeHtml(vol.name)}</div>`);
+
+    const volKindBadge = Array.isArray(vol.mergedParts) && vol.mergedParts.length >= 2
+      ? `Merged (${vol.mergedParts.length})`
+      : (vol.groupId ? 'Group ' + vol.groupId : (vol.isCustom ? 'Custom' : 'Single'));
 
     sec.innerHTML = `
       <div class="panel-title">
         <span><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${style.color};margin-right:5px;"></span>${escapeHtml(vol.ref || vol.id)} · ${escapeHtml(vol.short)}</span>
-        <span>${vol.groupId ? 'Group ' + vol.groupId : (vol.isCustom ? 'Custom' : 'Single')}</span>
+        <span>${volKindBadge}</span>
       </div>
       ${customIdentityHtml}
       <div class="field-grid">
@@ -6567,6 +6962,34 @@
         </div>
       `;
       body.appendChild(splitPanel);
+    }
+
+    if (Array.isArray(vol.mergedParts) && vol.mergedParts.length >= 2) {
+      const mParts = vol.mergedParts;
+      const origSum = mParts.reduce((s, p) => s + (Number(p.area) || 0), 0);
+      const scaleRatio = origSum > 0.01 ? ((Number(vol.area) || origSum) / origSum) : 1;
+      const mergedPanel = document.createElement('div');
+      mergedPanel.className = 'panel-section';
+      mergedPanel.innerHTML = `
+        <div class="panel-title">
+          <span>Merged Spaces (${mParts.length})</span>
+          <span>${vol.area.toFixed(1)} m² total</span>
+        </div>
+        <div class="split-family-list" id="mergedPartsList">
+          ${mParts.map(p => {
+            const pStyle = prog.getSpaceStyle(p);
+            const scaledA = Math.round((Number(p.area) || 0) * scaleRatio * 10) / 10;
+            return `<div class="split-family-row">
+              <span><span style="display:inline-block;width:7px;height:7px;border-radius:2px;background:${pStyle.color};margin-right:5px;"></span><strong>${escapeHtml(p.ref || p.id)}</strong> · ${escapeHtml(p.short || p.name || '')}</span>
+              <span style="font-family:var(--mono);">${scaledA.toFixed(1)} m²</span>
+            </div>`;
+          }).join('')}
+        </div>
+        <div class="row-between" style="margin-top:4px;">
+          <button type="button" class="btn active" id="btnUnmergeMass" style="flex:1" title="Separate back into individual space masses">Unmerge into ${mParts.length} Masses</button>
+        </div>
+      `;
+      body.appendChild(mergedPanel);
     }
 
     // Roof Panel (Flat / Skillion / Gable / Hip + Pitch Angle / Direction / Overhang)
@@ -6941,6 +7364,21 @@
     const btnSplitMergeAll = document.getElementById('btnSplitMergeAll');
     if (btnSplitMergeAll) {
       btnSplitMergeAll.addEventListener('click', () => mergeSplitVolumes(vol.splitRootId));
+    }
+    const inMergedNameEl = document.getElementById('inMergedName');
+    if (inMergedNameEl) {
+      let mergedNameUndo = false;
+      inMergedNameEl.addEventListener('input', (e) => {
+        if (!mergedNameUndo) { pushUndo(); mergedNameUndo = true; }
+        const val = e.target.value;
+        const cleanShort = val.trim() ? val.trim().slice(0, 22) : (vol.ref || 'Merged');
+        updateVolume(vol.id, { name: val, short: cleanShort }, { silentUndo: true });
+      });
+      inMergedNameEl.addEventListener('change', () => refreshAll({ forceSidebar: true }));
+    }
+    const btnUnmergeEl = document.getElementById('btnUnmergeMass');
+    if (btnUnmergeEl) {
+      btnUnmergeEl.addEventListener('click', () => unmergeVolume(vol.id));
     }
 
     document.getElementById('btnZFront').addEventListener('click', () => {
@@ -9268,6 +9706,13 @@
       state.dockOpen = !state.dockOpen;
       refreshAll();
       setTimeout(handleResize, 20);
+    } else if (k === 'm' && e.shiftKey) {
+      if (state.selectedIds.length >= 2) {
+        e.preventDefault();
+        mergeVolumes(state.selectedIds);
+      } else {
+        toast('Select 2 or more masses to merge');
+      }
     } else if (k === 'm') {
       state.theme = state.theme === 'dark' ? 'light' : 'dark';
       refreshAll();
@@ -9441,6 +9886,8 @@
     buildScaledSVG,
     buildScaledPNGBlob,
     injectPngDpi,
+    mergeVolumes,
+    unmergeVolume,
     planView,
     view3D,
     sectionView,
