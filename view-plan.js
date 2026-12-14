@@ -31,6 +31,10 @@
       this.snapGuides = [];
       this.polyDraft = [];
       this.waterDraft = [];
+      this.secPolyDraft = [];
+      this._secVertHandles = [];
+      this._secOffsetHandles = [];
+      this._secJogHandles = [];
       this.northArrowBox = null;
       this._groupRotHandle = null;
       this._touchNav = null;
@@ -128,6 +132,18 @@
         }
         if (e.key === 'Enter' && st.tool === 'water' && st.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
           this._commitWaterwayDraft();
+        }
+        if (e.key === 'Enter' && st.tool === 'section' && st.sectionDrawMode === 'aligned' && this.secPolyDraft.length >= 3) {
+          this._commitAlignedSectionDraft();
+        }
+        if ((e.key === 'Backspace' || e.key === 'Delete') && st.tool === 'section' && this.secPolyDraft.length > 0 && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+          e.preventDefault();
+          this.secPolyDraft.pop();
+          this.render();
+        }
+        if (e.key === 'Escape' && this.secPolyDraft.length > 0) {
+          this.secPolyDraft = [];
+          this.render();
         }
         if ((e.key === 'Backspace' || e.key === 'Delete') && this.penDraft && this.penDraft.anchors.length > 0 && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
           e.preventDefault();
@@ -230,6 +246,27 @@
         if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length >= 2) {
           this._commitWaterwayDraft();
           return;
+        }
+        if (state.tool === 'section' && state.sectionDrawMode === 'aligned' && this.secPolyDraft.length >= 3) {
+          const pts = this.secPolyDraft;
+          if (pts.length >= 4 && Math.hypot(pts[pts.length - 1].x - pts[pts.length - 2].x, pts[pts.length - 1].y - pts[pts.length - 2].y) < 0.5) {
+            pts.pop();
+          }
+          if (pts.length >= 3) this._commitAlignedSectionDraft();
+          return;
+        }
+        if (this._isSectionActive(state) && state.tool !== 'section') {
+          const ap = this.api.getActivePlane && this.api.getActivePlane();
+          if (ap && ap.kind === 'aligned' && Array.isArray(ap.points) && ap.points.length >= 3) {
+            for (let i = 0; i < ap.points.length - 1; i++) {
+              const sA = this.worldToScreen(ap.points[i].x, ap.points[i].y);
+              const sB = this.worldToScreen(ap.points[i + 1].x, ap.points[i + 1].y);
+              if (this._distPointToSegment(pos.x, pos.y, sA.x, sA.y, sB.x, sB.y) <= 8 && this.api.addAlignedVertexToActivePlane) {
+                this.api.addAlignedVertexToActivePlane(this.screenToWorld(pos.x, pos.y), i + 1);
+                return;
+              }
+            }
+          }
         }
         if (state.tool === 'line' && this.penDraft && this.penDraft.anchors.length >= 2) {
           // Remove duplicate point added by the 2nd click of dblclick if very close to previous
@@ -636,9 +673,26 @@
           return;
         }
 
-        // Section plane tool: ALWAYS draw a NEW section clipping plane (use Select tool to move existing sections)
+        // Section plane tool: straight / offset drag OR aligned bend-path clicks
         if (state.tool === 'section') {
-          this.dragState = { type: 'sec-draw', p1: world, p2: world };
+          const smode = state.sectionDrawMode || 'straight';
+          if (smode === 'aligned') {
+            const pt = this.secPolyDraft.length > 0
+              ? this._snapAnglePoint(this.secPolyDraft[this.secPolyDraft.length - 1], world, e.shiftKey)
+              : { x: world.x, y: world.y };
+            const last = this.secPolyDraft[this.secPolyDraft.length - 1];
+            if (last && this.secPolyDraft.length >= 3) {
+              const lastScr = this.worldToScreen(last.x, last.y);
+              if (Math.hypot(pos.x - lastScr.x, pos.y - lastScr.y) <= 10) {
+                this._commitAlignedSectionDraft();
+                return;
+              }
+            }
+            this.secPolyDraft.push({ x: Math.round(pt.x * 100) / 100, y: Math.round(pt.y * 100) / 100 });
+            this.render();
+            return;
+          }
+          this.dragState = { type: 'sec-draw', mode: smode, p1: world, p2: world };
           try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
           this.render();
           return;
@@ -692,18 +746,51 @@
           const secHandle = this._hitTestSectionHandles(pos.x, pos.y, true);
           if (secHandle) {
             this.api.pushUndo();
-            let altCopied = false;
-            if (e.altKey && (secHandle === 'center' || secHandle === 'body') && this.api.duplicateForAltCopy) {
-              const dup = this.api.duplicateForAltCopy({ kind: 'section', id: state.activePlaneId, skipUndo: true });
-              if (dup && dup.item) altCopied = true;
-            }
-            this.dragState = {
-              type: (secHandle === 'center' || secHandle === 'body') ? 'sec-move' : 'sec-rotate',
-              handle: secHandle,
-              startWorld: world,
-              origPlane: { ...this.api.getActivePlane() },
-              altCopied
+            const ap = this.api.getActivePlane();
+            const origPlane = {
+              ...ap,
+              breaks: Array.isArray(ap.breaks) ? ap.breaks.slice() : [],
+              offsets: Array.isArray(ap.offsets) ? ap.offsets.slice() : [0],
+              points: Array.isArray(ap.points) ? ap.points.map(q => ({ ...q })) : null
             };
+            if (typeof secHandle === 'object' && secHandle.kind === 'sec-vert') {
+              this.dragState = { type: 'sec-vert-drag', vertIdx: secHandle.vertIdx, startWorld: world, origPlane };
+            } else if (typeof secHandle === 'object' && secHandle.kind === 'sec-offset') {
+              const rad0 = (origPlane.angleDeg || 0) * Math.PI / 180;
+              this.dragState = {
+                type: 'sec-offset-drag',
+                segIdx: secHandle.segIdx,
+                origOffset: origPlane.offsets[secHandle.segIdx] || 0,
+                vx0: -Math.sin(rad0),
+                vy0: Math.cos(rad0),
+                startWorld: world,
+                origPlane
+              };
+            } else if (typeof secHandle === 'object' && secHandle.kind === 'sec-jog') {
+              const rad0 = (origPlane.angleDeg || 0) * Math.PI / 180;
+              this.dragState = {
+                type: 'sec-jog-drag',
+                breakIdx: secHandle.breakIdx,
+                origBreak: origPlane.breaks[secHandle.breakIdx] || 0,
+                tx0: Math.cos(rad0),
+                ty0: Math.sin(rad0),
+                startWorld: world,
+                origPlane
+              };
+            } else {
+              let altCopied = false;
+              if (e.altKey && (secHandle === 'center' || secHandle === 'body') && this.api.duplicateForAltCopy) {
+                const dup = this.api.duplicateForAltCopy({ kind: 'section', id: state.activePlaneId, skipUndo: true });
+                if (dup && dup.item) altCopied = true;
+              }
+              this.dragState = {
+                type: (secHandle === 'center' || secHandle === 'body') ? 'sec-move' : 'sec-rotate',
+                handle: secHandle,
+                startWorld: world,
+                origPlane,
+                altCopied
+              };
+            }
             try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
             return;
           }
@@ -1361,6 +1448,14 @@
           if (state.tool === 'water' && state.waterDrawMode !== 'node' && this.waterDraft.length > 0) {
             if (e.shiftKey) {
               this.cursorWorld = this._snapAnglePoint(this.waterDraft[this.waterDraft.length - 1], world, true);
+              this.api.updateCursorReadout(this.cursorWorld);
+            }
+            this.render();
+            return;
+          }
+          if (state.tool === 'section' && state.sectionDrawMode === 'aligned' && this.secPolyDraft && this.secPolyDraft.length > 0) {
+            if (e.shiftKey) {
+              this.cursorWorld = this._snapAnglePoint(this.secPolyDraft[this.secPolyDraft.length - 1], world, true);
               this.api.updateCursorReadout(this.cursorWorld);
             }
             this.render();
@@ -2107,10 +2202,56 @@
           this.dragState.startPos = null;
           const dx = world.x - this.dragState.startWorld.x;
           const dy = world.y - this.dragState.startWorld.y;
-          this.api.updateActivePlane({
-            cx: this.dragState.origPlane.cx + dx,
-            cy: this.dragState.origPlane.cy + dy
-          }, { sourceView: 'plan' });
+          const op = this.dragState.origPlane;
+          const patch = {
+            cx: Math.round((op.cx + dx) * 100) / 100,
+            cy: Math.round((op.cy + dy) * 100) / 100
+          };
+          if (op.kind === 'aligned' && Array.isArray(op.points)) {
+            patch.points = op.points.map(q => ({
+              x: Math.round((q.x + dx) * 100) / 100,
+              y: Math.round((q.y + dy) * 100) / 100
+            }));
+          }
+          this.api.updateActivePlane(patch, { sourceView: 'plan', silentUndo: true });
+          return;
+        }
+
+        if (this.dragState.type === 'sec-vert-drag') {
+          const op = this.dragState.origPlane;
+          const pts = (op.points || []).map(q => ({ ...q }));
+          const idx = this.dragState.vertIdx;
+          if (pts[idx]) {
+            pts[idx] = { x: Math.round(world.x * 100) / 100, y: Math.round(world.y * 100) / 100 };
+            const sum = pts.reduce((acc, q) => ({ x: acc.x + q.x, y: acc.y + q.y }), { x: 0, y: 0 });
+            this.api.updateActivePlane({
+              points: pts,
+              cx: Math.round((sum.x / pts.length) * 100) / 100,
+              cy: Math.round((sum.y / pts.length) * 100) / 100
+            }, { sourceView: 'plan', silentUndo: true });
+          }
+          return;
+        }
+
+        if (this.dragState.type === 'sec-offset-drag') {
+          const d = this.dragState;
+          const dPerp = (world.x - d.startWorld.x) * d.vx0 + (world.y - d.startWorld.y) * d.vy0;
+          const nextOffsets = d.origPlane.offsets.slice();
+          nextOffsets[d.segIdx] = Math.round((d.origOffset + dPerp) * 100) / 100;
+          this.api.updateActivePlane({ offsets: nextOffsets }, { sourceView: 'plan', silentUndo: true });
+          return;
+        }
+
+        if (this.dragState.type === 'sec-jog-drag') {
+          const d = this.dragState;
+          const dAlong = (world.x - d.startWorld.x) * d.tx0 + (world.y - d.startWorld.y) * d.ty0;
+          const nextBreaks = d.origPlane.breaks.slice();
+          let nextVal = Math.round((d.origBreak + dAlong) * 100) / 100;
+          const prevB = d.breakIdx > 0 ? nextBreaks[d.breakIdx - 1] + 0.5 : -Infinity;
+          const nxtB = d.breakIdx < nextBreaks.length - 1 ? nextBreaks[d.breakIdx + 1] - 0.5 : Infinity;
+          nextVal = Math.max(prevB, Math.min(nxtB, nextVal));
+          nextBreaks[d.breakIdx] = nextVal;
+          this.api.updateActivePlane({ breaks: nextBreaks }, { sourceView: 'plan', silentUndo: true });
           return;
         }
 
@@ -2121,7 +2262,19 @@
           let deg = Math.atan2(world.y - orig.cy, world.x - orig.cx) * 180 / Math.PI;
           if (this.dragState.handle === 'a') deg += 180;
           if (e.shiftKey) deg = Math.round(deg / 15) * 15;
-          this.api.updateActivePlane({ angleDeg: deg }, { sourceView: 'plan' });
+          const patch = { angleDeg: deg };
+          if (orig.kind === 'aligned' && Array.isArray(orig.points)) {
+            const dRad = (deg - (orig.angleDeg || 0)) * Math.PI / 180;
+            const c = Math.cos(dRad), s = Math.sin(dRad);
+            patch.points = orig.points.map(q => {
+              const rx = q.x - orig.cx, ry = q.y - orig.cy;
+              return {
+                x: Math.round((orig.cx + rx * c - ry * s) * 100) / 100,
+                y: Math.round((orig.cy + rx * s + ry * c) * 100) / 100
+              };
+            });
+          }
+          this.api.updateActivePlane(patch, { sourceView: 'plan', silentUndo: true });
           return;
         }
 
@@ -2219,7 +2372,11 @@
             const cx = (p1.x + p2.x) * 0.5;
             const cy = (p1.y + p2.y) * 0.5;
             const angleDeg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
-            this.api.addSectionPlane({ cx, cy, angleDeg, enabled: true });
+            if (this.dragState.mode === 'offset') {
+              this.api.addSectionPlane({ kind: 'offset', cx, cy, angleDeg, breaks: [0], offsets: [0, 12], enabled: true });
+            } else {
+              this.api.addSectionPlane({ kind: 'straight', cx, cy, angleDeg, enabled: true });
+            }
             this.api.setTool('select');
           }
         }
@@ -2431,9 +2588,12 @@
         this.canvas.style.cursor = 'pointer';
         return;
       }
-      if (this._isSectionActive(state) && this._hitTestSectionHandles(sx, sy, true)) {
-        this.canvas.style.cursor = 'move';
-        return;
+      if (this._isSectionActive(state)) {
+        const sh = this._hitTestSectionHandles(sx, sy, true);
+        if (sh) {
+          this.canvas.style.cursor = (sh === 'center' || sh === 'body') ? 'move' : 'pointer';
+          return;
+        }
       }
       if (state.selectedItem && state.selectedItem.kind === 'terrain' && this._hitTestTerrainModHandles(sx, sy)) {
         this.canvas.style.cursor = 'pointer';
@@ -2839,21 +2999,62 @@
       return null;
     }
 
+    _commitAlignedSectionDraft() {
+      const pts = (this.secPolyDraft || []).map(p => ({ x: Math.round(p.x * 100) / 100, y: Math.round(p.y * 100) / 100 }));
+      this.secPolyDraft = [];
+      if (pts.length < 3) {
+        this.render();
+        return;
+      }
+      const sum = pts.reduce((acc, q) => ({ x: acc.x + q.x, y: acc.y + q.y }), { x: 0, y: 0 });
+      const cx = Math.round((sum.x / pts.length) * 100) / 100;
+      const cy = Math.round((sum.y / pts.length) * 100) / 100;
+      const first = pts[0], last = pts[pts.length - 1];
+      const angleDeg = Math.round(Math.atan2(last.y - first.y, last.x - first.x) * 180 / Math.PI * 10) / 10;
+      this.api.addSectionPlane({ kind: 'aligned', cx, cy, angleDeg, points: pts, enabled: true });
+      this.api.setTool('select');
+    }
+
     _hitTestSectionHandles(sx, sy, onlyWhenActive) {
       const state = this.api.getState();
       if (state.layers.sectionLines === false) return null;
       if (onlyWhenActive && !this._isSectionActive(state)) return null;
       const plane = this.api.getActivePlane();
       if (!plane) return null;
+
+      if (this._isSectionActive(state)) {
+        for (const h of (this._secVertHandles || [])) {
+          if (Math.hypot(sx - h.x, sy - h.y) <= 9) return { kind: 'sec-vert', vertIdx: h.vertIdx };
+        }
+        for (const h of (this._secOffsetHandles || [])) {
+          if (Math.hypot(sx - h.x, sy - h.y) <= 10) return { kind: 'sec-offset', segIdx: h.segIdx };
+        }
+        for (const h of (this._secJogHandles || [])) {
+          if (Math.hypot(sx - h.x, sy - h.y) <= 10) return { kind: 'sec-jog', breakIdx: h.breakIdx };
+        }
+      }
+
       const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
-      const half = 65;
-      const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
-      const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
-      const pC = this.worldToScreen(basis.cx, basis.cy);
+      const ptsW = basis.polylineWorld && basis.polylineWorld.length >= 2
+        ? basis.polylineWorld
+        : [
+          { x: basis.cx - 65 * basis.tx, y: basis.cy - 65 * basis.ty },
+          { x: basis.cx + 65 * basis.tx, y: basis.cy + 65 * basis.ty }
+        ];
+      const scrPts = ptsW.map(p => this.worldToScreen(p.x, p.y));
+      const pA = scrPts[0];
+      const pB = scrPts[scrPts.length - 1];
+      const pC = this.worldToScreen(plane.cx, plane.cy);
       if (Math.hypot(sx - pC.x, sy - pC.y) <= 10) return 'center';
-      if (Math.hypot(sx - pA.x, sy - pA.y) <= 12) return 'a';
-      if (Math.hypot(sx - pB.x, sy - pB.y) <= 12) return 'b';
-      if (this._distPointToSegment(sx, sy, pA.x, pA.y, pB.x, pB.y) <= 6) return 'body';
+      if (plane.kind !== 'aligned') {
+        if (Math.hypot(sx - pA.x, sy - pA.y) <= 12) return 'a';
+        if (Math.hypot(sx - pB.x, sy - pB.y) <= 12) return 'b';
+      }
+      for (let i = 0; i < scrPts.length - 1; i++) {
+        if (this._distPointToSegment(sx, sy, scrPts[i].x, scrPts[i].y, scrPts[i + 1].x, scrPts[i + 1].y) <= 6) {
+          return 'body';
+        }
+      }
       return null;
     }
 
@@ -3781,32 +3982,91 @@
 
         const isSelHighlight = isMain && activeSelected;
         const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
-        const half = 65;
-        const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
-        const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
+        const ptsW = basis.polylineWorld && basis.polylineWorld.length >= 2
+          ? basis.polylineWorld
+          : [
+            { x: basis.cx - 65 * basis.tx, y: basis.cy - 65 * basis.ty },
+            { x: basis.cx + 65 * basis.tx, y: basis.cy + 65 * basis.ty }
+          ];
+        const scrPts = ptsW.map(p => this.worldToScreen(p.x, p.y));
+        const pA = scrPts[0];
+        const pB = scrPts[scrPts.length - 1];
 
         ctx.save();
         ctx.globalAlpha = isSelHighlight ? 1 : (isMain ? 0.52 : 0.28);
         ctx.strokeStyle = plane.enabled ? pal.sectionStroke : pal.sectionMuted;
-        ctx.lineWidth = isSelHighlight ? (plane.enabled ? 2.1 : 1.4) : (isMain ? 1.3 : 1.0);
-        ctx.setLineDash([9, 4, 2, 4]);
-        ctx.beginPath();
-        ctx.moveTo(pA.x, pA.y);
-        ctx.lineTo(pB.x, pB.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        const baseLW = isSelHighlight ? (plane.enabled ? 2.1 : 1.4) : (isMain ? 1.3 : 1.0);
 
-        // View direction arrows (pointing into kept side: basis.vx, basis.vy)
-        const dirScreen = { x: basis.vx, y: -basis.vy };
-        const arrowLen = isMain ? 16 : 12;
-        for (const endPt of [pA, pB]) {
-          const tip = { x: endPt.x + dirScreen.x * arrowLen, y: endPt.y + dirScreen.y * arrowLen };
+        if (basis.kind === 'offset' && basis.segments.length >= 2) {
+          // Parallel cut segments in dash-dot
+          ctx.lineWidth = baseLW;
+          ctx.setLineDash([9, 4, 2, 4]);
+          for (let i = 0; i < basis.segments.length; i++) {
+            const s0 = scrPts[i * 2], s1 = scrPts[i * 2 + 1];
+            if (!s0 || !s1) continue;
+            ctx.beginPath();
+            ctx.moveTo(s0.x, s0.y);
+            ctx.lineTo(s1.x, s1.y);
+            ctx.stroke();
+          }
+          // Perpendicular jog riser connectors in finer dashed line + corner ticks
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = Math.max(0.9, baseLW * 0.8);
+          for (const br of (basis.breaks || [])) {
+            const j0 = this.worldToScreen(br.p1.x, br.p1.y);
+            const j1 = this.worldToScreen(br.p2.x, br.p2.y);
+            ctx.beginPath();
+            ctx.moveTo(j0.x, j0.y);
+            ctx.lineTo(j1.x, j1.y);
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+          for (const br of (basis.breaks || [])) {
+            for (const cPt of [br.p1, br.p2]) {
+              const sc = this.worldToScreen(cPt.x, cPt.y);
+              ctx.beginPath();
+              ctx.arc(sc.x, sc.y, isMain ? 2.6 : 2.0, 0, Math.PI * 2);
+              ctx.fillStyle = ctx.strokeStyle;
+              ctx.fill();
+            }
+          }
+        } else {
+          ctx.lineWidth = baseLW;
+          ctx.setLineDash([9, 4, 2, 4]);
           ctx.beginPath();
-          ctx.moveTo(endPt.x, endPt.y);
+          scrPts.forEach((sp, i) => {
+            if (i === 0) ctx.moveTo(sp.x, sp.y);
+            else ctx.lineTo(sp.x, sp.y);
+          });
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (basis.kind === 'aligned' && scrPts.length >= 3) {
+            ctx.fillStyle = ctx.strokeStyle;
+            for (let i = 1; i < scrPts.length - 1; i++) {
+              ctx.beginPath();
+              ctx.arc(scrPts[i].x, scrPts[i].y, isMain ? 3.2 : 2.3, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+
+        // View direction arrows at start and end endpoints using respective segment viewing normals
+        const segFirst = (basis.segments && basis.segments[0]) ? basis.segments[0].basis : basis;
+        const segLast = (basis.segments && basis.segments[basis.segments.length - 1]) ? basis.segments[basis.segments.length - 1].basis : basis;
+        const arrowLen = isMain ? 16 : 12;
+        const arrowSpecs = [
+          { pt: pA, dir: { x: segFirst.vx, y: -segFirst.vy } },
+          { pt: pB, dir: { x: segLast.vx, y: -segLast.vy } }
+        ];
+        for (const item of arrowSpecs) {
+          const tip = { x: item.pt.x + item.dir.x * arrowLen, y: item.pt.y + item.dir.y * arrowLen };
+          ctx.lineWidth = baseLW;
+          ctx.beginPath();
+          ctx.moveTo(item.pt.x, item.pt.y);
           ctx.lineTo(tip.x, tip.y);
           ctx.stroke();
 
-          const ang = Math.atan2(dirScreen.y, dirScreen.x);
+          const ang = Math.atan2(item.dir.y, item.dir.x);
           ctx.beginPath();
           ctx.moveTo(tip.x, tip.y);
           ctx.lineTo(tip.x - Math.cos(ang - 0.5) * 6, tip.y - Math.sin(ang - 0.5) * 6);
@@ -3823,15 +4083,24 @@
       const state = this.api.getState();
       const planes = state.planes || [];
       const activeId = state.activePlaneId || (planes[0] && planes[0].id);
+      this._secVertHandles = [];
+      this._secOffsetHandles = [];
+      this._secJogHandles = [];
 
       for (const plane of planes) {
         const isMain = plane.id === activeId;
         const isHighlight = isMain && activeSelected;
         const basis = window.GROUNDWORK_ENGINE.getPlaneBasis(plane);
-        const half = 65;
-        const pA = this.worldToScreen(basis.cx - half * basis.tx, basis.cy - half * basis.ty);
-        const pB = this.worldToScreen(basis.cx + half * basis.tx, basis.cy + half * basis.ty);
-        const pC = this.worldToScreen(basis.cx, basis.cy);
+        const ptsW = basis.polylineWorld && basis.polylineWorld.length >= 2
+          ? basis.polylineWorld
+          : [
+            { x: basis.cx - 65 * basis.tx, y: basis.cy - 65 * basis.ty },
+            { x: basis.cx + 65 * basis.tx, y: basis.cy + 65 * basis.ty }
+          ];
+        const scrPts = ptsW.map(p => this.worldToScreen(p.x, p.y));
+        const pA = scrPts[0];
+        const pB = scrPts[scrPts.length - 1];
+        const pC = this.worldToScreen(plane.cx, plane.cy);
         const name = plane.name || 'A';
 
         const drawBadge = (cx, cy, label, handleKey) => {
@@ -3886,6 +4155,50 @@
           ctx.lineWidth = 1.5;
           ctx.fill();
           ctx.stroke();
+
+          if (basis.kind === 'offset') {
+            for (let i = 0; i < basis.segments.length; i++) {
+              const s0 = scrPts[i * 2], s1 = scrPts[i * 2 + 1];
+              if (!s0 || !s1) continue;
+              const mx = (s0.x + s1.x) * 0.5, my = (s0.y + s1.y) * 0.5;
+              const rawSegIdx = basis.segments[i].rawSegIdx;
+              ctx.beginPath();
+              ctx.moveTo(mx, my - 5.5);
+              ctx.lineTo(mx + 5.5, my);
+              ctx.lineTo(mx, my + 5.5);
+              ctx.lineTo(mx - 5.5, my);
+              ctx.closePath();
+              ctx.fillStyle = '#2f6f9e';
+              ctx.strokeStyle = pal.handleFill;
+              ctx.lineWidth = 1.4;
+              ctx.fill();
+              ctx.stroke();
+              this._secOffsetHandles.push({ segIdx: rawSegIdx, x: mx, y: my });
+            }
+            for (const br of (basis.breaks || [])) {
+              const j0 = this.worldToScreen(br.p1.x, br.p1.y);
+              const j1 = this.worldToScreen(br.p2.x, br.p2.y);
+              const mx = (j0.x + j1.x) * 0.5, my = (j0.y + j1.y) * 0.5;
+              ctx.fillStyle = '#d17b3f';
+              ctx.strokeStyle = pal.handleFill;
+              ctx.lineWidth = 1.4;
+              ctx.fillRect(mx - 4.5, my - 4.5, 9, 9);
+              ctx.strokeRect(mx - 4.5, my - 4.5, 9, 9);
+              this._secJogHandles.push({ breakIdx: br.rawBreakIdx, x: mx, y: my });
+            }
+          } else if (basis.kind === 'aligned' && Array.isArray(plane.points)) {
+            plane.points.forEach((pt, idx) => {
+              const sp = this.worldToScreen(pt.x, pt.y);
+              ctx.beginPath();
+              ctx.arc(sp.x, sp.y, 5, 0, Math.PI * 2);
+              ctx.fillStyle = '#2f6f9e';
+              ctx.strokeStyle = pal.handleFill;
+              ctx.lineWidth = 1.5;
+              ctx.fill();
+              ctx.stroke();
+              this._secVertHandles.push({ vertIdx: idx, x: sp.x, y: sp.y });
+            });
+          }
         }
         ctx.restore();
       }
@@ -4703,12 +5016,14 @@
         const activePlane = this.api.getActivePlane ? this.api.getActivePlane() : null;
         for (const p of (state.planes || [])) {
           const basis = eng.getPlaneBasis(p);
-          const halfLen = 78;
-          const a = eng.planeToWorld(-halfLen, 0, basis);
-          const b = eng.planeToWorld(halfLen, 0, basis);
-          const sa = toS(a.x, a.y), sb = toS(b.x, b.y);
+          const ptsW = basis.polylineWorld && basis.polylineWorld.length >= 2
+            ? basis.polylineWorld
+            : [eng.planeToWorld(-78, 0, basis), eng.planeToWorld(78, 0, basis)];
           const isAct = !!(activePlane && p.id === activePlane.id);
-          parts.push(`<line x1="${sa.x}" y1="${sa.y}" x2="${sb.x}" y2="${sb.y}" stroke="${isAct ? pal.sectionStroke : pal.sectionMuted}" stroke-width="${((isAct ? 1.7 : 1.1) * u).toFixed(3)}" stroke-dasharray="${(9 * u).toFixed(2)} ${(4 * u).toFixed(2)} ${(2 * u).toFixed(2)} ${(4 * u).toFixed(2)}"/>`);
+          const polyStr = ptsW.map(pt => { const s = toS(pt.x, pt.y); return `${s.x},${s.y}`; }).join(' ');
+          const sa = toS(ptsW[0].x, ptsW[0].y);
+          const sb = toS(ptsW[ptsW.length - 1].x, ptsW[ptsW.length - 1].y);
+          parts.push(`<polyline points="${polyStr}" fill="none" stroke="${isAct ? pal.sectionStroke : pal.sectionMuted}" stroke-width="${((isAct ? 1.7 : 1.1) * u).toFixed(3)}" stroke-dasharray="${(9 * u).toFixed(2)} ${(4 * u).toFixed(2)} ${(2 * u).toFixed(2)} ${(4 * u).toFixed(2)}"/>`);
           parts.push(`<text x="${sa.x}" y="${(parseFloat(sa.y) - 4 * u).toFixed(2)}" text-anchor="middle" font-family="sans-serif" font-size="${(10 * u).toFixed(2)}" font-weight="700" fill="${pal.sectionStroke}">Sec ${this._esc(p.name)}</text>`);
           parts.push(`<text x="${sb.x}" y="${(parseFloat(sb.y) - 4 * u).toFixed(2)}" text-anchor="middle" font-family="sans-serif" font-size="${(10 * u).toFixed(2)}" font-weight="700" fill="${pal.sectionStroke}">${this._esc(p.name)}'</text>`);
         }
@@ -6064,17 +6379,63 @@
     }
 
     _drawDrafts(ctx, state, pal) {
+      if (state.tool === 'section' && state.sectionDrawMode === 'aligned' && this.secPolyDraft && this.secPolyDraft.length > 0) {
+        const scrPts = this.secPolyDraft.map(p => this.worldToScreen(p.x, p.y));
+        const curW = this.cursorWorld;
+        const curScr = curW ? this.worldToScreen(curW.x, curW.y) : null;
+        ctx.save();
+        ctx.strokeStyle = pal.sectionStroke || '#22201d';
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash([7, 4]);
+        ctx.beginPath();
+        scrPts.forEach((sp, idx) => {
+          if (idx === 0) ctx.moveTo(sp.x, sp.y);
+          else ctx.lineTo(sp.x, sp.y);
+        });
+        if (curScr) ctx.lineTo(curScr.x, curScr.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        for (const sp of scrPts) {
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = pal.sectionStroke || pal.ink;
+          ctx.beginPath();
+          ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        const tail = scrPts[scrPts.length - 1];
+        ctx.font = '700 10px ui-monospace, monospace';
+        ctx.fillStyle = pal.ink;
+        ctx.fillText(`ALIGNED SECTION (${scrPts.length} pts · Dbl-click / Enter)`, tail.x + 8, tail.y - 8);
+        ctx.restore();
+      }
       if (this.dragState && this.dragState.type === 'sec-draw' && this.dragState.p1 && this.dragState.p2) {
-        const s1 = this.worldToScreen(this.dragState.p1.x, this.dragState.p1.y);
-        const s2 = this.worldToScreen(this.dragState.p2.x, this.dragState.p2.y);
+        const p1 = this.dragState.p1, p2 = this.dragState.p2;
+        const s1 = this.worldToScreen(p1.x, p1.y);
+        const s2 = this.worldToScreen(p2.x, p2.y);
         ctx.save();
         ctx.strokeStyle = pal.sectionLine || '#22201d';
         ctx.lineWidth = 2.0;
         ctx.setLineDash([7, 4]);
-        ctx.beginPath();
-        ctx.moveTo(s1.x, s1.y);
-        ctx.lineTo(s2.x, s2.y);
-        ctx.stroke();
+        if (this.dragState.mode === 'offset') {
+          const midW = { x: (p1.x + p2.x) * 0.5, y: (p1.y + p2.y) * 0.5 };
+          const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+          const vx = -Math.sin(ang), vy = Math.cos(ang);
+          const mA = this.worldToScreen(midW.x, midW.y);
+          const mB = this.worldToScreen(midW.x + vx * 12, midW.y + vy * 12);
+          const s2Off = this.worldToScreen(p2.x + vx * 12, p2.y + vy * 12);
+          ctx.beginPath();
+          ctx.moveTo(s1.x, s1.y);
+          ctx.lineTo(mA.x, mA.y);
+          ctx.lineTo(mB.x, mB.y);
+          ctx.lineTo(s2Off.x, s2Off.y);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(s1.x, s1.y);
+          ctx.lineTo(s2.x, s2.y);
+          ctx.stroke();
+        }
         ctx.setLineDash([]);
         for (const sp of [s1, s2]) {
           ctx.fillStyle = pal.badgeBg;
@@ -6086,7 +6447,7 @@
         }
         ctx.font = '700 10px ui-monospace, monospace';
         ctx.fillStyle = pal.ink;
-        ctx.fillText('NEW SECTION', (s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5 - 8);
+        ctx.fillText(this.dragState.mode === 'offset' ? 'NEW OFFSET SECTION' : 'NEW SECTION', (s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5 - 8);
         ctx.restore();
       }
       if (this.dragState && this.dragState.type === 'tmod-draw-rect') {

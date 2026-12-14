@@ -180,12 +180,13 @@
       this.dirLight.shadow.camera.near = 20;
       this.dirLight.shadow.camera.far = 450;
       this.dirLight.shadow.bias = -0.0005;
+      this.dirLight.shadow.normalBias = 0.03;
       this.scene.add(this.dirLight);
       this.scene.add(this.dirLight.target);
 
-      const fill = new THREE.DirectionalLight(0xeef3f7, 0.25);
-      fill.position.set(-100, 80, -120);
-      this.scene.add(fill);
+      this.fillLight = new THREE.DirectionalLight(0xeef3f7, 0.25);
+      this.fillLight.position.set(-100, 80, -120);
+      this.scene.add(this.fillLight);
     }
 
     _buildSiteEnvironment() {
@@ -353,6 +354,7 @@
         });
         this.treeCrownMat = crownMat;
         const inst = new THREE.InstancedMesh(crownGeom, crownMat, trees.length);
+        this.siteTreeInst = inst;
         const dummy = new THREE.Object3D();
         trees.forEach((t, idx) => {
           const [tx, ty, tz, th, tr] = t;
@@ -371,7 +373,6 @@
 
     _buildClipFrame() {
       this.clipFrameGroup = new THREE.Group();
-      const planeGeom = new THREE.PlaneGeometry(140, 56);
       this.clipFillMat = new THREE.MeshBasicMaterial({
         color: 0x22201d,
         transparent: true,
@@ -379,40 +380,192 @@
         side: THREE.DoubleSide,
         depthWrite: false
       });
-      const fill = new THREE.Mesh(planeGeom, this.clipFillMat);
       this.clipEdgeMat = new THREE.LineBasicMaterial({ color: 0x22201d, transparent: true, opacity: 0.6 });
-      const edges = new THREE.LineSegments(
-        new THREE.EdgesGeometry(planeGeom),
-        this.clipEdgeMat
-      );
-      this.clipFrameGroup.add(fill);
-      this.clipFrameGroup.add(edges);
+      this._clipFrameSig = '';
+      this._rebuildClipFrameGeometry(null, null);
       this.scene.add(this.clipFrameGroup);
     }
 
-    _applyTheme(isDark) {
-      if (this.currentTheme === isDark) return;
-      this.currentTheme = isDark;
+    _rebuildClipFrameGeometry(plane, basis) {
+      const kind = (plane && plane.kind) || 'straight';
+      const ptsW = (kind !== 'straight' && basis && Array.isArray(basis.polylineWorld) && basis.polylineWorld.length >= 2)
+        ? basis.polylineWorld
+        : null;
+      const gzMid = basis ? window.GROUNDWORK_ENGINE.getGroundZ(basis.cx || 0, basis.cy || 0) : 1970;
+      const yMid = gzMid - this.zDatum + 6;
+      const sig = ptsW
+        ? `${kind}|${yMid.toFixed(1)}|` + ptsW.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(';')
+        : 'straight';
+      if (this._clipFrameSig === sig) return;
+      this._clipFrameSig = sig;
+
+      while (this.clipFrameGroup.children.length) {
+        const ch = this.clipFrameGroup.children.pop();
+        if (ch.geometry) ch.geometry.dispose();
+      }
+
+      if (!ptsW) {
+        const planeGeom = new THREE.PlaneGeometry(140, 56);
+        this.clipFrameGroup.add(new THREE.Mesh(planeGeom, this.clipFillMat));
+        this.clipFrameGroup.add(new THREE.LineSegments(new THREE.EdgesGeometry(planeGeom), this.clipEdgeMat));
+        return;
+      }
+
+      const yBot = yMid - 28;
+      const yTop = yMid + 28;
+      const triVerts = [];
+      const lineVerts = [];
+      for (let i = 0; i < ptsW.length - 1; i++) {
+        const a = ptsW[i], b = ptsW[i + 1];
+        const x1 = a.x, z1 = -a.y;
+        const x2 = b.x, z2 = -b.y;
+        triVerts.push(
+          x1, yBot, z1, x2, yBot, z2, x2, yTop, z2,
+          x1, yBot, z1, x2, yTop, z2, x1, yTop, z1
+        );
+        lineVerts.push(
+          x1, yTop, z1, x2, yTop, z2,
+          x1, yBot, z1, x2, yBot, z2,
+          x1, yBot, z1, x1, yTop, z1
+        );
+      }
+      const last = ptsW[ptsW.length - 1];
+      lineVerts.push(last.x, yBot, -last.y, last.x, yTop, -last.y);
+
+      const ribbonGeom = new THREE.BufferGeometry();
+      ribbonGeom.setAttribute('position', new THREE.Float32BufferAttribute(triVerts, 3));
+      ribbonGeom.computeVertexNormals();
+      this.clipFrameGroup.add(new THREE.Mesh(ribbonGeom, this.clipFillMat));
+
+      const edgeGeom = new THREE.BufferGeometry();
+      edgeGeom.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
+      this.clipFrameGroup.add(new THREE.LineSegments(edgeGeom, this.clipEdgeMat));
+    }
+
+    _applyTheme(isDark, isArctic = false) {
+      const themeKey = `${isDark ? 1 : 0}|${isArctic ? 1 : 0}`;
+      if (this.currentTheme === themeKey) return;
+      this.currentTheme = themeKey;
+
+      if (isArctic) {
+        this.scene.background.setHex(0xf4f6f9);
+        this.scene.fog = new THREE.Fog(0xf4f6f9, 260, 720);
+        if (this.terrainMat) {
+          this.terrainMat.vertexColors = false;
+          this.terrainMat.color.setHex(0xebedf0);
+          this.terrainMat.roughness = 0.96;
+          this.terrainMat.metalness = 0.0;
+          this.terrainMat.needsUpdate = true;
+        }
+        if (this.contourMat) {
+          this.contourMat.color.setHex(0xbec4cc);
+          this.contourMat.opacity = 0.42;
+        }
+        if (this.boundaryMat) this.boundaryMat.color.setHex(0x555c66);
+        if (this.boundaryRibbonMat) {
+          this.boundaryRibbonMat.color.setHex(0x666e78);
+          this.boundaryRibbonMat.opacity = 0.16;
+        }
+        if (this.roadMat) this.roadMat.color.setHex(0xd2d6dc);
+        if (this.waterMat) this.waterMat.color.setHex(0x9aa9b8);
+        if (this.bldgMat) {
+          this.bldgMat.color.setHex(0xe2e5e9);
+          this.bldgMat.roughness = 0.95;
+          this.bldgMat.metalness = 0.0;
+        }
+        if (this.bldgEdgeMat) {
+          this.bldgEdgeMat.color.setHex(0xb4bac4);
+          this.bldgEdgeMat.opacity = 0.35;
+        }
+        if (this.treeCrownMat) {
+          this.treeCrownMat.color.setHex(0xe5e8ed);
+          this.treeCrownMat.roughness = 0.95;
+          this.treeCrownMat.opacity = 0.72;
+          this.treeCrownMat.depthWrite = true;
+          this.treeCrownMat.needsUpdate = true;
+        }
+        if (this.siteTreeInst) {
+          this.siteTreeInst.castShadow = true;
+          this.siteTreeInst.receiveShadow = true;
+        }
+        if (this.clipFillMat) this.clipFillMat.color.setHex(0x3a4048);
+        if (this.clipEdgeMat) this.clipEdgeMat.color.setHex(0x2a2f36);
+        if (this.hemiLight) {
+          this.hemiLight.color.setHex(0xffffff);
+          this.hemiLight.groundColor.setHex(0xc8d0da);
+          this.hemiLight.intensity = 0.92;
+        }
+        if (this.dirLight) {
+          this.dirLight.color.setHex(0xffffff);
+          this.dirLight.intensity = 0.78;
+        }
+        if (this.fillLight) {
+          this.fillLight.color.setHex(0xe8eff8);
+          this.fillLight.intensity = 0.34;
+        }
+        return;
+      }
+
+      this.scene.fog = null;
       this.scene.background.setHex(isDark ? 0x181715 : 0xf4f1ea);
-      this.terrainMat.color.setHex(isDark ? 0x4b4842 : 0xffffff);
-      this.contourMat.color.setHex(isDark ? 0xa49c8d : 0x7c7465);
-      this.boundaryMat.color.setHex(isDark ? 0xe6e1d6 : 0x22201d);
-      this.roadMat.color.setHex(isDark ? 0x787166 : 0x999080);
-      this.waterMat.color.setHex(isDark ? 0x78a5c2 : 0x6187a0);
-      this.bldgMat.color.setHex(isDark ? 0x3d3b36 : 0xd9d3c7);
-      this.bldgEdgeMat.color.setHex(isDark ? 0x6c675d : 0x9c9587);
-      this.clipFillMat.color.setHex(isDark ? 0xe6e1d6 : 0x22201d);
-      this.clipEdgeMat.color.setHex(isDark ? 0xdcd6ca : 0x22201d);
+      if (this.terrainMat) {
+        this.terrainMat.vertexColors = true;
+        this.terrainMat.color.setHex(isDark ? 0x4b4842 : 0xffffff);
+        this.terrainMat.roughness = 0.92;
+        this.terrainMat.metalness = 0.02;
+        this.terrainMat.needsUpdate = true;
+      }
+      if (this.contourMat) {
+        this.contourMat.color.setHex(isDark ? 0xa49c8d : 0x7c7465);
+        this.contourMat.opacity = 0.55;
+      }
+      if (this.boundaryMat) this.boundaryMat.color.setHex(isDark ? 0xe6e1d6 : 0x22201d);
+      if (this.boundaryRibbonMat) {
+        this.boundaryRibbonMat.color.setHex(isDark ? 0xe6e1d6 : 0x22201d);
+        this.boundaryRibbonMat.opacity = 0.36;
+      }
+      if (this.roadMat) this.roadMat.color.setHex(isDark ? 0x787166 : 0x999080);
+      if (this.waterMat) this.waterMat.color.setHex(isDark ? 0x78a5c2 : 0x6187a0);
+      if (this.bldgMat) {
+        this.bldgMat.color.setHex(isDark ? 0x3d3b36 : 0xd9d3c7);
+        this.bldgMat.roughness = 0.88;
+        this.bldgMat.metalness = 0.02;
+      }
+      if (this.bldgEdgeMat) {
+        this.bldgEdgeMat.color.setHex(isDark ? 0x6c675d : 0x9c9587);
+        this.bldgEdgeMat.opacity = 0.45;
+      }
+      if (this.treeCrownMat) {
+        this.treeCrownMat.color.setHex(0x7e9478);
+        this.treeCrownMat.roughness = 0.9;
+        this.treeCrownMat.opacity = 0.48;
+        this.treeCrownMat.depthWrite = false;
+        this.treeCrownMat.needsUpdate = true;
+      }
+      if (this.siteTreeInst) {
+        this.siteTreeInst.castShadow = false;
+        this.siteTreeInst.receiveShadow = false;
+      }
+      if (this.clipFillMat) this.clipFillMat.color.setHex(isDark ? 0xe6e1d6 : 0x22201d);
+      if (this.clipEdgeMat) this.clipEdgeMat.color.setHex(isDark ? 0xdcd6ca : 0x22201d);
       if (this.hemiLight) {
+        this.hemiLight.color.setHex(0xfffdf8);
+        this.hemiLight.groundColor.setHex(0x9b9588);
         this.hemiLight.intensity = isDark ? 0.65 : 0.78;
       }
       if (this.dirLight) {
+        this.dirLight.color.setHex(0xfff8ed);
         this.dirLight.intensity = isDark ? 0.68 : 0.72;
+      }
+      if (this.fillLight) {
+        this.fillLight.color.setHex(0xeef3f7);
+        this.fillLight.intensity = 0.25;
       }
     }
 
     _applyRenderMode(state) {
       const mode = (state && state.renderMode) || 'presentation';
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const maxDpr = mode === 'performance' ? 1.25 : 2;
       const targetDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       if (Math.abs((this.renderer.getPixelRatio() || 1) - targetDpr) > 0.05) {
@@ -422,8 +575,8 @@
         if (w >= 4 && h >= 4) this.renderer.setSize(w, h);
         this._needsRender = true;
       }
-      const wantShadows = mode !== 'performance' || !!(state && state.layers && state.layers.sun);
-      const wantSize = mode === 'performance' ? 1024 : 2048;
+      const wantShadows = isArctic || mode !== 'performance' || !!(state && state.layers && state.layers.sun);
+      const wantSize = (isArctic || mode !== 'performance') ? 2048 : 1024;
       if (this.renderer.shadowMap.enabled !== wantShadows) {
         this.renderer.shadowMap.enabled = wantShadows;
         this.renderer.shadowMap.needsUpdate = true;
@@ -517,7 +670,8 @@
       this.boundaryGroup.add(new THREE.Mesh(rGeom, this.boundaryRibbonMat));
     }
 
-    _applyLayerColors(state, isDark) {
+    _applyLayerColors(state, isDark, isArctic = false) {
+      if (isArctic) return;
       if (!this.api.getLayerColor) return;
       const cContour = this.api.getLayerColor('contours');
       const cBoundary = this.api.getLayerColor('siteBoundary');
@@ -2363,9 +2517,10 @@
       const eng = window.GROUNDWORK_ENGINE;
       const prog = window.GROUNDWORK_PROGRAM;
       const isDark = state.theme === 'dark';
-      this._applyTheme(isDark);
+      const isArctic = state.view3dDisplayMode === 'arctic';
+      this._applyTheme(isDark, isArctic);
       this._applyRenderMode(state);
-      this._applyLayerColors(state, isDark);
+      this._applyLayerColors(state, isDark, isArctic);
       this._syncTerrainMesh();
 
       // 1. Layers visibility & terrain translucency
@@ -2404,9 +2559,15 @@
           this.clipPlane.set(new THREE.Vector3(0, 1, 0), 1e6);
         }
 
-        const gzMid = eng.getGroundZ(basis.cx, basis.cy);
-        this.clipFrameGroup.position.set(basis.cx, gzMid - this.zDatum + 6, -basis.cy);
-        this.clipFrameGroup.rotation.set(0, basis.rad, 0);
+        this._rebuildClipFrameGeometry(plane, basis);
+        if (basis.kind === 'offset' || basis.kind === 'aligned') {
+          this.clipFrameGroup.position.set(0, 0, 0);
+          this.clipFrameGroup.rotation.set(0, 0, 0);
+        } else {
+          const gzMid = eng.getGroundZ(basis.cx, basis.cy);
+          this.clipFrameGroup.position.set(basis.cx, gzMid - this.zDatum + 6, -basis.cy);
+          this.clipFrameGroup.rotation.set(0, basis.rad, 0);
+        }
         this.clipFrameGroup.visible = plane.enabled || state.tool === 'section';
       }
 
@@ -2420,9 +2581,9 @@
         const isSelected = state.selectedIds.includes(vol.id);
 
         const objOp = this._getObjOpacity(state);
-        const isFullOpaque = objOp >= 0.995;
+        const isFullOpaque = isArctic || objOp >= 0.995;
         let grp = this.volumeGroups.get(vol.id);
-        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}|${objOp.toFixed(2)}`;
+        const sig = `${dims.w.toFixed(3)}|${dims.d.toFixed(3)}|${dims.totalHeight.toFixed(3)}|${dims.floors}|${cat.color}|${roof.type}|${roof.angle}|${roof.dir}|${roof.overhang.toFixed(2)}|${objOp.toFixed(2)}|${isArctic ? 1 : 0}`;
         if (!grp) {
           grp = new THREE.Group();
           grp.userData.volId = vol.id;
@@ -2439,9 +2600,9 @@
 
           const boxGeom = new THREE.BoxGeometry(dims.w, dims.totalHeight, dims.d);
           const boxMat = new THREE.MeshStandardMaterial({
-            color: new THREE.Color(cat.color),
-            roughness: 0.72,
-            metalness: 0.04,
+            color: new THREE.Color(isArctic ? (isSelected ? 0xedf2f8 : 0xf7f8fa) : cat.color),
+            roughness: isArctic ? 0.94 : 0.72,
+            metalness: isArctic ? 0.0 : 0.04,
             transparent: !isFullOpaque,
             opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSelected ? objOp + 0.10 : objOp),
             depthWrite: true,
@@ -2455,8 +2616,8 @@
           grp.userData.boxMesh = boxMesh;
           grp.userData.pickMeshes = [boxMesh];
 
-          const selEdgeColor = isDark ? 0xf2eee6 : 0x11100e;
-          const normEdgeColor = isDark ? 0xc5bfb2 : 0x3b3832;
+          const selEdgeColor = isArctic ? 0x1e293b : (isDark ? 0xf2eee6 : 0x11100e);
+          const normEdgeColor = isArctic ? 0x9aa2ae : (isDark ? 0xc5bfb2 : 0x3b3832);
           const edgeMat = new THREE.LineBasicMaterial({
             color: isSelected ? selEdgeColor : normEdgeColor,
             clippingPlanes: this.activeClipPlanes
@@ -2465,11 +2626,13 @@
           grp.add(edges);
 
           if (roof.type !== 'flat' || roof.overhang > 0.01) {
-            const roofColor = new THREE.Color(cat.color).multiplyScalar(isDark ? 0.82 : 0.72);
+            const roofColor = isArctic
+              ? new THREE.Color(isSelected ? 0xe5ecf5 : 0xeff1f4)
+              : new THREE.Color(cat.color).multiplyScalar(isDark ? 0.82 : 0.72);
             const roofMat = new THREE.MeshStandardMaterial({
               color: roofColor,
-              roughness: 0.78,
-              metalness: 0.05,
+              roughness: isArctic ? 0.94 : 0.78,
+              metalness: isArctic ? 0.0 : 0.05,
               transparent: !isFullOpaque,
               opacity: isFullOpaque ? 1.0 : Math.min(0.98, objOp + 0.12),
               depthWrite: true,
@@ -2496,7 +2659,7 @@
             }
             const flGeom = new THREE.BufferGeometry().setFromPoints(linePts);
             const flMat = new THREE.LineBasicMaterial({
-              color: isDark ? 0xece8df : 0x22201d,
+              color: isArctic ? 0xb8bec8 : (isDark ? 0xece8df : 0x22201d),
               transparent: true,
               opacity: 0.55,
               clippingPlanes: this.activeClipPlanes
@@ -2630,13 +2793,14 @@
 
     _rebuildEarthworkMeshes(state) {
       const eng = window.GROUNDWORK_ENGINE;
-      const cutHex = (this.api.getLayerColor && this.api.getLayerColor('cut')) || '#b85d43';
-      const fillHex = (this.api.getLayerColor && this.api.getLayerColor('fill')) || '#c9a252';
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
+      const cutHex = isArctic ? '#cbd1d9' : ((this.api.getLayerColor && this.api.getLayerColor('cut')) || '#b85d43');
+      const fillHex = isArctic ? '#e0e4ea' : ((this.api.getLayerColor && this.api.getLayerColor('fill')) || '#c9a252');
       const on = !!state.layers.cutFill;
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
       const sig = on
-        ? `${tVer}|${ewVer}|${state.useGross}|${state.renderMode || 'presentation'}|${cutHex}|${fillHex}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.foundationMode || 'fill'}`).join(';')}`
+        ? `${tVer}|${ewVer}|${state.useGross}|${state.renderMode || 'presentation'}|${isArctic ? 1 : 0}|${cutHex}|${fillHex}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.foundationMode || 'fill'}`).join(';')}`
         : 'off';
       if (this._ewSig === sig) return;
       this._ewSig = sig;
@@ -2799,9 +2963,9 @@
         gCut.computeVertexNormals();
         const mCut = new THREE.MeshStandardMaterial({
           color: new THREE.Color(cutHex),
-          roughness: 0.85,
+          roughness: isArctic ? 0.95 : 0.85,
           transparent: true,
-          opacity: 0.62,
+          opacity: isArctic ? 0.85 : 0.62,
           side: THREE.FrontSide,
           depthWrite: true,
           polygonOffset: true,
@@ -2817,9 +2981,9 @@
         gFill.computeVertexNormals();
         const mFill = new THREE.MeshStandardMaterial({
           color: new THREE.Color(fillHex),
-          roughness: 0.85,
+          roughness: isArctic ? 0.95 : 0.85,
           transparent: true,
-          opacity: 0.78,
+          opacity: isArctic ? 0.85 : 0.78,
           side: THREE.FrontSide,
           depthWrite: true,
           polygonOffset: true,
@@ -2832,11 +2996,12 @@
 
     _rebuildVolumeSupportPosts(state, isDark) {
       const eng = window.GROUNDWORK_ENGINE;
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const lifted = (state.volumes || []).filter(v => v.foundationMode === 'posts');
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
       const sig = lifted.length
-        ? `${isDark}|${tVer}|${ewVer}|${state.useGross}|${lifted.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.postSpacing || 3.5}`).join(';')}`
+        ? `${isDark}|${isArctic ? 1 : 0}|${tVer}|${ewVer}|${state.useGross}|${lifted.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${(v.rot || 0).toFixed(3)},${v.postSpacing || 3.5}`).join(';')}`
         : 'none';
       if (this._postsSig === sig) return;
       this._postsSig = sig;
@@ -2844,13 +3009,13 @@
       if (!lifted.length) return;
 
       const postMat = new THREE.MeshStandardMaterial({
-        color: isDark ? 0x8f887d : 0x565047,
-        roughness: 0.72,
-        metalness: 0.18,
+        color: isArctic ? 0xd4d8de : (isDark ? 0x8f887d : 0x565047),
+        roughness: isArctic ? 0.92 : 0.72,
+        metalness: isArctic ? 0.0 : 0.18,
         clippingPlanes: this.activeClipPlanes
       });
       const footingMat = new THREE.MeshStandardMaterial({
-        color: isDark ? 0x676158 : 0x7d7669,
+        color: isArctic ? 0xc8cdd4 : (isDark ? 0x676158 : 0x7d7669),
         roughness: 0.9,
         clippingPlanes: this.activeClipPlanes
       });
@@ -3554,11 +3719,12 @@
 
     _rebuildTerrainModMeshes(state, isDark, opts = {}) {
       const mods = state.terrainMods || [];
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
-      const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
+      const wallHex = isArctic ? '#e2e5ea' : ((this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466'));
       const selId = state.selectedItem && state.selectedItem.kind === 'terrain' ? state.selectedItem.id : '';
       const msT = (state.multiSelected && state.multiSelected.terrain ? state.multiSelected.terrain : []).join(',');
-      const modSig = `${isDark}|${wallHex}|${selId}|${msT}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight}:${m.planted ? 1 : 0}:${m.plantStyle || 'terrace'}:${m.terraceMode || ''}:${m.stepCount || 0}:${(Number(m.maxRiserH) || 0).toFixed(2)}:${m.stepDir || ''}:${m.riserStyle || ''}:${(Number(m.zOffset) || 0).toFixed(2)}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      const modSig = `${isDark}|${isArctic ? 1 : 0}|${wallHex}|${selId}|${msT}|${mods.map(m => `${m.id}:${m.mode}:${m.wallAlign || 'center'}:${m.wallThickness || 0.35}:${m.retainingWalls !== false}:${m.parapetHeight}:${m.planted ? 1 : 0}:${m.plantStyle || 'terrace'}:${m.terraceMode || ''}:${m.stepCount || 0}:${(Number(m.maxRiserH) || 0).toFixed(2)}:${m.stepDir || ''}:${m.riserStyle || ''}:${(Number(m.zOffset) || 0).toFixed(2)}:${m.targetZ}:${m.deltaZ || 0}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
       if (this._modSig === modSig && !opts.skip3DTransformSync) {
         return this._lastModTargets;
       }
@@ -3569,7 +3735,7 @@
       const seenIds = new Set();
 
       const wallCol = new THREE.Color(wallHex);
-      const wallEdgeCol = isDark ? 0xa49d91 : 0x3b3832;
+      const wallEdgeCol = isArctic ? 0x8f97a3 : (isDark ? 0xa49d91 : 0x3b3832);
 
       for (const mod of mods) {
         if (!mod.pts || mod.pts.length < 3) continue;
@@ -3620,11 +3786,11 @@
             if (tl && tl.tiers && tl.tiers.length) {
               const shrubGeom = new THREE.SphereGeometry(0.32, 6, 5);
               const foliageMat = new THREE.MeshStandardMaterial({
-                color: isDark ? 0x6ba05e : 0x56824b,
-                roughness: 0.88,
+                color: isArctic ? 0xdce0e6 : (isDark ? 0x6ba05e : 0x56824b),
+                roughness: isArctic ? 0.94 : 0.88,
                 clippingPlanes: this.activeClipPlanes
               });
-              const edgeLineCol = isSel ? 0xf2eee6 : (isDark ? 0x89b87a : 0x496346);
+              const edgeLineCol = isArctic ? (isSel ? 0x1e293b : 0x9aa2ae) : (isSel ? 0xf2eee6 : (isDark ? 0x89b87a : 0x496346));
               const riserLineMat = new THREE.LineBasicMaterial({ color: edgeLineCol, clippingPlanes: this.activeClipPlanes });
 
               for (let ti = 0; ti < tl.tiers.length; ti++) {
@@ -3640,12 +3806,14 @@
                 const tGeom = new THREE.ShapeGeometry(sh);
                 tGeom.rotateX(-Math.PI * 0.5);
                 const even = ti % 2 === 0;
-                const benchCol = isSel ? 0xb85d43 : (isDark ? (even ? 0x4b6e44 : 0x3e5d38) : (even ? 0x769a68 : 0x678a5a));
+                const benchCol = isArctic
+                  ? (isSel ? 0xd8e2ee : (even ? 0xedeff2 : 0xe5e8ec))
+                  : (isSel ? 0xb85d43 : (isDark ? (even ? 0x4b6e44 : 0x3e5d38) : (even ? 0x769a68 : 0x678a5a)));
                 const tMat = new THREE.MeshStandardMaterial({
                   color: benchCol,
-                  roughness: 0.9,
+                  roughness: isArctic ? 0.95 : 0.9,
                   transparent: true,
-                  opacity: isSel ? 0.86 : 0.78,
+                  opacity: isArctic ? 0.96 : (isSel ? 0.86 : 0.78),
                   side: THREE.DoubleSide,
                   depthWrite: true,
                   polygonOffset: true,
@@ -3670,6 +3838,7 @@
                   const sm = new THREE.Mesh(shrubGeom, foliageMat);
                   sm.scale.set(1.1, 0.55, 1.1);
                   sm.position.set(sx - ew.cx, (tier.z - padZ) + 0.2, -(sy - ew.cy));
+                  if (isArctic) sm.castShadow = true;
                   visualSub.add(sm);
                 }
 
@@ -3694,7 +3863,9 @@
                   rGeom.setAttribute('position', new THREE.Float32BufferAttribute(rPos, 3));
                   rGeom.computeVertexNormals();
                   const rMat = new THREE.MeshStandardMaterial({
-                    color: mod.riserStyle === 'stone' ? (isDark ? 0x8d8374 : 0x7b7264) : (isDark ? 0x3b5935 : 0x557549),
+                    color: isArctic
+                      ? (mod.riserStyle === 'stone' ? 0xd2d7de : 0xdde1e7)
+                      : (mod.riserStyle === 'stone' ? (isDark ? 0x8d8374 : 0x7b7264) : (isDark ? 0x3b5935 : 0x557549)),
                     roughness: 0.92,
                     side: THREE.DoubleSide,
                     clippingPlanes: this.activeClipPlanes
@@ -3726,22 +3897,25 @@
           shape.closePath();
           const capGeom = new THREE.ShapeGeometry(shape);
           capGeom.rotateX(-Math.PI * 0.5);
-          const capCol = mod.planted
-            ? (isDark ? 0x4b6e44 : 0x769a68)
-            : (isSel ? 0xb85d43 : (isDark ? 0x575249 : 0xcbc3b4));
+          const capCol = isArctic
+            ? (isSel ? 0xd8e2ee : 0xeaecef)
+            : (mod.planted
+              ? (isDark ? 0x4b6e44 : 0x769a68)
+              : (isSel ? 0xb85d43 : (isDark ? 0x575249 : 0xcbc3b4)));
           const capMat = new THREE.MeshStandardMaterial({
             color: capCol,
-            roughness: 0.9,
-            transparent: !mod.planted,
-            opacity: mod.planted ? 0.92 : (isSel ? 0.42 : 0.25),
+            roughness: isArctic ? 0.94 : 0.9,
+            transparent: !(isArctic || mod.planted),
+            opacity: isArctic ? 0.9 : (mod.planted ? 0.92 : (isSel ? 0.42 : 0.25)),
             side: THREE.DoubleSide,
-            depthWrite: !!mod.planted,
+            depthWrite: isArctic || !!mod.planted,
             polygonOffset: true,
             polygonOffsetFactor: -1,
             clippingPlanes: this.activeClipPlanes
           });
           const capMesh = new THREE.Mesh(capGeom, capMat);
           capMesh.position.y = 0.025;
+          capMesh.receiveShadow = true;
           capMesh.userData.itemKind = 'terrain';
           capMesh.userData.itemId = mod.id;
           visualSub.add(capMesh);
@@ -3750,8 +3924,8 @@
           // Abstract 3D plantation foliage when mod.planted is active
           if (mod.planted) {
             const foliageMat = new THREE.MeshStandardMaterial({
-              color: isDark ? 0x6ba05e : 0x56824b,
-              roughness: 0.88,
+              color: isArctic ? 0xdce0e6 : (isDark ? 0x6ba05e : 0x56824b),
+              roughness: isArctic ? 0.94 : 0.88,
               clippingPlanes: this.activeClipPlanes
             });
             const eng = window.GROUNDWORK_ENGINE;
@@ -3772,6 +3946,7 @@
                 const sy = mod.plantStyle === 'orchard' ? 1.1 : (mod.plantStyle === 'terrace' ? 0.55 : 0.4);
                 m.scale.set(1, sy, 1);
                 m.position.set(wx - ew.cx, 0.25 + sy * 0.25, -(wy - ew.cy));
+                if (isArctic) m.castShadow = true;
                 visualSub.add(m);
               }
             }
@@ -3784,13 +3959,13 @@
           const wallData = siteTools.buildMonolithicRetainingWallData(mod);
           if (wallData && wallData.positions.length > 0) {
             const wallMat = new THREE.MeshStandardMaterial({
-              color: isSel ? 0x9b5a46 : wallCol,
-              roughness: 0.85,
-              metalness: 0.04,
+              color: isArctic ? (isSel ? 0xcfd9e6 : wallCol) : (isSel ? 0x9b5a46 : wallCol),
+              roughness: isArctic ? 0.94 : 0.85,
+              metalness: isArctic ? 0.0 : 0.04,
               side: THREE.DoubleSide,
               clippingPlanes: this.activeClipPlanes
             });
-            const wallEdgeMat = new THREE.LineBasicMaterial({ color: isSel ? 0xf2eee6 : wallEdgeCol, clippingPlanes: this.activeClipPlanes });
+            const wallEdgeMat = new THREE.LineBasicMaterial({ color: isSel ? (isArctic ? 0x1e293b : 0xf2eee6) : wallEdgeCol, clippingPlanes: this.activeClipPlanes });
             const wallGeom = new THREE.BufferGeometry();
             wallGeom.setAttribute('position', new THREE.Float32BufferAttribute(wallData.positions, 3));
             wallGeom.computeVertexNormals();
@@ -3824,17 +3999,18 @@
 
     _rebuildCirculationMeshes(state, isDark, opts = {}) {
       const list = state.circulations || [];
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const selId = state.selectedItem && state.selectedItem.kind === 'circulation' ? state.selectedItem.id : '';
       const msC = (state.multiSelected && state.multiSelected.circulation ? state.multiSelected.circulation : []).join(',');
       const objOp = this._getObjOpacity(state);
-      const isFullOpaque = objOp >= 0.995;
+      const isFullOpaque = isArctic || objOp >= 0.995;
       const liftKey = this.activeCircLiftEnd ? `${this.activeCircLiftEnd.circId}:${this.activeCircLiftEnd.end}` : '';
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
       const volKey = state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)}`).join(';');
-      const circSig = `${isDark}|${tVer}|${ewVer}|${state.useGross}|${objOp.toFixed(2)}|${selId}|${msC}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
+      const circSig = `${isDark}|${isArctic ? 1 : 0}|${tVer}|${ewVer}|${state.useGross}|${objOp.toFixed(2)}|${selId}|${msC}|${liftKey}|${list.map(c => `${c.id}:${c.kind}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.length},${c.width},${(c.rot || 0).toFixed(3)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0},${c.autoTerrainZ},${c.slabThickness},${c.landingMode || ''},${c.stepCount || ''}`).join(';')}|${volKey}`;
       if (this._circSig === circSig && !opts.skip3DTransformSync) {
         return this._lastCircTargets;
       }
@@ -3882,11 +4058,13 @@
         }
         grp.add(visualSub);
 
-        const slabCol = circ.kind === 'stair' ? (isDark ? 0x6f8796 : 0xb8c5cf) : (isDark ? 0x8f7954 : 0xd4c2a1);
+        const slabCol = isArctic
+          ? (isSel ? 0xe7eef6 : 0xf3f4f6)
+          : (circ.kind === 'stair' ? (isDark ? 0x6f8796 : 0xb8c5cf) : (isDark ? 0x8f7954 : 0xd4c2a1));
         const mat = new THREE.MeshStandardMaterial({
           color: slabCol,
-          roughness: 0.78,
-          metalness: 0.05,
+          roughness: isArctic ? 0.94 : 0.78,
+          metalness: isArctic ? 0.0 : 0.05,
           transparent: !isFullOpaque,
           opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSel ? objOp + 0.12 : objOp),
           depthWrite: true,
@@ -3894,7 +4072,7 @@
           clippingPlanes: this.activeClipPlanes
         });
         const edgeMat = new THREE.LineBasicMaterial({
-          color: isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xaca496 : 0x4a453c),
+          color: isArctic ? (isSel ? 0x1e293b : 0x8f97a3) : (isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xaca496 : 0x4a453c)),
           clippingPlanes: this.activeClipPlanes
         });
 
@@ -3977,8 +4155,8 @@
         // Side cheek retaining/support skirts sampling live pad grade at each station
         if (circ.sideWalls !== false) {
           const underMat = new THREE.MeshStandardMaterial({
-            color: isDark ? 0x575249 : 0x9c9587,
-            roughness: 0.9,
+            color: isArctic ? 0xdfe3e8 : (isDark ? 0x575249 : 0x9c9587),
+            roughness: isArctic ? 0.94 : 0.9,
             side: THREE.DoubleSide,
             clippingPlanes: this.activeClipPlanes
           });
@@ -4112,15 +4290,16 @@
     _rebuildClipCaps(state, isDark) {
       const plane = this.api.getActivePlane();
       const enabled = !!(plane && plane.enabled && state.layers.clipFillCap !== false);
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const prog = window.GROUNDWORK_PROGRAM;
-      const wallHex = (this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466');
-      const bldgHex = (this.api.getLayerColor && this.api.getLayerColor('buildings')) || (isDark ? '#3d3b36' : '#c9c2b4');
+      const wallHex = isArctic ? '#626973' : ((this.api.getLayerColor && this.api.getLayerColor('padWall')) || (isDark ? '#6c665d' : '#7c7466'));
+      const bldgHex = isArctic ? '#b8bfc9' : ((this.api.getLayerColor && this.api.getLayerColor('buildings')) || (isDark ? '#3d3b36' : '#c9c2b4'));
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const objOp = this._getObjOpacity(state);
       const sig = enabled
-        ? `${plane.id}:${(plane.cx || 0).toFixed(2)}:${(plane.cy || 0).toFixed(2)}:${(plane.angleDeg || 0).toFixed(2)}|${tVer}|${state.useGross}|${state.layers.buildings}|${state.layers.plotBuildings}|${objOp.toFixed(2)}|${wallHex}|${bldgHex}|${isDark}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${v.floors},${v.floorHeight},${(v.rot || 0).toFixed(3)},${v.roofType || ''},${v.roofAngle || ''},${v.color || ''}`).join(';')}|${(state.terrainMods || []).map(m => `${m.id}:${m.wallAlign}:${m.wallThickness}:${m.targetZ}:${m.deltaZ || 0}:${m.retainingWalls !== false}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}|${(state.circulations || []).map(c => `${c.id}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0}`).join(';')}|${(state.slabs || []).map(s => `${s.id}:${s.zTop}:${s.thickness}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`
+        ? `${plane.id}:${(plane.cx || 0).toFixed(2)}:${(plane.cy || 0).toFixed(2)}:${(plane.angleDeg || 0).toFixed(2)}|${tVer}|${state.useGross}|${state.layers.buildings}|${state.layers.plotBuildings}|${objOp.toFixed(2)}|${wallHex}|${bldgHex}|${isDark}|${isArctic ? 1 : 0}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(2)},${v.y.toFixed(2)},${v.zBase.toFixed(2)},${v.w.toFixed(2)},${v.d.toFixed(2)},${v.floors},${v.floorHeight},${(v.rot || 0).toFixed(3)},${v.roofType || ''},${v.roofAngle || ''},${v.color || ''}`).join(';')}|${(state.terrainMods || []).map(m => `${m.id}:${m.wallAlign}:${m.wallThickness}:${m.targetZ}:${m.deltaZ || 0}:${m.retainingWalls !== false}:${(m.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}|${(state.circulations || []).map(c => `${c.id}:${c.x.toFixed(2)},${c.y.toFixed(2)},${c.zStart},${c.zEnd},${c.startLift || 0},${c.endLift || 0}`).join(';')}|${(state.slabs || []).map(s => `${s.id}:${s.zTop}:${s.thickness}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`
         : 'off';
 
       if (this._clipCapSig === sig) return;
@@ -4201,11 +4380,11 @@
       if (terrPts.length >= 2) {
         const zBot = this.site.meta.zMin - 1.5;
         terrPts.push({ s: terrPts[terrPts.length - 1].s, z: zBot }, { s: terrPts[0].s, z: zBot });
-        addCap(terrPts, isDark ? '#3a352e' : '#7a7062', 1.0, 0.025, isDark ? '#a49d91' : '#3b3832');
+        addCap(terrPts, isArctic ? '#a8b1bd' : (isDark ? '#3a352e' : '#7a7062'), 1.0, 0.025, isArctic ? '#49505a' : (isDark ? '#a49d91' : '#3b3832'));
       }
 
       // 2. Cut Space Volumes (including pitched roof profile)
-      const volOpaque = objOp >= 0.995;
+      const volOpaque = isArctic || objOp >= 0.995;
       for (const vol of state.volumes) {
         const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross);
         if (!sl || sl.kind !== 'cut') continue;
@@ -4214,8 +4393,10 @@
           : [{ s: sl.sMin, z: sl.zTop }, { s: sl.sMax, z: sl.zTop }];
         const poly = [{ s: sl.sMin, z: sl.zBase }, { s: sl.sMax, z: sl.zBase }, ...topPts.slice().reverse()];
         const cat = prog.getSpaceStyle(vol);
-        const capCol = new THREE.Color(cat.color).lerp(new THREE.Color(isDark ? 0xffffff : 0x22201d), 0.14);
-        addCap(poly, capCol, volOpaque ? 1.0 : Math.max(0.45, objOp), 0.04, isDark ? '#ece8df' : '#1b1a17');
+        const capCol = isArctic
+          ? new THREE.Color(0x3d434c)
+          : new THREE.Color(cat.color).lerp(new THREE.Color(isDark ? 0xffffff : 0x22201d), 0.14);
+        addCap(poly, capCol, volOpaque ? 1.0 : Math.max(0.45, objOp), 0.04, isArctic ? '#1c2026' : (isDark ? '#ece8df' : '#1b1a17'));
       }
 
       // 2b. Cut Cantilever Slabs
@@ -4228,7 +4409,7 @@
             { s: sp.sMax, z: sls.zBot },
             { s: sp.sMax, z: sls.zTop },
             { s: sp.sMin, z: sls.zTop }
-          ], slab.color || '#b8afa2', volOpaque ? 1.0 : Math.max(0.5, objOp), 0.045, isDark ? '#ece8df' : '#22201d');
+          ], isArctic ? '#555c66' : (slab.color || '#b8afa2'), volOpaque ? 1.0 : Math.max(0.5, objOp), 0.045, isArctic ? '#1c2026' : (isDark ? '#ece8df' : '#22201d'));
         }
       }
 
@@ -4246,7 +4427,7 @@
               { s: s1, z: ws.zLow },
               { s: s1, z: ws.zHigh },
               { s: s0, z: ws.zHigh }
-            ], wallHex, 1.0, 0.045, isDark ? '#a49d91' : '#3b3832');
+            ], wallHex, 1.0, 0.045, isArctic ? '#2c3138' : (isDark ? '#a49d91' : '#3b3832'));
           }
         }
       }
@@ -4257,8 +4438,8 @@
         const slc = siteTools.sliceCirculationWithPlane(circ, prof, plane);
         if (!slc || slc.kind !== 'cut' || !slc.topPts || slc.topPts.length < 2) continue;
         const poly = [...slc.topPts, ...slc.bottomPts.slice().reverse()];
-        const cCol = circ.kind === 'stair' ? (isDark ? '#7d98a8' : '#8ea3b2') : (isDark ? '#a68c62' : '#baa37d');
-        addCap(poly, cCol, 1.0, 0.045, isDark ? '#e6e1d6' : '#33302b');
+        const cCol = isArctic ? '#555c66' : (circ.kind === 'stair' ? (isDark ? '#7d98a8' : '#8ea3b2') : (isDark ? '#a68c62' : '#baa37d'));
+        addCap(poly, cCol, 1.0, 0.045, isArctic ? '#1c2026' : (isDark ? '#e6e1d6' : '#33302b'));
       }
 
       // 5. Cut Context Buildings
@@ -4290,7 +4471,7 @@
                 { s: sB, z: bzMin },
                 { s: sB, z: bzMax },
                 { s: sA, z: bzMax }
-              ], bldgHex, 1.0, 0.04, isDark ? '#8c8578' : '#575249');
+              ], bldgHex, 1.0, 0.04, isArctic ? '#6e7580' : (isDark ? '#8c8578' : '#575249'));
             }
           }
         }
@@ -4299,8 +4480,9 @@
 
     _syncSun3D(state, isDark) {
       const sc = state.sunConfig || { dayOfYear: 355, hour: 10.5 };
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const on = !!(state.layers && state.layers.sun);
-      const sunSig = `${on ? 1 : 0}|${sc.dayOfYear}|${sc.hour}|${isDark}`;
+      const sunSig = `${on ? 1 : 0}|${sc.dayOfYear}|${sc.hour}|${isDark}|${isArctic ? 1 : 0}`;
       if (this._sunSig === sunSig) return;
       this._sunSig = sunSig;
       this._disposeGroup(this.sunGroup);
@@ -4316,8 +4498,8 @@
           this.dirLight.position.set(110, 180, 95);
           this.dirLight.target.position.set(0, 0, 0);
           this.dirLight.target.updateMatrixWorld();
-          this.dirLight.intensity = isDark ? 0.68 : 0.72;
-          this.dirLight.color.setHex(0xfff8ed);
+          this.dirLight.intensity = isArctic ? 0.78 : (isDark ? 0.68 : 0.72);
+          this.dirLight.color.setHex(isArctic ? 0xffffff : 0xfff8ed);
         }
         return;
       }
@@ -4332,8 +4514,13 @@
           this.dirLight.position.set(cx + v.x * 165, cz + v.y * 165, -cy + v.z * 165);
           this.dirLight.target.position.set(cx, cz, -cy);
           this.dirLight.target.updateMatrixWorld();
-          this.dirLight.intensity = s.altDeg < 15 ? 0.62 : (isDark ? 0.94 : 1.08);
-          this.dirLight.color.setHex(s.altDeg < 15 ? 0xffcf96 : 0xfff8e6);
+          if (isArctic) {
+            this.dirLight.intensity = s.altDeg < 15 ? 0.65 : 0.95;
+            this.dirLight.color.setHex(0xffffff);
+          } else {
+            this.dirLight.intensity = s.altDeg < 15 ? 0.62 : (isDark ? 0.94 : 1.08);
+            this.dirLight.color.setHex(s.altDeg < 15 ? 0xffcf96 : 0xfff8e6);
+          }
         } else {
           this.dirLight.intensity = 0.08;
         }
@@ -4379,11 +4566,12 @@
     _rebuildWaterSystemMeshes(state, isDark, opts = {}) {
       if (opts.silentUndo && this._waterSig && this._waterSig !== 'off') return;
       const eng = window.GROUNDWORK_ENGINE;
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const on = state.layers.waterSystem !== false || !!state.layers.rainwater || state.tool === 'water';
-      const rainHex = (this.api.getLayerColor && this.api.getLayerColor('rainwater')) || (isDark ? '#69b3e7' : '#2c76a8');
+      const rainHex = isArctic ? '#b2beca' : ((this.api.getLayerColor && this.api.getLayerColor('rainwater')) || (isDark ? '#69b3e7' : '#2c76a8'));
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const sig = on
-        ? `${tVer}|${isDark}|${rainHex}|${(state.waterways || []).map(w => `${w.id}:${w.kind}:${w.width}:${(w.pts || []).map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(',')}`).join(';')}|${(state.waterNodes || []).map(n => `${n.id}:${n.kind}:${n.x.toFixed(1)},${n.y.toFixed(1)},${n.capacityM3},${n.areaM2}`).join(';')}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.waterTargetId || ''}`).join(';')}`
+        ? `${tVer}|${isDark}|${isArctic ? 1 : 0}|${rainHex}|${(state.waterways || []).map(w => `${w.id}:${w.kind}:${w.width}:${(w.pts || []).map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(',')}`).join(';')}|${(state.waterNodes || []).map(n => `${n.id}:${n.kind}:${n.x.toFixed(1)},${n.y.toFixed(1)},${n.capacityM3},${n.areaM2}`).join(';')}|${state.volumes.map(v => `${v.id}:${v.x.toFixed(1)},${v.y.toFixed(1)},${v.waterTargetId || ''}`).join(';')}`
         : 'off';
       if (this._waterSig === sig) return;
       this._waterSig = sig;
@@ -4391,13 +4579,15 @@
       if (!on) return;
 
       const sel = state.selectedItem;
-      const kindCols = {
-        swale: rainHex,
-        interceptor: isDark ? '#7ecaa0' : '#2f7a56',
-        channel: rainHex,
-        pipe: isDark ? '#aea3dc' : '#584b8a',
-        greywater: isDark ? '#83ba72' : '#537e45'
-      };
+      const kindCols = isArctic
+        ? { swale: '#b2beca', interceptor: '#b2beca', channel: '#b2beca', pipe: '#b2beca', greywater: '#b2beca' }
+        : {
+          swale: rainHex,
+          interceptor: isDark ? '#7ecaa0' : '#2f7a56',
+          channel: rainHex,
+          pipe: isDark ? '#aea3dc' : '#584b8a',
+          greywater: isDark ? '#83ba72' : '#537e45'
+        };
 
       // 1. Waterways / Swales / Pipes draped on terrain
       for (const ww of (state.waterways || [])) {
@@ -4417,13 +4607,13 @@
         }
         if (pts3.length < 2) continue;
         const isSel = !!(sel && sel.kind === 'waterway' && sel.id === ww.id);
-        const col = isSel ? (isDark ? '#f2eee6' : '#22201d') : (kindCols[ww.kind] || rainHex);
+        const col = isSel ? (isArctic ? '#1e293b' : (isDark ? '#f2eee6' : '#22201d')) : (kindCols[ww.kind] || rainHex);
         const rad = (ww.kind === 'pipe' || ww.kind === 'greywater') ? 0.14 : Math.max(0.18, Math.min(0.45, (ww.width || 1.0) * 0.24));
         const curve = new THREE.CatmullRomCurve3(pts3);
         const tGeom = new THREE.TubeGeometry(curve, Math.max(12, pts3.length * 2), rad, 6, false);
         const tMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(col),
-          roughness: 0.55,
+          roughness: isArctic ? 0.9 : 0.55,
           clippingPlanes: this.activeClipPlanes
         });
         this.waterSystemGroup.add(new THREE.Mesh(tGeom, tMat));
@@ -4438,21 +4628,21 @@
         if (wn.kind === 'cistern') {
           const r = Math.max(1.2, Math.min(3.5, Math.sqrt((wn.capacityM3 || 30) / 8)));
           const g = new THREE.CylinderGeometry(r, r, 1.8, 18);
-          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isSel ? '#ffffff' : rainHex), roughness: 0.45, transparent: true, opacity: 0.85, clippingPlanes: this.activeClipPlanes }));
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isSel ? (isArctic ? '#1e293b' : '#ffffff') : rainHex), roughness: isArctic ? 0.9 : 0.45, transparent: !isArctic, opacity: isArctic ? 1.0 : 0.85, clippingPlanes: this.activeClipPlanes }));
           mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.9, -wn.y);
         } else if (wn.kind === 'reed-bed') {
           const side = Math.max(2.0, Math.min(6.0, Math.sqrt(wn.areaM2 || 15)));
           const g = new THREE.BoxGeometry(side * 1.25, 0.55, side * 0.85);
-          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isSel ? '#a3d98c' : '#5c8c4e'), roughness: 0.85, clippingPlanes: this.activeClipPlanes }));
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isArctic ? (isSel ? '#1e293b' : '#b2beca') : (isSel ? '#a3d98c' : '#5c8c4e')), roughness: isArctic ? 0.9 : 0.85, clippingPlanes: this.activeClipPlanes }));
           mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.28, -wn.y);
         } else if (wn.kind === 'first-flush') {
           const g = new THREE.CylinderGeometry(0.45, 0.45, 1.4, 10);
-          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color('#d09a43'), roughness: 0.5, clippingPlanes: this.activeClipPlanes }));
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(isArctic ? (isSel ? '#1e293b' : '#b2beca') : '#d09a43'), roughness: isArctic ? 0.9 : 0.5, clippingPlanes: this.activeClipPlanes }));
           mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.7, -wn.y);
         } else {
-          const col = wn.kind === 'outfall' ? '#28648f' : '#3b82a0';
+          const col = isArctic ? (isSel ? '#1e293b' : '#b2beca') : (wn.kind === 'outfall' ? '#28648f' : '#3b82a0');
           const g = new THREE.BoxGeometry(1.4, 0.5, 1.4);
-          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(col), roughness: 0.75, clippingPlanes: this.activeClipPlanes }));
+          mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: new THREE.Color(col), roughness: isArctic ? 0.9 : 0.75, clippingPlanes: this.activeClipPlanes }));
           mesh.position.set(wn.x, (baseZ - this.zDatum) + 0.25, -wn.y);
         }
         this.waterSystemGroup.add(mesh);
@@ -4479,14 +4669,15 @@
 
     _rebuildSlabMeshes(state, isDark, opts = {}) {
       const list = state.slabs || [];
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const selId = state.selectedItem && state.selectedItem.kind === 'slab' ? state.selectedItem.id : '';
       const msS = (state.multiSelected && state.multiSelected.slab ? state.multiSelected.slab : []).join(',');
       const objOp = this._getObjOpacity(state);
-      const isFullOpaque = objOp >= 0.995;
+      const isFullOpaque = isArctic || objOp >= 0.995;
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
-      const sig = `${isDark}|${tVer}|${objOp.toFixed(2)}|${selId}|${msS}|${list.map(s => `${s.id}:${s.zTop}:${s.thickness}:${s.supportMode}:${s.railing !== false}:${s.color}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      const sig = `${isDark}|${isArctic ? 1 : 0}|${tVer}|${objOp.toFixed(2)}|${selId}|${msS}|${list.map(s => `${s.id}:${s.zTop}:${s.thickness}:${s.supportMode}:${s.railing !== false}:${s.color}:${(s.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
       if (this._slabSig === sig && !opts.skip3DTransformSync) {
         return this._lastSlabTargets;
       }
@@ -4540,9 +4731,9 @@
           deckGeom.rotateX(-Math.PI * 0.5);
           deckGeom.translate(0, -thick, 0);
           const deckMat = new THREE.MeshStandardMaterial({
-            color: new THREE.Color(slab.color || '#c4bcb0'),
-            roughness: 0.76,
-            metalness: 0.06,
+            color: new THREE.Color(isArctic ? (isSel ? '#e7eef6' : '#f4f5f7') : (slab.color || '#c4bcb0')),
+            roughness: isArctic ? 0.94 : 0.76,
+            metalness: isArctic ? 0.0 : 0.06,
             transparent: !isFullOpaque,
             opacity: isFullOpaque ? 1.0 : Math.min(0.98, isSel ? objOp + 0.14 : objOp + 0.06),
             depthWrite: true,
@@ -4556,16 +4747,16 @@
           this.slabPickers.push(deckMesh);
 
           const edgeMat = new THREE.LineBasicMaterial({
-            color: isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xaca496 : 0x454038),
+            color: isArctic ? (isSel ? 0x1e293b : 0x8f97a3) : (isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xaca496 : 0x454038)),
             clippingPlanes: this.activeClipPlanes
           });
           visualSub.add(new THREE.LineSegments(new THREE.EdgesGeometry(deckGeom, 18), edgeMat));
 
           // Structural support system beneath slab (columns / wall-core / cantilever anchor core)
           const supMat = new THREE.MeshStandardMaterial({
-            color: isDark ? 0x6f695f : 0x7e7669,
-            roughness: 0.85,
-            metalness: 0.08,
+            color: isArctic ? 0xd8dce2 : (isDark ? 0x6f695f : 0x7e7669),
+            roughness: isArctic ? 0.94 : 0.85,
+            metalness: isArctic ? 0.0 : 0.08,
             clippingPlanes: this.activeClipPlanes
           });
           const zBot = slab.zTop - thick;
@@ -4658,15 +4849,16 @@
 
     _rebuildCanopyMeshes(state, isDark, opts = {}) {
       const list = state.canopies || [];
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const eng = window.GROUNDWORK_ENGINE;
       const siteTools = window.GROUNDWORK_SITE_TOOLS;
       const selId = state.selectedItem && state.selectedItem.kind === 'canopy' ? state.selectedItem.id : '';
       const msC = (state.multiSelected && state.multiSelected.canopy ? state.multiSelected.canopy : []).join(',');
       const objOp = this._getObjOpacity(state);
-      const isFullOpaque = objOp >= 0.995;
+      const isFullOpaque = isArctic || objOp >= 0.995;
       const tVer = eng.getTerrainVersion ? eng.getTerrainVersion() : 0;
       const ewVer = eng.getEarthworkContextVersion ? eng.getEarthworkContextVersion() : 0;
-      const sig = `${isDark}|${tVer}|${ewVer}|${objOp.toFixed(2)}|${selId}|${msC}|${list.map(c => `${c.id}:${c.autoHeight !== false}:${c.clearHeight}:${c.zEave}:${c.roofType}:${c.pitchDeg}:${c.dirDeg}:${c.style}:${c.hasPosts !== false}:${c.color}:${(c.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
+      const sig = `${isDark}|${isArctic ? 1 : 0}|${tVer}|${ewVer}|${objOp.toFixed(2)}|${selId}|${msC}|${list.map(c => `${c.id}:${c.autoHeight !== false}:${c.clearHeight}:${c.zEave}:${c.roofType}:${c.pitchDeg}:${c.dirDeg}:${c.style}:${c.hasPosts !== false}:${c.color}:${(c.pts || []).map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(',')}`).join(';')}`;
       if (this._canopySig === sig && !opts.skip3DTransformSync) {
         return this._lastCanopyTargets;
       }
@@ -4714,18 +4906,18 @@
           : 0);
 
         const roofMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(cn.color || '#9b8266'),
-          roughness: 0.72,
-          metalness: 0.08,
+          color: new THREE.Color(isArctic ? (isSel ? '#e7eef6' : '#f2f4f7') : (cn.color || '#9b8266')),
+          roughness: isArctic ? 0.94 : 0.72,
+          metalness: isArctic ? 0.0 : 0.08,
           side: THREE.DoubleSide,
           transparent: !isFullOpaque && cn.style === 'solid',
           opacity: cn.style === 'solid' ? (isFullOpaque ? 1.0 : Math.min(0.95, objOp + 0.05)) : 1.0,
           clippingPlanes: this.activeClipPlanes
         });
         const frameMat = new THREE.MeshStandardMaterial({
-          color: isSel ? 0xd97555 : (isDark ? 0x6f685d : 0x4f4940),
-          roughness: 0.65,
-          metalness: 0.25,
+          color: isArctic ? (isSel ? 0x3b6ea5 : 0xd2d7de) : (isSel ? 0xd97555 : (isDark ? 0x6f685d : 0x4f4940)),
+          roughness: isArctic ? 0.92 : 0.65,
+          metalness: isArctic ? 0.0 : 0.25,
           clippingPlanes: this.activeClipPlanes
         });
 
@@ -4823,7 +5015,7 @@
         fasciaPts.push(fasciaPts[0].clone());
         visualSub.add(new THREE.Line(
           new THREE.BufferGeometry().setFromPoints(fasciaPts),
-          new THREE.LineBasicMaterial({ color: isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xc2b6a3 : 0x5c4f41), clippingPlanes: this.activeClipPlanes })
+          new THREE.LineBasicMaterial({ color: isArctic ? (isSel ? 0x1e293b : 0x8f97a3) : (isSel ? (isDark ? 0xf2eee6 : 0x11100e) : (isDark ? 0xc2b6a3 : 0x5c4f41)), clippingPlanes: this.activeClipPlanes })
         ));
 
         // Slender structural perimeter posts dropping down to live terrain / pad / slab surface
@@ -4863,11 +5055,12 @@
 
     _rebuildPlacedTreeMeshes(state, isDark, opts = {}) {
       const list = state.placedTrees || [];
+      const isArctic = !!(state && state.view3dDisplayMode === 'arctic');
       const selId = state.selectedItem && state.selectedItem.kind === 'tree' ? state.selectedItem.id : '';
       const msT = (state.multiSelected && state.multiSelected.tree ? state.multiSelected.tree : []).join(',');
       const objOp = this._getObjOpacity(state);
-      const isFullOpaque = objOp >= 0.995;
-      const sig = `${isDark}|${objOp.toFixed(2)}|${selId}|${msT}|${list.map(t => `${t.id}:${t.kind}:${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}:${t.radius}:${t.height}:${t.color}`).join(';')}`;
+      const isFullOpaque = isArctic || objOp >= 0.995;
+      const sig = `${isDark}|${isArctic ? 1 : 0}|${objOp.toFixed(2)}|${selId}|${msT}|${list.map(t => `${t.id}:${t.kind}:${t.x.toFixed(2)},${t.y.toFixed(2)},${t.z.toFixed(2)}:${t.radius}:${t.height}:${t.color}`).join(';')}`;
       if (this._treeSig === sig && !opts.skip3DTransformSync && this._lastTreeTargets) {
         return this._lastTreeTargets;
       }
@@ -4902,14 +5095,14 @@
         const r = Math.max(0.6, tr.radius || 3.4);
         const h = Math.max(1.0, tr.height || 8.5);
         const crownMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(isSel ? '#a3d98c' : (tr.color || '#6c8a62')),
-          roughness: 0.86,
+          color: new THREE.Color(isArctic ? (isSel ? '#d0ddea' : '#e8ebef') : (isSel ? '#a3d98c' : (tr.color || '#6c8a62'))),
+          roughness: isArctic ? 0.94 : 0.86,
           transparent: !isFullOpaque,
           opacity: isFullOpaque ? 1.0 : Math.min(0.95, objOp + 0.12),
           clippingPlanes: this.activeClipPlanes
         });
         const trunkMat = new THREE.MeshStandardMaterial({
-          color: isDark ? 0x705c49 : 0x5c4b3a,
+          color: isArctic ? 0xd0d4da : (isDark ? 0x705c49 : 0x5c4b3a),
           roughness: 0.9,
           clippingPlanes: this.activeClipPlanes
         });

@@ -591,86 +591,97 @@
   function sliceTerrainModWithPlane(mod, plane) {
     if (!mod || !mod.pts || mod.pts.length < 3 || !plane) return null;
     const e = eng();
-    const basis = e.getPlaneBasis(plane);
-    const localPts = mod.pts.map(p => e.worldToPlane(p.x, p.y, basis));
-    const hitS = [];
-    for (let i = 0; i < localPts.length; i++) {
-      const a = localPts[i];
-      const b = localPts[(i + 1) % localPts.length];
-      if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
-        const denom = a.depth - b.depth;
-        if (Math.abs(denom) < 1e-9) {
-          if (Math.abs(a.depth) < 1e-6) hitS.push(a.s, b.s);
-        } else {
-          const t = a.depth / denom;
-          if (t >= -1e-6 && t <= 1 + 1e-6) hitS.push(a.s + t * (b.s - a.s));
-        }
-      }
-    }
-    if (hitS.length < 2) return null;
-    hitS.sort((a, b) => a - b);
-    const uniq = [];
-    for (const sVal of hitS) {
-      if (!uniq.length || sVal - uniq[uniq.length - 1] > 1e-3) uniq.push(sVal);
-    }
+    const info = e.getPlaneSegments ? e.getPlaneSegments(plane) : { segments: [{ idx: 0, sMin: -Infinity, sMax: Infinity, sOrigin: 0, basis: e.getPlaneBasis(plane) }] };
     const spans = [];
     const wallStations = [];
     const riserMarks = [];
     const cutPolys = [];
     const fillPolys = [];
 
-    for (let i = 0; i < uniq.length - 1; i++) {
-      const sA = uniq[i];
-      const sB = uniq[i + 1];
-      if (sB - sA < 0.08) continue;
-      const wpMid = e.planeToWorld((sA + sB) * 0.5, 0, basis);
-      if (!e.pointInPolygon(wpMid.x, wpMid.y, mod.pts)) continue;
-      const steps = mod.mode === 'terrace'
-        ? Math.max(12, Math.min(120, Math.ceil((sB - sA) / 0.14)))
-        : Math.max(4, Math.min(60, Math.ceil((sB - sA) / 0.25)));
-      const samples = [];
-      for (let k = 0; k <= steps; k++) {
-        const sv = sA + (sB - sA) * (k / steps);
-        const wp = e.planeToWorld(sv, 0, basis);
-        const origZ = e.getOriginalGroundZ(wp.x, wp.y);
-        const modZ = (e.evalTerrainModZ && mod.mode === 'terrace')
-          ? e.evalTerrainModZ(mod, wp.x, wp.y, origZ)
-          : (mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ);
-        samples.push({ s: sv, origZ, modZ });
-      }
-      spans.push({ sMin: sA, sMax: sB, samples });
-      cutPolys.push(..._extractDiffPolysFromSamples(samples, +1));
-      fillPolys.push(..._extractDiffPolysFromSamples(samples, -1));
-
-      if (mod.mode === 'terrace' && mod.riserStyle === 'stone') {
-        for (let k = 1; k < samples.length; k++) {
-          const dz = Math.abs(samples[k].modZ - samples[k - 1].modZ);
-          if (dz > 0.08) {
-            const zLow = Math.min(samples[k].modZ, samples[k - 1].modZ) - 0.15;
-            const zHigh = Math.max(samples[k].modZ, samples[k - 1].modZ) + 0.05;
-            if (!riserMarks.length || Math.abs(samples[k].s - riserMarks[riserMarks.length - 1].s) > 0.35) {
-              riserMarks.push({ s: (samples[k].s + samples[k - 1].s) * 0.5, zLow, zHigh });
-            }
+    for (const seg of info.segments) {
+      const basis = seg.basis;
+      const sOrigin = seg.sOrigin || 0;
+      const locPts = mod.pts.map(p => {
+        const dx = p.x - basis.cx, dy = p.y - basis.cy;
+        return { s: dx * basis.tx + dy * basis.ty + sOrigin, depth: dx * basis.vx + dy * basis.vy };
+      });
+      const hitS = [];
+      for (let i = 0; i < locPts.length; i++) {
+        const a = locPts[i];
+        const b = locPts[(i + 1) % locPts.length];
+        if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
+          const denom = a.depth - b.depth;
+          if (Math.abs(denom) < 1e-9) {
+            if (Math.abs(a.depth) < 1e-6) hitS.push(a.s, b.s);
+          } else {
+            const t = a.depth / denom;
+            if (t >= -1e-6 && t <= 1 + 1e-6) hitS.push(a.s + t * (b.s - a.s));
           }
         }
       }
+      if (hitS.length < 2) continue;
+      hitS.sort((a, b) => a - b);
+      const uniq = [];
+      for (const sVal of hitS) {
+        if (!uniq.length || sVal - uniq[uniq.length - 1] > 1e-3) uniq.push(sVal);
+      }
 
-      if (mod.mode !== 'terrace' && mod.retainingWalls !== false) {
-        const align = _cleanWallAlign(mod.wallAlign);
-        const thick = mod.wallThickness || 0.35;
-        const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
-        const inOff = align === 'outward' ? 0 : (align === 'inward' ? -thick : -thick * 0.5);
-        for (const wsInfo of [{ ws: sA, side: -1 }, { ws: sB, side: 1 }]) {
-          const ws = wsInfo.ws;
-          const wp = e.planeToWorld(ws, 0, basis);
+      for (let i = 0; i < uniq.length - 1; i++) {
+        const sA = Math.max(uniq[i], seg.sMin);
+        const sB = Math.min(uniq[i + 1], seg.sMax);
+        if (sB - sA < 0.08) continue;
+        const midDs = (sA + sB) * 0.5 - sOrigin;
+        const wpMid = { x: basis.cx + midDs * basis.tx, y: basis.cy + midDs * basis.ty };
+        if (!e.pointInPolygon(wpMid.x, wpMid.y, mod.pts)) continue;
+        const steps = mod.mode === 'terrace'
+          ? Math.max(12, Math.min(120, Math.ceil((sB - sA) / 0.14)))
+          : Math.max(4, Math.min(60, Math.ceil((sB - sA) / 0.25)));
+        const samples = [];
+        for (let k = 0; k <= steps; k++) {
+          const sv = sA + (sB - sA) * (k / steps);
+          const ds = sv - sOrigin;
+          const wp = { x: basis.cx + ds * basis.tx, y: basis.cy + ds * basis.ty };
           const origZ = e.getOriginalGroundZ(wp.x, wp.y);
-          const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
-          const zLow = Math.min(origZ, modZ) - 0.35;
-          const zHigh = Math.max(origZ, modZ) + (mod.parapetHeight || 0);
-          if (zHigh - zLow > 0.2) {
-            const sLeft = wsInfo.side < 0 ? (ws - outOff) : (ws + inOff);
-            const sRight = wsInfo.side < 0 ? (ws - inOff) : (ws + outOff);
-            wallStations.push({ s: ws, sLeft, sRight, zLow, zHigh, thickness: thick, wallAlign: align });
+          const modZ = (e.evalTerrainModZ && mod.mode === 'terrace')
+            ? e.evalTerrainModZ(mod, wp.x, wp.y, origZ)
+            : (mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ);
+          samples.push({ s: sv, origZ, modZ });
+        }
+        spans.push({ sMin: sA, sMax: sB, samples });
+        cutPolys.push(..._extractDiffPolysFromSamples(samples, +1));
+        fillPolys.push(..._extractDiffPolysFromSamples(samples, -1));
+
+        if (mod.mode === 'terrace' && mod.riserStyle === 'stone') {
+          for (let k = 1; k < samples.length; k++) {
+            const dz = Math.abs(samples[k].modZ - samples[k - 1].modZ);
+            if (dz > 0.08) {
+              const zLow = Math.min(samples[k].modZ, samples[k - 1].modZ) - 0.15;
+              const zHigh = Math.max(samples[k].modZ, samples[k - 1].modZ) + 0.05;
+              if (!riserMarks.length || Math.abs(samples[k].s - riserMarks[riserMarks.length - 1].s) > 0.35) {
+                riserMarks.push({ s: (samples[k].s + samples[k - 1].s) * 0.5, zLow, zHigh });
+              }
+            }
+          }
+        }
+
+        if (mod.mode !== 'terrace' && mod.retainingWalls !== false) {
+          const align = _cleanWallAlign(mod.wallAlign);
+          const thick = mod.wallThickness || 0.35;
+          const outOff = align === 'outward' ? thick : (align === 'inward' ? 0 : thick * 0.5);
+          const inOff = align === 'outward' ? 0 : (align === 'inward' ? -thick : -thick * 0.5);
+          for (const wsInfo of [{ ws: sA, side: -1 }, { ws: sB, side: 1 }]) {
+            const ws = wsInfo.ws;
+            const ds = ws - sOrigin;
+            const wp = { x: basis.cx + ds * basis.tx, y: basis.cy + ds * basis.ty };
+            const origZ = e.getOriginalGroundZ(wp.x, wp.y);
+            const modZ = mod.mode === 'offset' ? (origZ + (mod.deltaZ || 0)) : mod.targetZ;
+            const zLow = Math.min(origZ, modZ) - 0.35;
+            const zHigh = Math.max(origZ, modZ) + (mod.parapetHeight || 0);
+            if (zHigh - zLow > 0.2) {
+              const sLeft = wsInfo.side < 0 ? (ws - outOff) : (ws + inOff);
+              const sRight = wsInfo.side < 0 ? (ws - inOff) : (ws + outOff);
+              wallStations.push({ s: ws, sLeft, sRight, zLow, zHigh, thickness: thick, wallAlign: align });
+            }
           }
         }
       }
@@ -986,82 +997,95 @@
   function sliceCirculationWithPlane(circ, profile, plane, projDepth = 18) {
     if (!circ || !profile || !plane) return null;
     const e = eng();
-    const basis = e.getPlaneBasis(plane);
+    const info = e.getPlaneSegments ? e.getPlaneSegments(plane) : { segments: [{ idx: 0, sMin: -Infinity, sMax: Infinity, sOrigin: 0, basis: e.getPlaneBasis(plane) }] };
     const corners = getCirculationCorners(circ);
-    const localPts = corners.map(p => e.worldToPlane(p.x, p.y, basis));
-    const cutS = [];
-    let minD = Infinity, maxD = -Infinity, minSAll = Infinity, maxSAll = -Infinity;
-    for (let i = 0; i < localPts.length; i++) {
-      const a = localPts[i];
-      const b = localPts[(i + 1) % localPts.length];
-      if (a.depth < minD) minD = a.depth;
-      if (a.depth > maxD) maxD = a.depth;
-      if (a.s < minSAll) minSAll = a.s;
-      if (a.s > maxSAll) maxSAll = a.s;
-      if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
-        const denom = a.depth - b.depth;
-        if (Math.abs(denom) < 1e-9) {
-          if (Math.abs(a.depth) < 1e-6) cutS.push(a.s, b.s);
-        } else {
-          const t = a.depth / denom;
-          if (t >= -1e-6 && t <= 1 + 1e-6) cutS.push(a.s + t * (b.s - a.s));
-        }
-      }
-    }
-    const isCut = cutS.length >= 2 && (Math.max(...cutS) - Math.min(...cutS)) > 0.05;
-    const isProj = !isCut && maxD > 0 && minD <= projDepth;
-    if (!isCut && !isProj) return null;
-
     const c = Math.cos(circ.rot || 0);
     const sRot = Math.sin(circ.rot || 0);
-    const toPlaneSZ = (lu, lv, zVal) => {
-      const wx = circ.x + lu * c - lv * sRot;
-      const wy = circ.y + lu * sRot + lv * c;
-      return { s: e.worldToPlane(wx, wy, basis).s, z: zVal };
-    };
-
-    const sMin = isCut ? Math.min(...cutS) : minSAll;
-    const sMax = isCut ? Math.max(...cutS) : maxSAll;
     const earth = computeCirculationEarthwork(circ, profile);
-
-    const topPts = [];
-    const bottomPts = [];
     const thick = circ.slabThickness || 0.25;
     const L = Math.max(1.0, circ.length || 6);
+    let bestRes = null;
 
-    if (isCut) {
-      const steps = Math.max(10, Math.min(48, Math.ceil((sMax - sMin) / 0.22)));
-      for (let i = 0; i <= steps; i++) {
-        const sv = sMin + (sMax - sMin) * (i / steps);
-        const wp = e.planeToWorld(sv, 0, basis);
-        const lu = Math.max(-L * 0.5, Math.min(L * 0.5, (wp.x - circ.x) * c + (wp.y - circ.y) * sRot));
-        const zTop = profile.surfaceZAtU(lu);
-        topPts.push({ s: sv, z: zTop });
-        bottomPts.push({ s: sv, z: zTop - thick });
+    for (const seg of info.segments) {
+      const basis = seg.basis;
+      const sOrigin = seg.sOrigin || 0;
+      const locMin = seg.sMin === -Infinity ? -Infinity : (seg.sMin - sOrigin);
+      const locMax = seg.sMax === Infinity ? Infinity : (seg.sMax - sOrigin);
+      const localPts = corners.map(p => {
+        const dx = p.x - basis.cx, dy = p.y - basis.cy;
+        return { s: dx * basis.tx + dy * basis.ty, depth: dx * basis.vx + dy * basis.vy };
+      });
+      const cutS = [];
+      let minD = Infinity, maxD = -Infinity, minSAll = Infinity, maxSAll = -Infinity;
+      for (let i = 0; i < localPts.length; i++) {
+        const a = localPts[i], b = localPts[(i + 1) % localPts.length];
+        if (a.depth < minD) minD = a.depth;
+        if (a.depth > maxD) maxD = a.depth;
+        if (a.s < minSAll) minSAll = a.s;
+        if (a.s > maxSAll) maxSAll = a.s;
+        if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
+          const denom = a.depth - b.depth;
+          if (Math.abs(denom) < 1e-9) {
+            if (Math.abs(a.depth) < 1e-6) cutS.push(a.s, b.s);
+          } else {
+            const t = a.depth / denom;
+            if (t >= -1e-6 && t <= 1 + 1e-6) cutS.push(a.s + t * (b.s - a.s));
+          }
+        }
       }
-    } else {
-      const nSample = circ.kind === 'stair' ? Math.max(12, (profile.steps ? profile.steps.length * 2 : 16)) : 12;
-      for (let i = 0; i <= nSample; i++) {
-        const lu = -L * 0.5 + L * (i / nSample);
-        const zTop = profile.surfaceZAtU(lu);
-        const pt = toPlaneSZ(lu, 0, zTop);
-        topPts.push(pt);
-        bottomPts.push({ s: pt.s, z: zTop - thick });
+      let isCut = false, cMin = 0, cMax = 0;
+      if (cutS.length >= 2 && (Math.max(...cutS) - Math.min(...cutS)) > 0.05) {
+        cMin = Math.max(Math.min(...cutS), locMin);
+        cMax = Math.min(Math.max(...cutS), locMax);
+        if (cMax - cMin > 0.08) isCut = true;
+      }
+      const pMin = Math.max(minSAll, locMin), pMax = Math.min(maxSAll, locMax);
+      const isProj = !isCut && maxD > 0 && minD <= projDepth && (pMax - pMin) > 0.25;
+      if (!isCut && !isProj) continue;
+
+      const sMin = (isCut ? cMin : pMin) + sOrigin;
+      const sMax = (isCut ? cMax : pMax) + sOrigin;
+      const topPts = [];
+      const bottomPts = [];
+      if (isCut) {
+        const steps = Math.max(10, Math.min(48, Math.ceil((cMax - cMin) / 0.22)));
+        for (let i = 0; i <= steps; i++) {
+          const ds = cMin + (cMax - cMin) * (i / steps);
+          const wp = { x: basis.cx + ds * basis.tx, y: basis.cy + ds * basis.ty };
+          const lu = Math.max(-L * 0.5, Math.min(L * 0.5, (wp.x - circ.x) * c + (wp.y - circ.y) * sRot));
+          const zTop = profile.surfaceZAtU(lu);
+          topPts.push({ s: ds + sOrigin, z: zTop });
+          bottomPts.push({ s: ds + sOrigin, z: zTop - thick });
+        }
+      } else {
+        const nSample = circ.kind === 'stair' ? Math.max(12, (profile.steps ? profile.steps.length * 2 : 16)) : 12;
+        for (let i = 0; i <= nSample; i++) {
+          const lu = -L * 0.5 + L * (i / nSample);
+          const zTop = profile.surfaceZAtU(lu);
+          const wx = circ.x + lu * c, wy = circ.y + lu * sRot;
+          const sLoc = (wx - basis.cx) * basis.tx + (wy - basis.cy) * basis.ty;
+          const sv = Math.max(locMin, Math.min(locMax, sLoc)) + sOrigin;
+          topPts.push({ s: sv, z: zTop });
+          bottomPts.push({ s: sv, z: zTop - thick });
+        }
+      }
+      const cand = {
+        circ,
+        profile,
+        kind: isCut ? 'cut' : 'projected',
+        sMin,
+        sMax,
+        zMin: profile.minZ - thick,
+        zMax: profile.maxZ,
+        topPts,
+        bottomPts,
+        earth
+      };
+      if (!bestRes || (cand.kind === 'cut' && bestRes.kind !== 'cut') || (cand.kind === bestRes.kind && (cand.sMax - cand.sMin) > (bestRes.sMax - bestRes.sMin))) {
+        bestRes = cand;
       }
     }
-
-    return {
-      circ,
-      profile,
-      kind: isCut ? 'cut' : 'projected',
-      sMin,
-      sMax,
-      zMin: profile.minZ - thick,
-      zMax: profile.maxZ,
-      topPts,
-      bottomPts,
-      earth
-    };
+    return bestRes;
   }
 
   /* ============================================================
@@ -2250,36 +2274,56 @@
   function _slicePolySpansWithPlane(pts, plane, projDepth = 18) {
     if (!pts || pts.length < 3 || !plane) return null;
     const e = eng();
-    const basis = e.getPlaneBasis(plane);
-    const local = pts.map(p => e.worldToPlane(p.x, p.y, basis));
-    const cutS = [];
-    let minD = Infinity, maxD = -Infinity, minSAll = Infinity, maxSAll = -Infinity;
-    for (let i = 0; i < local.length; i++) {
-      const a = local[i], b = local[(i + 1) % local.length];
-      if (a.depth < minD) minD = a.depth;
-      if (a.depth > maxD) maxD = a.depth;
-      if (a.s < minSAll) minSAll = a.s;
-      if (a.s > maxSAll) maxSAll = a.s;
-      if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
-        const den = a.depth - b.depth;
-        if (Math.abs(den) < 1e-9) {
-          if (Math.abs(a.depth) < 1e-6) cutS.push(a.s, b.s);
-        } else {
-          const t = a.depth / den;
-          if (t >= -1e-6 && t <= 1 + 1e-6) cutS.push(a.s + t * (b.s - a.s));
+    const info = e.getPlaneSegments ? e.getPlaneSegments(plane) : { segments: [{ idx: 0, sMin: -Infinity, sMax: Infinity, sOrigin: 0, basis: e.getPlaneBasis(plane) }] };
+    const cutSpans = [];
+    const projSpans = [];
+
+    for (const seg of info.segments) {
+      const basis = seg.basis;
+      const sOrigin = seg.sOrigin || 0;
+      const local = pts.map(p => {
+        const dx = p.x - basis.cx, dy = p.y - basis.cy;
+        return { s: dx * basis.tx + dy * basis.ty + sOrigin, depth: dx * basis.vx + dy * basis.vy };
+      });
+      const cutS = [];
+      let minD = Infinity, maxD = -Infinity, minSAll = Infinity, maxSAll = -Infinity;
+      for (let i = 0; i < local.length; i++) {
+        const a = local[i], b = local[(i + 1) % local.length];
+        if (a.depth < minD) minD = a.depth;
+        if (a.depth > maxD) maxD = a.depth;
+        if (a.s < minSAll) minSAll = a.s;
+        if (a.s > maxSAll) maxSAll = a.s;
+        if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
+          const den = a.depth - b.depth;
+          if (Math.abs(den) < 1e-9) {
+            if (Math.abs(a.depth) < 1e-6) cutS.push(a.s, b.s);
+          } else {
+            const t = a.depth / den;
+            if (t >= -1e-6 && t <= 1 + 1e-6) cutS.push(a.s + t * (b.s - a.s));
+          }
         }
       }
+      cutS.sort((a, b) => a - b);
+      let segHadCut = false;
+      for (let i = 0; i + 1 < cutS.length; i += 2) {
+        const s0 = Math.max(cutS[i], seg.sMin), s1 = Math.min(cutS[i + 1], seg.sMax);
+        if (s1 - s0 > 0.08) {
+          cutSpans.push({ sMin: s0, sMax: s1 });
+          segHadCut = true;
+        }
+      }
+      if (!segHadCut && maxD > 0 && minD <= projDepth) {
+        const p0 = Math.max(minSAll, seg.sMin), p1 = Math.min(maxSAll, seg.sMax);
+        if (p1 - p0 > 0.15) projSpans.push({ sMin: p0, sMax: p1 });
+      }
     }
-    cutS.sort((a, b) => a - b);
-    const spans = [];
-    for (let i = 0; i + 1 < cutS.length; i += 2) {
-      if (cutS[i + 1] - cutS[i] > 0.08) spans.push({ sMin: cutS[i], sMax: cutS[i + 1] });
+    if (cutSpans.length > 0) {
+      cutSpans.sort((a, b) => a.sMin - b.sMin);
+      return { kind: 'cut', spans: cutSpans, sMin: cutSpans[0].sMin, sMax: cutSpans[cutSpans.length - 1].sMax, basis: info.baseBasis || e.getPlaneBasis(plane) };
     }
-    if (spans.length > 0) {
-      return { kind: 'cut', spans, sMin: spans[0].sMin, sMax: spans[spans.length - 1].sMax, basis };
-    }
-    if (maxD > 0 && minD <= projDepth) {
-      return { kind: 'projected', spans: [{ sMin: minSAll, sMax: maxSAll }], sMin: minSAll, sMax: maxSAll, basis };
+    if (projSpans.length > 0) {
+      projSpans.sort((a, b) => a.sMin - b.sMin);
+      return { kind: 'projected', spans: projSpans, sMin: projSpans[0].sMin, sMax: projSpans[projSpans.length - 1].sMax, basis: info.baseBasis || e.getPlaneBasis(plane) };
     }
     return null;
   }

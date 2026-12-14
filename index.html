@@ -157,6 +157,13 @@
                 <option value="outfall">Outfall</option>
               </select>
             </div>
+            <div id="sectionDrawControls" style="display:none;align-items:center;gap:4px;">
+              <div class="segmented" id="sectionTypeSwitch" style="padding:1px;">
+                <button type="button" class="seg-btn active" data-smode="straight" style="padding:2px 6px;font-size:10px;" title="Straight 2-point Section">Straight</button>
+                <button type="button" class="seg-btn" data-smode="offset" style="padding:2px 6px;font-size:10px;" title="Offset / Stepped Parallel Section">Offset</button>
+                <button type="button" class="seg-btn" data-smode="aligned" style="padding:2px 6px;font-size:10px;" title="Aligned / Bent Multi-Segment Section">Aligned</button>
+              </div>
+            </div>
             <span id="planDrawHint" style="color:var(--ink-muted);font-size:10.5px;"></span>
           </div>
           <div class="north-popover" id="northRotatePopover" style="display:none;">
@@ -195,6 +202,7 @@
               <button class="vp-btn active" id="btn3dSnapToggle" title="Toggle 3D Magnetic Snap (S)">Snap</button>
               <button class="vp-btn" id="btn3dProjToggle" title="Toggle Perspective vs Parallel (Orthographic) 3D View">Persp</button>
               <button class="vp-btn" id="btn3dTranslucent" title="Toggle Translucent Ground">X-Ray</button>
+              <button class="vp-btn" id="btn3dArcticToggle" title="Toggle Arctic Clay Display Mode (Shift+A)">Arctic</button>
               <button class="vp-btn active" id="btn3dClipToggle" title="Toggle 3D Clipping Plane (Shift+C)">Clip</button>
               <button class="vp-btn active" id="btn3dClipCapToggle" title="Fill / Poché Cut Objects on Clipping Plane">Fill Cut</button>
               <div class="hud-opacity-wrap" title="Object Opacity (slide to 100% for full solid opaque)">
@@ -461,8 +469,9 @@
               <div class="shortcut-row"><span>Dimension tool</span><span class="kbd">D</span></div>
               <div class="shortcut-row"><span>Line / Arrow tool</span><span class="kbd">L</span></div>
               <div class="shortcut-row"><span>Text annotation tool</span><span class="kbd">A</span></div>
-              <div class="shortcut-row"><span>Create New Section Plane</span><span class="kbd">C</span></div>
+              <div class="shortcut-row"><span>Section (Straight / Offset / Aligned)</span><span class="kbd">C</span></div>
               <div class="shortcut-row"><span>Toggle 3D Clipping</span><span class="kbd">Shift + C</span></div>
+              <div class="shortcut-row"><span>Arctic Clay 3D display</span><span class="kbd">Shift + A</span></div>
               <div class="shortcut-row"><span>Flip Section direction</span><span class="kbd">X</span></div>
               <div class="shortcut-row"><span>Magnetic Snap &amp; Align</span><span class="kbd">S (Alt bypass)</span></div>
               <div class="shortcut-row"><span>Toggle rectangle dims</span><span class="kbd">R</span></div>

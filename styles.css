@@ -232,7 +232,8 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 }
 
 .plan-draw-bar {
-  position: absolute; bottom: 8px; right: 64px; z-index: 6;
+  position: absolute; bottom: 36px; left: 8px; right: auto; z-index: 6;
+  max-width: calc(100% - 68px); flex-wrap: wrap;
   display: inline-flex; align-items: center; gap: 8px;
   background: var(--hud-bg); border: 1px solid var(--border);
   border-radius: 5px; padding: 3px 8px;

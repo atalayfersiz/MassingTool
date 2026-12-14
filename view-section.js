@@ -50,7 +50,8 @@
       const plane = this.api.getActivePlane();
       if (!plane) return;
       const eng = window.GROUNDWORK_ENGINE;
-      const { pts } = eng.sliceTerrainAlongPlane(plane, 85, 1.0);
+      const planeInfo = eng.getPlaneBasis(plane);
+      const { pts } = eng.sliceTerrainAlongPlane(plane, Math.max(85, (planeInfo.totalDrawLen || 135) * 0.6), 1.0);
       let minZ = Infinity, maxZ = -Infinity;
       for (const p of pts) {
         if (p.z < minZ) minZ = p.z;
@@ -67,7 +68,7 @@
       const h = this.canvas.clientHeight || 360;
       this.cam.cs = 0;
       this.cam.cz = (minZ + maxZ) * 0.5 + 1.5;
-      const spanS = 135;
+      const spanS = Math.max(135, (planeInfo.totalDrawLen || 135) + 20);
       const spanZ = Math.max(22, (maxZ - minZ) + 14);
       this.cam.pxPerM = Math.max(2.2, Math.min(28, Math.min(w / spanS, h / spanZ)));
       this.render();
@@ -2049,9 +2050,10 @@
       if (!plane) { ctx.restore(); return; }
 
       // Determine visible horizontal span in section coordinates
+      const planeInfo = eng.getPlaneBasis(plane);
       const sLeft = this.screenToSec(0, 0).s;
       const sRight = this.screenToSec(w, 0).s;
-      const halfSpan = Math.max(80, Math.min(320, Math.max(Math.abs(sLeft), Math.abs(sRight)) + 20));
+      const halfSpan = Math.max(80, Math.min(360, Math.max(Math.abs(sLeft), Math.abs(sRight), (planeInfo.totalDrawLen || 120) * 0.55) + 20));
 
       this._drawElevationGrid(ctx, w, h, pal);
 
@@ -2070,31 +2072,40 @@
       }
 
       // Terrain profile along clipping plane
-      const { basis, pts: groundPts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.35);
+      const { basis, pts: groundPts, breaks: secBreaks } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.35);
+
+      if (secBreaks && secBreaks.length > 0) {
+        this._drawSectionBreakLines(ctx, secBreaks, h, pal);
+      }
 
       // Context buildings cut / projected
       if (state.layers.buildings && site.buildings) {
         for (const b of site.buildings) {
           if (eng.isBuildingInsidePlot(b) && !state.layers.plotBuildings) continue;
-          const bs = eng.sliceContextBuilding(b, plane, plane.projDepth || 18);
-          if (!bs) continue;
-          const p1 = this.secToScreen(bs.sMin, bs.maxZ);
-          const p2 = this.secToScreen(bs.sMax, bs.minZ);
-          ctx.save();
-          ctx.fillStyle = bs.isCut ? pal.bldgCutFill : pal.bldgProjFill;
-          ctx.strokeStyle = bs.isCut ? pal.bldgCutStroke : pal.bldgProjStroke;
-          ctx.lineWidth = bs.isCut ? 1.2 : 0.8;
-          ctx.fillRect(p1.x, p1.y, Math.max(2, p2.x - p1.x), Math.max(2, p2.y - p1.y));
-          ctx.strokeRect(p1.x, p1.y, Math.max(2, p2.x - p1.x), Math.max(2, p2.y - p1.y));
-          ctx.restore();
+          const bSlices = eng.sliceContextBuildingSegments
+            ? eng.sliceContextBuildingSegments(b, plane, plane.projDepth || 18)
+            : [eng.sliceContextBuilding(b, plane, plane.projDepth || 18)].filter(Boolean);
+          for (const bs of bSlices) {
+            const p1 = this.secToScreen(bs.sMin, bs.maxZ);
+            const p2 = this.secToScreen(bs.sMax, bs.minZ);
+            ctx.save();
+            ctx.fillStyle = bs.isCut ? pal.bldgCutFill : pal.bldgProjFill;
+            ctx.strokeStyle = bs.isCut ? pal.bldgCutStroke : pal.bldgProjStroke;
+            ctx.lineWidth = bs.isCut ? 1.2 : 0.8;
+            ctx.fillRect(p1.x, p1.y, Math.max(2, p2.x - p1.x), Math.max(2, p2.y - p1.y));
+            ctx.strokeRect(p1.x, p1.y, Math.max(2, p2.x - p1.x), Math.max(2, p2.y - p1.y));
+            ctx.restore();
+          }
         }
       }
 
       // Compute all volume slices
       const slices = [];
       for (const vol of state.volumes) {
-        const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross, plane.projDepth || 18);
-        if (sl) slices.push(sl);
+        const segSlices = eng.sliceVolumeWithPlaneSegments
+          ? eng.sliceVolumeWithPlaneSegments(vol, plane, state.useGross, plane.projDepth || 18)
+          : [eng.sliceVolumeWithPlane(vol, plane, state.useGross, plane.projDepth || 18)].filter(Boolean);
+        for (const sl of segSlices) slices.push(sl);
       }
       this.lastSlices = slices;
 
@@ -2580,22 +2591,65 @@
       ctx.restore();
     }
 
+    _drawSectionBreakLines(ctx, breaks, h, pal) {
+      if (!breaks || !breaks.length) return;
+      ctx.save();
+      ctx.font = '600 9px "Inter", system-ui, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      for (let i = 0; i < breaks.length; i++) {
+        const br = breaks[i];
+        const sp = this.secToScreen(br.s, 0);
+        const x = Math.round(sp.x) + 0.5;
+        ctx.strokeStyle = br.kind === 'jog' ? 'rgba(217, 160, 91, 0.72)' : 'rgba(130, 178, 224, 0.72)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const label = br.label || (br.kind === 'bend' ? 'Bend' : 'Jog');
+        const tw = ctx.measureText(label).width + 10;
+        const py = 14 + (i % 2) * 18;
+        ctx.fillStyle = (pal && pal.bg && pal.theme !== 'dark') ? 'rgba(248, 246, 240, 0.92)' : 'rgba(18, 21, 24, 0.85)';
+        ctx.strokeStyle = br.kind === 'jog' ? '#d9a05b' : '#82b2e0';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(x - tw * 0.5, py - 8, tw, 16, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = br.kind === 'jog' ? '#f3c382' : '#aed4f7';
+        ctx.fillText(label, x, py);
+      }
+      ctx.restore();
+    }
+
     _drawSiteBoundaryTicks(ctx, basis, h, pal) {
       const sb = window.GROUNDWORK_SITE.siteBoundary;
       if (!sb || sb.length < 3) return;
       const eng = window.GROUNDWORK_ENGINE;
+      const segs = (basis && basis.segments && basis.segments.length)
+        ? basis.segments
+        : [{ basis, sOrigin: 0, sMin: -Infinity, sMax: Infinity }];
       const hits = [];
-      for (let i = 0; i < sb.length; i++) {
-        const a = eng.worldToPlane(sb[i][0], sb[i][1], basis);
-        const b = eng.worldToPlane(sb[(i + 1) % sb.length][0], sb[(i + 1) % sb.length][1], basis);
-        if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
-          const den = a.depth - b.depth;
-          if (Math.abs(den) > 1e-8) {
-            const t = a.depth / den;
-            if (t >= 0 && t <= 1) {
-              const s = a.s + t * (b.s - a.s);
-              const wp = eng.planeToWorld(s, 0, basis);
-              hits.push({ s, z: eng.getGroundZ(wp.x, wp.y) });
+      for (const seg of segs) {
+        const sbBasis = seg.basis || basis;
+        const sOrigin = seg.sOrigin || 0;
+        for (let i = 0; i < sb.length; i++) {
+          const a = eng.worldToPlane(sb[i][0], sb[i][1], sbBasis);
+          const b = eng.worldToPlane(sb[(i + 1) % sb.length][0], sb[(i + 1) % sb.length][1], sbBasis);
+          if ((a.depth >= 0 && b.depth <= 0) || (a.depth <= 0 && b.depth >= 0)) {
+            const den = a.depth - b.depth;
+            if (Math.abs(den) > 1e-8) {
+              const t = a.depth / den;
+              if (t >= 0 && t <= 1) {
+                const sLoc = a.s + t * (b.s - a.s);
+                const s = sLoc + sOrigin;
+                if (s < seg.sMin - 1e-4 || s > seg.sMax + 1e-4) continue;
+                const wp = eng.planeToWorld(sLoc, 0, sbBasis);
+                hits.push({ s, z: eng.getGroundZ(wp.x, wp.y) });
+              }
             }
           }
         }
@@ -3229,8 +3283,8 @@
       parts.push(`<svg xmlns="http://www.w3.org/2000/svg" ${dimAttrs}>`);
       parts.push(`<rect width="${w.toFixed(2)}" height="${h.toFixed(2)}" fill="${pal.bg}"/>`);
 
-      const halfSpan = Math.max(110, Math.min(340, Math.ceil((w * 0.5) / unitPerM) + Math.abs(camCs) + 20));
-      const { basis, pts } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.4);
+      const halfSpan = Math.max(110, Math.min(360, Math.ceil((w * 0.5) / unitPerM) + Math.abs(camCs) + 20));
+      const { basis, pts, breaks: svgBreaks } = eng.sliceTerrainAlongPlane(plane, halfSpan, 0.4);
       if (pts.length > 1) {
         const dLine = pts.map((p, i) => {
           const sp = toS(p.s, p.z);
@@ -3240,6 +3294,16 @@
         const last = toS(pts[pts.length - 1].s, pts[pts.length - 1].z);
         parts.push(`<path d="M${first.x},${h.toFixed(2)} ${dLine.replace(/^M/, 'L')} L${last.x},${h.toFixed(2)} Z" fill="${pal.earthFill}"/>`);
         parts.push(`<path d="${dLine}" fill="none" stroke="${pal.groundLine}" stroke-width="${(1.6 * u).toFixed(3)}"/>`);
+      }
+      if (svgBreaks && svgBreaks.length > 0) {
+        for (const br of svgBreaks) {
+          const sp = toS(br.s, 0);
+          const bx = sp.x;
+          const label = br.label || (br.kind === 'bend' ? 'Bend' : 'Jog');
+          const stroke = br.kind === 'jog' ? '#d9a05b' : '#82b2e0';
+          parts.push(`<line x1="${bx}" y1="0" x2="${bx}" y2="${h.toFixed(2)}" stroke="${stroke}" stroke-width="${(0.9 * u).toFixed(3)}" stroke-dasharray="${(4 * u).toFixed(2)},${(3 * u).toFixed(2)}" stroke-opacity="0.75"/>`);
+          parts.push(`<text x="${bx}" y="${(12 * u).toFixed(2)}" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="${(8 * u).toFixed(2)}" font-weight="600" fill="${stroke}">${this._esc(label)}</text>`);
+        }
       }
 
       const showSecCfSvg = state.layers.sectionCutFill !== false;
@@ -3295,8 +3359,10 @@
 
       const slices = [];
       for (const vol of state.volumes) {
-        const sl = eng.sliceVolumeWithPlane(vol, plane, state.useGross, plane.projDepth || 18);
-        if (sl) slices.push(sl);
+        const segSlices = eng.sliceVolumeWithPlaneSegments
+          ? eng.sliceVolumeWithPlaneSegments(vol, plane, state.useGross, plane.projDepth || 18)
+          : [eng.sliceVolumeWithPlane(vol, plane, state.useGross, plane.projDepth || 18)].filter(Boolean);
+        for (const sl of segSlices) slices.push(sl);
       }
 
       for (const sl of slices) {

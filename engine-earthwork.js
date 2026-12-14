@@ -871,24 +871,225 @@
      t = (cos a, sin a) -> left-to-right along section line
      n = (sin a, -cos a) -> toward viewer / clipped side
      viewDir = -n = (-sin a, cos a) -> into kept section */
-  function getPlaneBasis(plane) {
-    const deg = (plane.angleDeg || 0) + (plane.flipped ? 180 : 0);
+  function getPlaneSegments(plane) {
+    if (!plane) plane = { cx: 0, cy: 0, angleDeg: 22, flipped: false, kind: 'straight' };
+    const kind = (plane.kind === 'offset' || plane.kind === 'aligned') ? plane.kind : 'straight';
+    const flipped = !!plane.flipped;
+    const deg0 = Number(plane.angleDeg) || 0;
+    const rad0 = deg0 * Math.PI / 180;
+    const tx0 = Math.cos(rad0), ty0 = Math.sin(rad0);
+    const vx0 = -ty0, vy0 = tx0;
+
+    if (kind === 'aligned' && Array.isArray(plane.points) && plane.points.length >= 3) {
+      const pts = plane.points.map(p => ({ x: Number(p.x) || 0, y: Number(p.y) || 0 }));
+      const ordered = flipped ? pts.slice().reverse() : pts.slice();
+      const rawSegs = [];
+      let totalLen = 0;
+      for (let i = 0; i < ordered.length - 1; i++) {
+        const a = ordered[i], b = ordered[i + 1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len < 0.05) continue;
+        rawSegs.push({ a, b, len });
+        totalLen += len;
+      }
+      if (rawSegs.length >= 1 && totalLen >= 0.1) {
+        const segments = [];
+        const breaks = [];
+        let cursor = -totalLen * 0.5;
+        for (let i = 0; i < rawSegs.length; i++) {
+          const { a, b, len } = rawSegs[i];
+          const tx = (b.x - a.x) / len;
+          const ty = (b.y - a.y) / len;
+          const nx = ty, ny = -tx;
+          const vx = -nx, vy = -ny;
+          const rad = Math.atan2(ty, tx);
+          const sStart = cursor;
+          const sEnd = cursor + len;
+          segments.push({
+            idx: i,
+            sMin: i === 0 ? -Infinity : sStart,
+            sMax: i === rawSegs.length - 1 ? Infinity : sEnd,
+            drawSMin: sStart,
+            drawSMax: sEnd,
+            sOrigin: sStart,
+            offset: 0,
+            len,
+            basis: { cx: a.x, cy: a.y, tx, ty, nx, ny, vx, vy, rad }
+          });
+          if (i < rawSegs.length - 1) {
+            const nxt = rawSegs[i + 1];
+            const ntx = (nxt.b.x - nxt.a.x) / nxt.len;
+            const nty = (nxt.b.y - nxt.a.y) / nxt.len;
+            const deltaDeg = Math.atan2(tx * nty - ty * ntx, tx * ntx + ty * nty) * 180 / Math.PI;
+            breaks.push({
+              s: sEnd,
+              kind: 'bend',
+              vertIdx: flipped ? (ordered.length - 2 - i) : (i + 1),
+              deltaDeg,
+              pt: { x: b.x, y: b.y },
+              label: `Bend ${Math.round(Math.abs(deltaDeg))}°`
+            });
+          }
+          cursor = sEnd;
+        }
+        const midSeg = segments[Math.floor(segments.length * 0.5)];
+        return {
+          kind: 'aligned',
+          segments,
+          breaks,
+          polylineWorld: ordered,
+          baseBasis: { cx: plane.cx || 0, cy: plane.cy || 0, tx: midSeg.basis.tx, ty: midSeg.basis.ty, vx: midSeg.basis.vx, vy: midSeg.basis.vy, rad: midSeg.basis.rad },
+          totalDrawLen: Math.max(40, totalLen)
+        };
+      }
+    }
+
+    if (kind === 'offset') {
+      const cx0 = Number(plane.cx) || 0;
+      const cy0 = Number(plane.cy) || 0;
+      const rawBreaks = Array.isArray(plane.breaks) && plane.breaks.length
+        ? plane.breaks.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+        : [0];
+      const rawOffsets = [];
+      for (let i = 0; i < rawBreaks.length + 1; i++) {
+        const val = Array.isArray(plane.offsets) && Number.isFinite(Number(plane.offsets[i]))
+          ? Number(plane.offsets[i])
+          : (i * 12);
+        rawOffsets.push(val);
+      }
+
+      const tx = flipped ? -tx0 : tx0;
+      const ty = flipped ? -ty0 : ty0;
+      const nx = ty, ny = -tx;
+      const vx = -nx, vy = -ny;
+      const rad = rad0 + (flipped ? Math.PI : 0);
+
+      const effBreaks = flipped ? rawBreaks.slice().reverse().map(b => -b) : rawBreaks.slice();
+      const effOffsets = flipped ? rawOffsets.slice().reverse().map(o => -o) : rawOffsets.slice();
+
+      const drawMin = Math.min(-65, effBreaks[0] - 25);
+      const drawMax = Math.max(65, effBreaks[effBreaks.length - 1] + 25);
+
+      const segments = [];
+      const polylineWorld = [];
+      const breaks = [];
+
+      for (let i = 0; i < effOffsets.length; i++) {
+        const off = effOffsets[i];
+        const segCx = cx0 + off * vx;
+        const segCy = cy0 + off * vy;
+        const sMin = i === 0 ? -Infinity : effBreaks[i - 1];
+        const sMax = i === effOffsets.length - 1 ? Infinity : effBreaks[i];
+        const dMin = i === 0 ? drawMin : effBreaks[i - 1];
+        const dMax = i === effOffsets.length - 1 ? drawMax : effBreaks[i];
+        const rawSegIdx = flipped ? (rawOffsets.length - 1 - i) : i;
+        segments.push({
+          idx: i,
+          rawSegIdx,
+          sMin,
+          sMax,
+          drawSMin: dMin,
+          drawSMax: dMax,
+          sOrigin: 0,
+          offset: off,
+          rawOffset: rawOffsets[rawSegIdx],
+          basis: { cx: segCx, cy: segCy, tx, ty, nx, ny, vx, vy, rad }
+        });
+        polylineWorld.push({ x: segCx + dMin * tx, y: segCy + dMin * ty, segIdx: i, rawSegIdx });
+        polylineWorld.push({ x: segCx + dMax * tx, y: segCy + dMax * ty, segIdx: i, rawSegIdx });
+      }
+
+      for (let k = 0; k < effBreaks.length; k++) {
+        const delta = effOffsets[k + 1] - effOffsets[k];
+        const rawBreakIdx = flipped ? (rawBreaks.length - 1 - k) : k;
+        breaks.push({
+          s: effBreaks[k],
+          kind: 'jog',
+          rawBreakIdx,
+          offsetDelta: delta,
+          p1: polylineWorld[k * 2 + 1],
+          p2: polylineWorld[(k + 1) * 2],
+          label: `Jog ${(delta >= 0 ? '+' : '')}${delta.toFixed(1)}m`
+        });
+      }
+
+      return {
+        kind: 'offset',
+        segments,
+        breaks,
+        polylineWorld,
+        baseBasis: { cx: cx0, cy: cy0, tx, ty, nx, ny, vx, vy, rad, tx0, ty0, vx0, vy0 },
+        totalDrawLen: Math.max(80, drawMax - drawMin)
+      };
+    }
+
+    // Default: Straight section plane
+    const deg = deg0 + (flipped ? 180 : 0);
     const rad = deg * Math.PI / 180;
-    const tx = Math.cos(rad);
-    const ty = Math.sin(rad);
-    const nx = ty;
-    const ny = -tx;
+    const tx = Math.cos(rad), ty = Math.sin(rad);
+    const nx = ty, ny = -tx;
+    const vx = -nx, vy = -ny;
+    const cx = plane.cx || 0, cy = plane.cy || 0;
+    const segBasis = { cx, cy, tx, ty, nx, ny, vx, vy, rad };
+    const polylineWorld = [
+      { x: cx - 65 * tx, y: cy - 65 * ty },
+      { x: cx + 65 * tx, y: cy + 65 * ty }
+    ];
     return {
-      cx: plane.cx || 0,
-      cy: plane.cy || 0,
-      tx, ty,
-      nx, ny,
-      vx: -nx, vy: -ny,
-      rad
+      kind: 'straight',
+      segments: [{ idx: 0, sMin: -Infinity, sMax: Infinity, drawSMin: -65, drawSMax: 65, sOrigin: 0, offset: 0, basis: segBasis }],
+      breaks: [],
+      polylineWorld,
+      baseBasis: segBasis,
+      totalDrawLen: 130
+    };
+  }
+
+  function getPlaneBasis(plane) {
+    const info = getPlaneSegments(plane);
+    const b = info.baseBasis;
+    return {
+      cx: b.cx,
+      cy: b.cy,
+      tx: b.tx, ty: b.ty,
+      nx: b.nx, ny: b.ny,
+      vx: b.vx, vy: b.vy,
+      rad: b.rad,
+      tx0: b.tx0 !== undefined ? b.tx0 : b.tx,
+      ty0: b.ty0 !== undefined ? b.ty0 : b.ty,
+      vx0: b.vx0 !== undefined ? b.vx0 : b.vx,
+      vy0: b.vy0 !== undefined ? b.vy0 : b.vy,
+      kind: info.kind,
+      segments: info.segments,
+      breaks: info.breaks,
+      polylineWorld: info.polylineWorld,
+      totalDrawLen: info.totalDrawLen
     };
   }
 
   function worldToPlane(x, y, basis) {
+    if (basis && Array.isArray(basis.segments) && basis.segments.length > 1) {
+      let bestIn = null;
+      let bestAny = null;
+      for (const seg of basis.segments) {
+        const sb = seg.basis;
+        const dx = x - sb.cx;
+        const dy = y - sb.cy;
+        const sLoc = dx * sb.tx + dy * sb.ty;
+        const s = sLoc + seg.sOrigin;
+        const depth = dx * sb.vx + dy * sb.vy;
+        const absD = Math.abs(depth);
+        if (s >= seg.sMin - 1e-4 && s <= seg.sMax + 1e-4) {
+          if (!bestIn || absD < bestIn.absD) bestIn = { s, depth, absD };
+        } else {
+          const clampS = Math.max(seg.sMin, Math.min(seg.sMax, s));
+          const dist2 = (s - clampS) * (s - clampS) + depth * depth;
+          if (!bestAny || dist2 < bestAny.dist2) bestAny = { s, depth, dist2 };
+        }
+      }
+      if (bestIn) return { s: bestIn.s, depth: bestIn.depth };
+      if (bestAny) return { s: bestAny.s, depth: bestAny.depth };
+    }
     const dx = x - basis.cx;
     const dy = y - basis.cy;
     const s = dx * basis.tx + dy * basis.ty;
@@ -897,6 +1098,24 @@
   }
 
   function planeToWorld(s, depth, basis) {
+    if (basis && Array.isArray(basis.segments) && basis.segments.length > 1) {
+      let target = basis.segments[0];
+      for (const seg of basis.segments) {
+        if (s >= seg.sMin && s <= seg.sMax) {
+          target = seg;
+          break;
+        }
+      }
+      if (s > basis.segments[basis.segments.length - 1].sMax) {
+        target = basis.segments[basis.segments.length - 1];
+      }
+      const ds = s - target.sOrigin;
+      const sb = target.basis;
+      return {
+        x: sb.cx + ds * sb.tx + depth * sb.vx,
+        y: sb.cy + ds * sb.ty + depth * sb.vy
+      };
+    }
     return {
       x: basis.cx + s * basis.tx + depth * basis.vx,
       y: basis.cy + s * basis.ty + depth * basis.vy
@@ -905,13 +1124,29 @@
 
   function sliceTerrainAlongPlane(plane, halfLen = 110, step = 0.25) {
     const basis = getPlaneBasis(plane);
-    const pts = [];
+    const breaks = basis.breaks || [];
+    const sVals = [];
     for (let s = -halfLen; s <= halfLen + 1e-6; s += step) {
-      const wx = basis.cx + s * basis.tx;
-      const wy = basis.cy + s * basis.ty;
-      pts.push({ s, x: wx, y: wy, z: getGroundZ(wx, wy) });
+      sVals.push(s);
     }
-    return { basis, pts };
+    for (const b of breaks) {
+      if (b.s >= -halfLen && b.s <= halfLen) {
+        if (b.kind === 'jog') {
+          sVals.push(b.s - 0.01, b.s + 0.01);
+        } else {
+          sVals.push(b.s);
+        }
+      }
+    }
+    sVals.sort((a, b) => a - b);
+    const pts = [];
+    for (let i = 0; i < sVals.length; i++) {
+      const s = sVals[i];
+      if (pts.length && Math.abs(s - pts[pts.length - 1].s) < 1e-4) continue;
+      const wp = planeToWorld(s, 0, basis);
+      pts.push({ s, x: wp.x, y: wp.y, z: getGroundZ(wp.x, wp.y) });
+    }
+    return { basis, pts, breaks };
   }
 
   function getRoofSpec(vol) {
@@ -1079,15 +1314,30 @@
     });
   }
 
-  function sliceVolumeWithPlane(vol, plane, useGross, projDepth = 18) {
-    const basis = getPlaneBasis(plane);
+  function _sliceVolumeOnSegment(vol, seg, useGross, projDepth = 18) {
+    const basis = seg.basis;
+    const sOrigin = seg.sOrigin || 0;
+    const locMin = seg.sMin === -Infinity ? -Infinity : (seg.sMin - sOrigin);
+    const locMax = seg.sMax === Infinity ? Infinity : (seg.sMax - sOrigin);
+
     const dims = getEffectiveDims(vol, useGross);
     const roof = getRoofSpec(vol);
     const apexRise = getRoofApexRise(dims, roof);
     const wallCut = intersectExpandedRectWithPlane(vol, dims.w, dims.d, basis);
 
-    const isCut = wallCut.isCut;
-    const isProjected = !isCut && wallCut.maxDepth > 0 && wallCut.minDepth <= projDepth;
+    let isCut = false;
+    let cMin = 0, cMax = 0;
+    if (wallCut.isCut) {
+      const rawMin = Math.min(...wallCut.cutS);
+      const rawMax = Math.max(...wallCut.cutS);
+      cMin = Math.max(rawMin, locMin);
+      cMax = Math.min(rawMax, locMax);
+      if (cMax - cMin > 0.08) isCut = true;
+    }
+
+    const projMinLoc = Math.max(wallCut.minSAll, locMin);
+    const projMaxLoc = Math.min(wallCut.maxSAll, locMax);
+    const isProjected = !isCut && wallCut.maxDepth > 0 && wallCut.minDepth <= projDepth && (projMaxLoc - projMinLoc) > 0.25;
 
     if (!isCut && !isProjected) {
       return null;
@@ -1098,19 +1348,30 @@
     const zTop = vol.zBase + dims.totalHeight;
 
     if (!isCut) {
-      const wallRoofPts = buildProjectedRoofSilhouette(vol, dims, roof, zTop, basis, 0);
-      const roofCapPts = roof.overhang > 0.01
+      const rawWallRoofPts = buildProjectedRoofSilhouette(vol, dims, roof, zTop, basis, 0)
+        .filter(p => p.s >= locMin - 0.5 && p.s <= locMax + 0.5)
+        .map(p => ({ s: Math.max(locMin, Math.min(locMax, p.s)) + sOrigin, z: p.z }));
+      const wallRoofPts = rawWallRoofPts.length >= 2
+        ? rawWallRoofPts
+        : [{ s: projMinLoc + sOrigin, z: zTop }, { s: projMaxLoc + sOrigin, z: zTop }];
+      const rawCapPts = roof.overhang > 0.01
         ? buildProjectedRoofSilhouette(vol, dims, roof, zTop, basis, roof.overhang)
+          .filter(p => p.s >= locMin - 0.5 && p.s <= locMax + 0.5)
+          .map(p => ({ s: Math.max(locMin, Math.min(locMax, p.s)) + sOrigin, z: p.z }))
         : wallRoofPts;
+      const roofCapPts = rawCapPts.length >= 2 ? rawCapPts : wallRoofPts;
       const zPeak = Math.max(zTop + apexRise, ...wallRoofPts.map(p => p.z));
-      const sMid = (wallCut.minSAll + wallCut.maxSAll) * 0.5;
+      const sMinOut = projMinLoc + sOrigin;
+      const sMaxOut = projMaxLoc + sOrigin;
+      const sMid = (sMinOut + sMaxOut) * 0.5;
       const midPt = wallRoofPts.reduce((best, pt) => Math.abs(pt.s - sMid) < Math.abs(best.s - sMid) ? pt : best, wallRoofPts[0]);
       return {
         vol,
         roof,
         kind: 'projected',
-        sMin: wallCut.minSAll,
-        sMax: wallCut.maxSAll,
+        segIdx: seg.idx,
+        sMin: sMinOut,
+        sMax: sMaxOut,
         sRoofMin: roofCapPts[0].s,
         sRoofMax: roofCapPts[roofCapPts.length - 1].s,
         zBase,
@@ -1127,18 +1388,20 @@
       };
     }
 
-    const sMin = Math.min(...wallCut.cutS);
-    const sMax = Math.max(...wallCut.cutS);
+    const sMin = cMin + sOrigin;
+    const sMax = cMax + sOrigin;
 
-    // Cut roof cap span including overhang
-    let sRoofMin = sMin, sRoofMax = sMax;
+    // Cut roof cap span including overhang, clipped to active segment
+    let cRoofMin = cMin, cRoofMax = cMax;
     if (roof.overhang > 0.01) {
       const capCut = intersectExpandedRectWithPlane(vol, dims.w + 2 * roof.overhang, dims.d + 2 * roof.overhang, basis);
       if (capCut.isCut) {
-        sRoofMin = Math.min(...capCut.cutS);
-        sRoofMax = Math.max(...capCut.cutS);
+        cRoofMin = Math.max(Math.min(...capCut.cutS), locMin);
+        cRoofMax = Math.min(Math.max(...capCut.cutS), locMax);
       }
     }
+    const sRoofMin = cRoofMin + sOrigin;
+    const sRoofMax = cRoofMax + sOrigin;
 
     // Parametric local coords along the cut line (depth === 0)
     const c = Math.cos(vol.rot || 0);
@@ -1175,26 +1438,26 @@
       for (const sv of ptsS) {
         if (!out.length || sv - out[out.length - 1].s > 1e-4) {
           const z = zTop + getRoofRiseAtLocal(lx0 + sv * dlx, ly0 + sv * dly, dims.w, dims.d, roof);
-          out.push({ s: sv, z });
+          out.push({ s: sv + sOrigin, z });
         }
       }
       return out;
     };
 
-    const wallRoofPts = sampleSpan(sMin, sMax);
-    const roofCapPts = roof.overhang > 0.01 ? sampleSpan(sRoofMin, sRoofMax) : wallRoofPts;
-    const sMid = (sMin + sMax) * 0.5;
-    const zRoofMid = zTop + getRoofRiseAtLocal(lx0 + sMid * dlx, ly0 + sMid * dly, dims.w, dims.d, roof);
+    const wallRoofPts = sampleSpan(cMin, cMax);
+    const roofCapPts = roof.overhang > 0.01 ? sampleSpan(cRoofMin, cRoofMax) : wallRoofPts;
+    const cMid = (cMin + cMax) * 0.5;
+    const zRoofMid = zTop + getRoofRiseAtLocal(lx0 + cMid * dlx, ly0 + cMid * dly, dims.w, dims.d, roof);
     const zPeak = Math.max(zTop, ...wallRoofPts.map(p => p.z));
 
-    const segLen = sMax - sMin;
+    const segLen = cMax - cMin;
     const steps = Math.max(8, Math.min(80, Math.ceil(segLen / 0.15)));
     const samples = [];
     for (let i = 0; i <= steps; i++) {
-      const s = sMin + segLen * (i / steps);
-      const wx = basis.cx + s * basis.tx;
-      const wy = basis.cy + s * basis.ty;
-      samples.push({ s, gz: getGroundZ(wx, wy), mask: getEarthworkMaskAt(wx, wy, vol) });
+      const ds = cMin + segLen * (i / steps);
+      const wx = basis.cx + ds * basis.tx;
+      const wy = basis.cy + ds * basis.ty;
+      samples.push({ s: ds + sOrigin, gz: getGroundZ(wx, wy), mask: getEarthworkMaskAt(wx, wy, vol) });
     }
 
     // Build exact 2D polygons where terrain > zBase (Cut) and terrain < zBase (Fill), respecting overlap/post/slab masks
@@ -1205,6 +1468,7 @@
       vol,
       roof,
       kind: 'cut',
+      segIdx: seg.idx,
       sMin,
       sMax,
       sRoofMin,
@@ -1221,6 +1485,21 @@
       cutPolys,
       fillPolys
     };
+  }
+
+  function sliceVolumeWithPlaneSegments(vol, plane, useGross, projDepth = 18) {
+    const info = getPlaneSegments(plane);
+    const out = [];
+    for (const seg of info.segments) {
+      const sl = _sliceVolumeOnSegment(vol, seg, useGross, projDepth);
+      if (sl) out.push(sl);
+    }
+    return out;
+  }
+
+  function sliceVolumeWithPlane(vol, plane, useGross, projDepth = 18) {
+    const arr = sliceVolumeWithPlaneSegments(vol, plane, useGross, projDepth);
+    return arr[0] || null;
   }
 
   function extractVerticalDiffPolys(samples, zBase, sign) {
@@ -1277,26 +1556,42 @@
     return polys;
   }
 
-  function sliceContextBuilding(bldg, plane, projDepth = 20) {
-    if (!bldg.fp || bldg.fp.length < 3) return null;
-    const basis = getPlaneBasis(plane);
-    let minS = Infinity, maxS = -Infinity, minD = Infinity, maxD = -Infinity;
-    for (const pt of bldg.fp) {
-      const lp = worldToPlane(pt[0], pt[1], basis);
-      if (lp.s < minS) minS = lp.s;
-      if (lp.s > maxS) maxS = lp.s;
-      if (lp.depth < minD) minD = lp.depth;
-      if (lp.depth > maxD) maxD = lp.depth;
+  function sliceContextBuildingSegments(bldg, plane, projDepth = 20) {
+    if (!bldg.fp || bldg.fp.length < 3) return [];
+    const info = getPlaneSegments(plane);
+    const out = [];
+    for (const seg of info.segments) {
+      const basis = seg.basis;
+      const sOrigin = seg.sOrigin || 0;
+      let minS = Infinity, maxS = -Infinity, minD = Infinity, maxD = -Infinity;
+      for (const pt of bldg.fp) {
+        const dx = pt[0] - basis.cx, dy = pt[1] - basis.cy;
+        const s = dx * basis.tx + dy * basis.ty + sOrigin;
+        const depth = dx * basis.vx + dy * basis.vy;
+        if (s < minS) minS = s;
+        if (s > maxS) maxS = s;
+        if (depth < minD) minD = depth;
+        if (depth > maxD) maxD = depth;
+      }
+      if (maxD < 0 || minD > projDepth) continue;
+      const cMin = Math.max(minS, seg.sMin);
+      const cMax = Math.min(maxS, seg.sMax);
+      if (cMax - cMin < 0.2) continue;
+      const isCut = minD <= 0 && maxD >= 0;
+      out.push({
+        sMin: cMin,
+        sMax: cMax,
+        minZ: bldg.minZ,
+        maxZ: bldg.maxZ,
+        isCut
+      });
     }
-    if (maxD < 0 || minD > projDepth) return null;
-    const isCut = minD <= 0 && maxD >= 0;
-    return {
-      sMin: minS,
-      sMax: maxS,
-      minZ: bldg.minZ,
-      maxZ: bldg.maxZ,
-      isCut
-    };
+    return out;
+  }
+
+  function sliceContextBuilding(bldg, plane, projDepth = 20) {
+    const arr = sliceContextBuildingSegments(bldg, plane, projDepth);
+    return arr[0] || null;
   }
 
   function getGeneratedContours(interval = 2) {
@@ -1436,12 +1731,15 @@
     computeEarthwork,
     computeTerraceLayout,
     evalTerrainModZ,
+    getPlaneSegments,
     getPlaneBasis,
     worldToPlane,
     planeToWorld,
     sliceTerrainAlongPlane,
     sliceVolumeWithPlane,
+    sliceVolumeWithPlaneSegments,
     sliceContextBuilding,
+    sliceContextBuildingSegments,
     getGeneratedContours
   };
 })();

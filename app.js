@@ -17,12 +17,59 @@
     return {
       id: 'sec-A',
       name: 'A',
+      kind: 'straight',
       cx: -2,
       cy: -22,
       angleDeg: 22,
       flipped: false,
       enabled: true,
-      projDepth: 18
+      projDepth: 18,
+      breaks: [],
+      offsets: [0],
+      points: null
+    };
+  }
+
+  function normalizePlane(raw) {
+    const def = createDefaultPlane();
+    const kind = (raw && (raw.kind === 'offset' || raw.kind === 'aligned')) ? raw.kind : 'straight';
+    const cx = raw && Number.isFinite(Number(raw.cx)) ? Math.round(Number(raw.cx) * 100) / 100 : def.cx;
+    const cy = raw && Number.isFinite(Number(raw.cy)) ? Math.round(Number(raw.cy) * 100) / 100 : def.cy;
+    const angleDeg = raw && Number.isFinite(Number(raw.angleDeg)) ? Math.round(Number(raw.angleDeg) * 10) / 10 : def.angleDeg;
+    let breaks = [];
+    let offsets = [0];
+    if (kind === 'offset') {
+      breaks = Array.isArray(raw && raw.breaks) && raw.breaks.length
+        ? raw.breaks.map(Number).filter(Number.isFinite).map(v => Math.round(v * 100) / 100).sort((a, b) => a - b)
+        : [0];
+      offsets = [];
+      for (let i = 0; i < breaks.length + 1; i++) {
+        const val = Array.isArray(raw && raw.offsets) && Number.isFinite(Number(raw.offsets[i]))
+          ? Math.round(Number(raw.offsets[i]) * 100) / 100
+          : (i * 12);
+        offsets.push(val);
+      }
+    }
+    let points = null;
+    if (kind === 'aligned' && Array.isArray(raw && raw.points) && raw.points.length >= 3) {
+      points = raw.points.map(p => ({
+        x: Math.round((Number(p && p.x) || 0) * 100) / 100,
+        y: Math.round((Number(p && p.y) || 0) * 100) / 100
+      }));
+    }
+    return {
+      id: (raw && raw.id) ? String(raw.id) : ('sec-' + Date.now() + '-' + Math.random().toString(36).slice(2, 4)),
+      name: (raw && raw.name) ? String(raw.name) : 'A',
+      kind: (kind === 'aligned' && (!points || points.length < 3)) ? 'straight' : kind,
+      cx,
+      cy,
+      angleDeg,
+      flipped: !!(raw && raw.flipped),
+      enabled: raw && raw.enabled !== undefined ? !!raw.enabled : true,
+      projDepth: raw && Number.isFinite(Number(raw.projDepth)) ? Math.max(2, Math.min(80, Number(raw.projDepth))) : 18,
+      breaks,
+      offsets,
+      points
     };
   }
 
@@ -58,6 +105,7 @@
       waterways: [],
       waterNodes: [],
       terrainDrawShape: 'rect',
+      sectionDrawMode: 'straight',
       treeDrawKind: 'canopy',
       treeDrawRadius: 3.4,
       waterDrawMode: 'line',
@@ -69,6 +117,7 @@
       objectOpacity: 0.72,
       inputMode: 'auto',
       view3dProjection: 'perspective',
+      view3dDisplayMode: 'shaded',
       refImages: [],
       refImagesVisible: true,
       refImagesToolbarOpen: false,
@@ -263,6 +312,7 @@
       objectOpacity: Math.round(rawOp * 100) / 100,
       inputMode: ['auto', 'trackpad', 'mouse'].includes(s.inputMode) ? s.inputMode : 'auto',
       view3dProjection: s.view3dProjection === 'parallel' ? 'parallel' : 'perspective',
+      view3dDisplayMode: s.view3dDisplayMode === 'arctic' ? 'arctic' : 'shaded',
       refImages: Array.isArray(s.refImages) ? s.refImages.map(normalizeRefImage) : [],
       refImagesVisible: s.refImagesVisible !== false,
       refImagesToolbarOpen: !!s.refImagesToolbarOpen,
@@ -275,7 +325,7 @@
       layers: layersMerged,
       layerColors: (s.layerColors && typeof s.layerColors === 'object') ? { ...s.layerColors } : {},
       keywords: Array.isArray(s.keywords) && s.keywords.length ? s.keywords : def.keywords,
-      planes: Array.isArray(s.planes) && s.planes.length ? s.planes : def.planes,
+      planes: Array.isArray(s.planes) && s.planes.length ? s.planes.map(normalizePlane) : def.planes,
       volumes: Array.isArray(s.volumes) ? s.volumes.map(normalizeVolume) : [],
       customSpaces: Array.isArray(s.customSpaces) ? s.customSpaces.map(normalizeVolume) : [],
       selectedIds: Array.isArray(s.selectedIds) ? s.selectedIds : [],
@@ -292,6 +342,7 @@
       waterways: Array.isArray(s.waterways) ? s.waterways.map(w => siteTools.normalizeWaterway(w)) : [],
       waterNodes: Array.isArray(s.waterNodes) ? s.waterNodes.map(n => siteTools.normalizeWaterNode(n)) : [],
       terrainDrawShape: s.terrainDrawShape === 'poly' ? 'poly' : 'rect',
+      sectionDrawMode: ['offset', 'aligned'].includes(s.sectionDrawMode) ? s.sectionDrawMode : 'straight',
       treeDrawKind: ['canopy', 'conifer', 'palm', 'shrub'].includes(s.treeDrawKind) ? s.treeDrawKind : 'canopy',
       treeDrawRadius: Number.isFinite(Number(s.treeDrawRadius)) ? Math.max(0.5, Math.min(12, Number(s.treeDrawRadius))) : 3.4,
       waterDrawMode: s.waterDrawMode === 'node' ? 'node' : 'line',
@@ -2417,16 +2468,11 @@
     }
     if (used.has(code)) code = 'S' + (state.planes.length + 1);
     const id = 'sec-' + Date.now() + '-' + Math.random().toString(36).slice(2, 4);
-    const plane = {
+    const plane = normalizePlane({
+      ...raw,
       id,
-      name: (raw && raw.name) || code,
-      cx: raw && Number.isFinite(Number(raw.cx)) ? Math.round(Number(raw.cx) * 100) / 100 : 0,
-      cy: raw && Number.isFinite(Number(raw.cy)) ? Math.round(Number(raw.cy) * 100) / 100 : 0,
-      angleDeg: raw && Number.isFinite(Number(raw.angleDeg)) ? Math.round(Number(raw.angleDeg) * 10) / 10 : 22,
-      flipped: !!(raw && raw.flipped),
-      enabled: raw && raw.enabled !== undefined ? !!raw.enabled : true,
-      projDepth: raw && Number.isFinite(Number(raw.projDepth)) ? Number(raw.projDepth) : 18
-    };
+      name: (raw && raw.name) || code
+    });
     state.planes.push(plane);
     state.activePlaneId = plane.id;
     state.selectedIds = [];
@@ -2434,14 +2480,193 @@
     state.multiSelected = emptyMultiSelected();
     refreshAll({ forceSidebar: true });
     sectionView.fitSection();
-    toast(`Created Section ${plane.name}–${plane.name}'`);
+    const kindLbl = plane.kind === 'offset' ? ' (Offset)' : (plane.kind === 'aligned' ? ' (Aligned)' : '');
+    toast(`Created Section ${plane.name}–${plane.name}'${kindLbl}`);
     return plane;
+  }
+
+  function convertActivePlaneKind(newKind) {
+    const p = getActivePlane();
+    if (!p || !['straight', 'offset', 'aligned'].includes(newKind)) return null;
+    if ((p.kind || 'straight') === newKind) return p;
+    pushUndo();
+    const rad0 = (p.angleDeg || 0) * Math.PI / 180;
+    const tx0 = Math.cos(rad0), ty0 = Math.sin(rad0);
+    const vx0 = -ty0, vy0 = tx0;
+
+    if (newKind === 'straight') {
+      p.kind = 'straight';
+      p.breaks = [];
+      p.offsets = [0];
+      p.points = null;
+    } else if (newKind === 'offset') {
+      p.kind = 'offset';
+      if (!Array.isArray(p.breaks) || !p.breaks.length) {
+        p.breaks = [0];
+        p.offsets = [0, 12];
+      }
+      p.points = null;
+    } else if (newKind === 'aligned') {
+      const info = eng.getPlaneSegments(p);
+      let pts = [];
+      if (info.kind === 'offset' && info.polylineWorld.length >= 4) {
+        pts = info.polylineWorld.map(q => ({ x: Math.round(q.x * 100) / 100, y: Math.round(q.y * 100) / 100 }));
+        if (p.flipped) pts.reverse();
+      } else {
+        const half = 45;
+        pts = [
+          { x: Math.round((p.cx - half * tx0) * 100) / 100, y: Math.round((p.cy - half * ty0) * 100) / 100 },
+          { x: Math.round((p.cx + 10 * vx0) * 100) / 100, y: Math.round((p.cy + 10 * vy0) * 100) / 100 },
+          { x: Math.round((p.cx + half * tx0) * 100) / 100, y: Math.round((p.cy + half * ty0) * 100) / 100 }
+        ];
+      }
+      p.kind = 'aligned';
+      p.points = pts;
+      p.breaks = [];
+      p.offsets = [0];
+    }
+    refreshAll({ forceSidebar: true });
+    sectionView.fitSection();
+    toast(`Section ${p.name}–${p.name}' switched to ${newKind}`);
+    return p;
+  }
+
+  function addOffsetJogToActivePlane() {
+    const p = getActivePlane();
+    if (!p) return null;
+    if (p.kind !== 'offset') {
+      return convertActivePlaneKind('offset');
+    }
+    pushUndo();
+    const breaks = (Array.isArray(p.breaks) ? p.breaks.slice() : [0]).sort((a, b) => a - b);
+    const offsets = Array.isArray(p.offsets) ? p.offsets.slice() : [0, 12];
+    const lastB = breaks.length ? breaks[breaks.length - 1] : 0;
+    const newB = Math.round((lastB + 15) * 10) / 10;
+    const lastOff = offsets.length ? offsets[offsets.length - 1] : 0;
+    breaks.push(newB);
+    offsets.push(Math.round((lastOff + 10) * 10) / 10);
+    p.breaks = breaks;
+    p.offsets = offsets;
+    refreshAll({ forceSidebar: true });
+    toast(`Added offset jog at s = ${newB} m`);
+    return p;
+  }
+
+  function removeOffsetJogFromActivePlane(breakIdx) {
+    const p = getActivePlane();
+    if (!p || p.kind !== 'offset') return null;
+    pushUndo();
+    const breaks = (Array.isArray(p.breaks) ? p.breaks.slice() : []);
+    const offsets = (Array.isArray(p.offsets) ? p.offsets.slice() : []);
+    const idx = Math.max(0, Math.min(breaks.length - 1, Number(breakIdx) || 0));
+    breaks.splice(idx, 1);
+    offsets.splice(idx + 1, 1);
+    if (breaks.length === 0) {
+      p.kind = 'straight';
+      p.breaks = [];
+      p.offsets = [0];
+    } else {
+      p.breaks = breaks;
+      p.offsets = offsets;
+    }
+    refreshAll({ forceSidebar: true });
+    return p;
+  }
+
+  function addAlignedVertexToActivePlane(pt = null, insertIdx = null) {
+    let p = getActivePlane();
+    if (!p) return null;
+    if (p.kind !== 'aligned' || !Array.isArray(p.points) || p.points.length < 3) {
+      p = convertActivePlaneKind('aligned');
+      if (!pt) return p;
+    }
+    pushUndo();
+    const pts = p.points.map(q => ({ ...q }));
+    if (pt && Number.isFinite(Number(pt.x)) && Number.isFinite(Number(pt.y))) {
+      const idx = (Number.isInteger(insertIdx) && insertIdx >= 1 && insertIdx <= pts.length) ? insertIdx : (pts.length - 1);
+      pts.splice(idx, 0, { x: Math.round(pt.x * 100) / 100, y: Math.round(pt.y * 100) / 100 });
+    } else {
+      let bestIdx = 0, bestLen = -1;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const l = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (l > bestLen) { bestLen = l; bestIdx = i; }
+      }
+      const a = pts[bestIdx], b = pts[bestIdx + 1];
+      pts.splice(bestIdx + 1, 0, {
+        x: Math.round(((a.x + b.x) * 0.5) * 100) / 100,
+        y: Math.round(((a.y + b.y) * 0.5) * 100) / 100
+      });
+    }
+    p.points = pts;
+    const sum = pts.reduce((acc, q) => ({ x: acc.x + q.x, y: acc.y + q.y }), { x: 0, y: 0 });
+    p.cx = Math.round((sum.x / pts.length) * 100) / 100;
+    p.cy = Math.round((sum.y / pts.length) * 100) / 100;
+    refreshAll({ forceSidebar: true });
+    toast(`Added bend vertex (${pts.length} points)`);
+    return p;
+  }
+
+  function removeAlignedVertexFromActivePlane(idx) {
+    const p = getActivePlane();
+    if (!p || p.kind !== 'aligned' || !Array.isArray(p.points)) return null;
+    if (p.points.length <= 2) return null;
+    pushUndo();
+    const pts = p.points.map(q => ({ ...q }));
+    const rmIdx = Math.max(0, Math.min(pts.length - 1, Number(idx) || 0));
+    pts.splice(rmIdx, 1);
+    if (pts.length < 3) {
+      const a = pts[0], b = pts[1] || a;
+      p.kind = 'straight';
+      p.cx = Math.round(((a.x + b.x) * 0.5) * 100) / 100;
+      p.cy = Math.round(((a.y + b.y) * 0.5) * 100) / 100;
+      p.angleDeg = Math.round(Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI * 10) / 10;
+      p.points = null;
+    } else {
+      p.points = pts;
+      const sum = pts.reduce((acc, q) => ({ x: acc.x + q.x, y: acc.y + q.y }), { x: 0, y: 0 });
+      p.cx = Math.round((sum.x / pts.length) * 100) / 100;
+      p.cy = Math.round((sum.y / pts.length) * 100) / 100;
+    }
+    refreshAll({ forceSidebar: true });
+    return p;
   }
 
   function updateActivePlane(patch, opts = {}) {
     const p = getActivePlane();
     if (!p) return;
+    if (p.kind === 'aligned' && Array.isArray(p.points) && !patch.points) {
+      const nextCx = patch.cx !== undefined ? Number(patch.cx) : p.cx;
+      const nextCy = patch.cy !== undefined ? Number(patch.cy) : p.cy;
+      let pts = p.points.map(q => ({ x: q.x, y: q.y }));
+      if (patch.cx !== undefined || patch.cy !== undefined) {
+        const dx = nextCx - p.cx, dy = nextCy - p.cy;
+        pts = pts.map(q => ({ x: Math.round((q.x + dx) * 100) / 100, y: Math.round((q.y + dy) * 100) / 100 }));
+      }
+      if (patch.angleDeg !== undefined && Number.isFinite(Number(patch.angleDeg))) {
+        const dRad = (Number(patch.angleDeg) - (p.angleDeg || 0)) * Math.PI / 180;
+        const c = Math.cos(dRad), s = Math.sin(dRad);
+        pts = pts.map(q => {
+          const rx = q.x - nextCx, ry = q.y - nextCy;
+          return {
+            x: Math.round((nextCx + rx * c - ry * s) * 100) / 100,
+            y: Math.round((nextCy + rx * s + ry * c) * 100) / 100
+          };
+        });
+      }
+      p.points = pts;
+    }
     Object.assign(p, patch);
+    if (Array.isArray(p.breaks)) {
+      // Keep breaks paired cleanly with offsets when updating offsets or breaks
+      const lenB = p.breaks.length;
+      if (!Array.isArray(p.offsets) || p.offsets.length !== lenB + 1) {
+        const nextOff = [];
+        for (let i = 0; i < lenB + 1; i++) {
+          nextOff.push(Array.isArray(p.offsets) && Number.isFinite(Number(p.offsets[i])) ? Number(p.offsets[i]) : i * 12);
+        }
+        p.offsets = nextOff;
+      }
+    }
     refreshAll(opts);
   }
 
@@ -2922,6 +3147,13 @@
     toast(next === 'parallel' ? '3D Parallel (Orthographic) View' : '3D Perspective View');
   }
 
+  function set3DDisplayMode(mode) {
+    const next = mode === 'arctic' ? 'arctic' : 'shaded';
+    state.view3dDisplayMode = next;
+    refreshAll();
+    toast(next === 'arctic' ? 'Arctic Clay 3D Mode' : 'Shaded 3D Mode');
+  }
+
   // ==================== CASE-STUDY REFERENCE IMAGES ====================
   let _pendingImportImgView = 'plan';
 
@@ -3265,7 +3497,7 @@
       if (!snap) return null;
       const proj = state.view3dProjection === 'parallel' ? 'Parallel' : 'Persp';
       const name = (customName || '').trim() || `3D ${proj} #${list.length + 1}`;
-      entry = { id, name, ...snap };
+      entry = { id, name, displayMode: state.view3dDisplayMode || 'shaded', ...snap };
     } else if (kind === 'section') {
       const pl = getActivePlane();
       if (!pl) return null;
@@ -3315,7 +3547,9 @@
       schedulePersistAuto();
     } else if (kind === 'view3d') {
       state.view3dProjection = entry.projection === 'parallel' ? 'parallel' : 'perspective';
+      if (entry.displayMode) state.view3dDisplayMode = entry.displayMode === 'arctic' ? 'arctic' : 'shaded';
       if (view3D && view3D.applyCameraSnapshot) view3D.applyCameraSnapshot(entry);
+      if (view3D && view3D.syncFromState) view3D.syncFromState();
       updateTopBarMetrics();
       schedulePersistAuto();
     } else if (kind === 'section') {
@@ -3922,6 +4156,11 @@
     updateVolumesBatch,
     addSectionPlane,
     updateActivePlane,
+    convertActivePlaneKind,
+    addOffsetJogToActivePlane,
+    removeOffsetJogFromActivePlane,
+    addAlignedVertexToActivePlane,
+    removeAlignedVertexFromActivePlane,
     addDimension,
     addSectionDimension,
     updateDimension,
@@ -3984,6 +4223,7 @@
     updateWaterwaysBatch,
     updateWaterNodesBatch,
     set3DProjection,
+    set3DDisplayMode,
     saveViewportView,
     applyViewportView,
     openInlineTextEditor,
@@ -4172,6 +4412,8 @@
       proj3dBtn.textContent = isPar ? 'Parallel' : 'Persp';
     }
     document.getElementById('btn3dTranslucent').classList.toggle('active', !!state.layers.translucentTerrain);
+    const arcticBtn = document.getElementById('btn3dArcticToggle');
+    if (arcticBtn) arcticBtn.classList.toggle('active', state.view3dDisplayMode === 'arctic');
 
     const snapEnabled = state.layers.snap !== false;
     const snapBtn = document.getElementById('btnToggleSnap');
@@ -4202,8 +4444,18 @@
 
     const drawBar = document.getElementById('planDrawBar');
     if (drawBar) {
-      const isDraw = state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab' || state.tool === 'canopy' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
+      const isDraw = state.tool === 'section' || state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab' || state.tool === 'canopy' || state.tool === 'ramp' || state.tool === 'stair' || state.tool === 'water' || state.tool === 'tree';
       drawBar.style.display = isDraw ? 'inline-flex' : 'none';
+      const secCtrl = document.getElementById('sectionDrawControls');
+      if (secCtrl) {
+        secCtrl.style.display = state.tool === 'section' ? 'inline-flex' : 'none';
+        const secSw = document.getElementById('sectionTypeSwitch');
+        if (secSw) {
+          secSw.querySelectorAll('.seg-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.smode === (state.sectionDrawMode || 'straight'));
+          });
+        }
+      }
       const shapeSw = document.getElementById('terrainShapeSwitch');
       if (shapeSw) {
         shapeSw.style.display = (state.tool === 'terrain' || state.tool === 'terrace' || state.tool === 'slab' || state.tool === 'canopy') ? 'inline-flex' : 'none';
@@ -4241,7 +4493,14 @@
       }
       const hint = document.getElementById('planDrawHint');
       if (hint) {
-        if (state.tool === 'terrace') {
+        if (state.tool === 'section') {
+          const sm = state.sectionDrawMode || 'straight';
+          hint.textContent = sm === 'aligned'
+            ? 'Click 3+ vertices along bend path · Double-click or Enter to finish'
+            : (sm === 'offset'
+              ? 'Drag start to end on Plan to place stepped offset section'
+              : 'Drag start to end on Plan to place straight section');
+        } else if (state.tool === 'terrace') {
           hint.textContent = state.terrainDrawShape === 'poly'
             ? 'Click terrace boundary corners · Double-click to step'
             : 'Drag rectangle on Plan to generate stepped contour terraces';
@@ -4417,7 +4676,15 @@
     const active = getActivePlane();
     const titleEl = document.getElementById('secHudTitle');
     if (active) {
-      titleEl.textContent = `Section ${active.name}–${active.name}' (${Math.round(active.angleDeg)}°)`;
+      if (active.kind === 'offset') {
+        const segN = Math.max(2, (active.offsets || []).length);
+        titleEl.textContent = `Section ${active.name}–${active.name}' · Offset (${segN} segs)`;
+      } else if (active.kind === 'aligned') {
+        const bendN = Math.max(1, ((active.points || []).length - 2));
+        titleEl.textContent = `Section ${active.name}–${active.name}' · Aligned (${bendN} bend${bendN === 1 ? '' : 's'})`;
+      } else {
+        titleEl.textContent = `Section ${active.name}–${active.name}' (${Math.round(active.angleDeg)}°)`;
+      }
     }
     const secSig = `${state.activePlaneId}|${state.planes.map(p => `${p.id}:${p.name}`).join(',')}`;
     if (_lastSecHudSig === secSig) return;
@@ -5783,13 +6050,140 @@
     });
   }
 
+  function _buildSectionModeInspectorHtml(plane, pfx = 'sel') {
+    const kind = plane.kind || 'straight';
+    let detailHtml = '';
+    if (kind === 'offset') {
+      const breaks = Array.isArray(plane.breaks) ? plane.breaks : [0];
+      const offsets = Array.isArray(plane.offsets) ? plane.offsets : [0, 12];
+      const segRows = offsets.map((off, i) => `
+        <div class="row-between" style="gap:4px;margin-bottom:3px;font-size:10.5px;">
+          <span style="min-width:52px;color:var(--ink-muted);">Seg ${i + 1} Off</span>
+          <input type="number" class="${pfx}-sec-off" data-oidx="${i}" step="1" value="${Number(off).toFixed(1)}" style="width:62px;padding:2px 4px;font-size:10.5px;" />
+          ${i < breaks.length
+            ? `<span style="color:var(--ink-muted);font-size:10px;">@s</span>
+               <input type="number" class="${pfx}-sec-brk" data-bidx="${i}" step="1" value="${Number(breaks[i]).toFixed(1)}" style="width:56px;padding:2px 4px;font-size:10.5px;" />
+               <button type="button" class="btn subtle danger ${pfx}-sec-rmbrk" data-bidx="${i}" style="padding:1px 5px;font-size:10px;" title="Remove jog ${i + 1}">×</button>`
+            : '<span style="flex:1;font-size:10px;color:var(--ink-muted);text-align:right;">end</span>'}
+        </div>
+      `).join('');
+      detailHtml = `
+        <div class="field" style="border-top:1px solid var(--border);padding-top:6px;">
+          <div class="row-between" style="margin-bottom:4px;">
+            <label style="margin:0;">Offset Jogs (${breaks.length})</label>
+            <button type="button" class="btn" id="${pfx}AddOffsetJog" style="padding:2px 7px;font-size:10px;">+ Add Offset Jog</button>
+          </div>
+          ${segRows}
+        </div>
+      `;
+    } else if (kind === 'aligned') {
+      const pts = Array.isArray(plane.points) ? plane.points : [];
+      const info = eng.getPlaneSegments(plane);
+      const breakByVert = new Map();
+      for (const br of (info.breaks || [])) {
+        if (Number.isInteger(br.vertIdx)) breakByVert.set(br.vertIdx, br);
+      }
+      const ptRows = pts.map((pt, i) => {
+        const br = breakByVert.get(i);
+        return `
+          <div class="row-between" style="gap:4px;margin-bottom:3px;font-size:10.5px;">
+            <span style="min-width:24px;font-family:var(--mono);color:var(--ink-muted);">P${i + 1}</span>
+            <input type="number" class="${pfx}-sec-px" data-vidx="${i}" step="1" value="${Number(pt.x).toFixed(1)}" style="width:58px;padding:2px 4px;font-size:10.5px;" title="X (m)" />
+            <input type="number" class="${pfx}-sec-py" data-vidx="${i}" step="1" value="${Number(pt.y).toFixed(1)}" style="width:58px;padding:2px 4px;font-size:10.5px;" title="Y (m)" />
+            <span style="min-width:36px;font-size:9.5px;font-family:var(--mono);color:var(--ink-muted);text-align:right;">${br ? `${Math.round(Math.abs(br.deltaDeg))}°` : ''}</span>
+            ${pts.length > 2 ? `<button type="button" class="btn subtle danger ${pfx}-sec-rmv" data-vidx="${i}" style="padding:1px 5px;font-size:10px;" title="Remove vertex P${i + 1}">×</button>` : ''}
+          </div>
+        `;
+      }).join('');
+      detailHtml = `
+        <div class="field" style="border-top:1px solid var(--border);padding-top:6px;">
+          <div class="row-between" style="margin-bottom:4px;">
+            <label style="margin:0;">Aligned Vertices (${pts.length})</label>
+            <button type="button" class="btn" id="${pfx}AddAlignedVert" style="padding:2px 7px;font-size:10px;">+ Add Bend Vertex</button>
+          </div>
+          ${ptRows}
+        </div>
+      `;
+    }
+    return `
+      <div class="field">
+        <label>Section Geometry Type</label>
+        <div class="segmented" style="display:flex;">
+          <button type="button" class="seg-btn ${kind === 'straight' ? 'active' : ''}" data-${pfx}-skind="straight" style="flex:1;">Straight</button>
+          <button type="button" class="seg-btn ${kind === 'offset' ? 'active' : ''}" data-${pfx}-skind="offset" style="flex:1;">Offset</button>
+          <button type="button" class="seg-btn ${kind === 'aligned' ? 'active' : ''}" data-${pfx}-skind="aligned" style="flex:1;">Aligned</button>
+        </div>
+      </div>
+      ${detailHtml}
+    `;
+  }
+
+  function _bindSectionModeInspector(root, plane, pfx = 'sel') {
+    root.querySelectorAll(`[data-${pfx}-skind]`).forEach(btn => {
+      btn.addEventListener('click', () => convertActivePlaneKind(btn.dataset[`${pfx}Skind`]));
+    });
+    const addJogBtn = root.querySelector(`#${pfx}AddOffsetJog`);
+    if (addJogBtn) addJogBtn.addEventListener('click', () => addOffsetJogToActivePlane());
+    root.querySelectorAll(`.${pfx}-sec-off`).forEach(inp => {
+      inp.addEventListener('change', () => {
+        const idx = parseInt(inp.dataset.oidx, 10);
+        const cur = Array.isArray(plane.offsets) ? plane.offsets.slice() : [0, 12];
+        cur[idx] = Math.round((parseFloat(inp.value) || 0) * 100) / 100;
+        pushUndo();
+        updateActivePlane({ offsets: cur }, { forceSidebar: true });
+      });
+    });
+    root.querySelectorAll(`.${pfx}-sec-brk`).forEach(inp => {
+      inp.addEventListener('change', () => {
+        const idx = parseInt(inp.dataset.bidx, 10);
+        const brk = Array.isArray(plane.breaks) ? plane.breaks.slice() : [0];
+        const curOff = Array.isArray(plane.offsets) ? plane.offsets.slice() : [0, 12];
+        const tagged = brk.map((b, k) => ({ b: k === idx ? (parseFloat(inp.value) || 0) : b, idx: k }));
+        tagged.sort((a, b) => a.b - b.b);
+        const nextBrk = tagged.map(t => Math.round(t.b * 100) / 100);
+        pushUndo();
+        updateActivePlane({ breaks: nextBrk, offsets: curOff }, { forceSidebar: true });
+      });
+    });
+    root.querySelectorAll(`.${pfx}-sec-rmbrk`).forEach(btn => {
+      btn.addEventListener('click', () => removeOffsetJogFromActivePlane(parseInt(btn.dataset.bidx, 10)));
+    });
+    const addVertBtn = root.querySelector(`#${pfx}AddAlignedVert`);
+    if (addVertBtn) addVertBtn.addEventListener('click', () => addAlignedVertexToActivePlane());
+    const onVertEdit = (inp, axis) => {
+      const idx = parseInt(inp.dataset.vidx, 10);
+      const pts = (plane.points || []).map(q => ({ ...q }));
+      if (!pts[idx]) return;
+      pts[idx][axis] = Math.round((parseFloat(inp.value) || 0) * 100) / 100;
+      const sum = pts.reduce((acc, q) => ({ x: acc.x + q.x, y: acc.y + q.y }), { x: 0, y: 0 });
+      pushUndo();
+      updateActivePlane({
+        points: pts,
+        cx: Math.round((sum.x / pts.length) * 100) / 100,
+        cy: Math.round((sum.y / pts.length) * 100) / 100
+      }, { forceSidebar: true });
+    };
+    root.querySelectorAll(`.${pfx}-sec-px`).forEach(inp => inp.addEventListener('change', () => onVertEdit(inp, 'x')));
+    root.querySelectorAll(`.${pfx}-sec-py`).forEach(inp => inp.addEventListener('change', () => onVertEdit(inp, 'y')));
+    root.querySelectorAll(`.${pfx}-sec-rmv`).forEach(btn => {
+      btn.addEventListener('click', () => removeAlignedVertexFromActivePlane(parseInt(btn.dataset.vidx, 10)));
+    });
+  }
+
   function renderSelectedSectionPlane(body, plane) {
+    const kind = plane.kind || 'straight';
+    const noteTxt = kind === 'offset'
+      ? 'Drag diamond segment handles perpendicular to offset, square jog handles along cut, or endpoints to rotate.'
+      : (kind === 'aligned'
+        ? 'Drag blue bend vertices on Plan, double-click a segment to insert a bend, or drag the line to move.'
+        : 'Drag the center handle, endpoints, or dashed line on Plan while selected.');
     body.innerHTML = `
       <div class="panel-section">
         <div class="panel-title">
           <span>Section Plane ${escapeHtml(plane.name)}–${escapeHtml(plane.name)}'</span>
-          <span>Selected</span>
+          <span>${kind === 'offset' ? 'Offset' : (kind === 'aligned' ? 'Aligned' : 'Selected')}</span>
         </div>
+        ${_buildSectionModeInspectorHtml(plane, 'sel')}
         <label class="kw-check-row">
           <span class="kw-check-left"><input type="checkbox" id="selSecClipEnabled" ${plane.enabled ? 'checked' : ''} /><span>Enable 3D Clipping Plane</span></span>
         </label>
@@ -5810,10 +6204,11 @@
           <label>Projection Depth (m)</label>
           <input type="number" id="selSecDepth" step="2" min="2" max="80" value="${plane.projDepth || 18}" />
         </div>
-        <div class="note-box">Drag the center handle, endpoints, or dashed line on Plan while selected. Click Done (or Esc / canvas) to send behind bubbles.</div>
+        <div class="note-box">${noteTxt} Click Done (or Esc / canvas) to send behind bubbles.</div>
         <button class="btn" id="btnDoneSectionEdit">Done Editing Section</button>
       </div>
     `;
+    _bindSectionModeInspector(body, plane, 'sel');
     document.getElementById('selSecClipEnabled').addEventListener('change', (e) => {
       updateActivePlane({ enabled: e.target.checked });
     });
@@ -7615,7 +8010,7 @@
 
     const secPanel = document.createElement('div');
     secPanel.className = 'panel-section';
-    const optsHtml = state.planes.map(p => `<option value="${p.id}" ${p.id === plane.id ? 'selected' : ''}>Section ${p.name}–${p.name}'</option>`).join('');
+    const optsHtml = state.planes.map(p => `<option value="${p.id}" ${p.id === plane.id ? 'selected' : ''}>Section ${p.name}–${p.name}'${p.kind === 'offset' ? ' (Offset)' : (p.kind === 'aligned' ? ' (Aligned)' : '')}</option>`).join('');
     secPanel.innerHTML = `
       <div class="panel-title">Clipping Planes (Rhino-style)</div>
       <div class="row-between">
@@ -7623,6 +8018,7 @@
         <button class="btn" id="btnAddPlane">+ New</button>
         ${state.planes.length > 1 ? '<button class="btn danger" id="btnDelPlane">Del</button>' : ''}
       </div>
+      ${_buildSectionModeInspectorHtml(plane, 'tab')}
       <label class="kw-check-row">
         <span class="kw-check-left"><input type="checkbox" id="chkClipEnabled" ${plane.enabled ? 'checked' : ''} /><span>Enable 3D Clipping Plane</span></span>
       </label>
@@ -7648,6 +8044,7 @@
       </div>
     `;
     if (!qLayer) body.appendChild(secPanel);
+    if (!qLayer) _bindSectionModeInspector(secPanel, plane, 'tab');
 
     perfPanel.querySelectorAll('[data-rmode]').forEach(btn => {
       btn.addEventListener('click', () => setRenderMode(btn.dataset.rmode));
@@ -7668,11 +8065,7 @@
     const btnAddPlaneEl = secPanel.querySelector('#btnAddPlane');
     if (btnAddPlaneEl) {
       btnAddPlaneEl.addEventListener('click', () => {
-        const code = String.fromCharCode(65 + state.planes.length);
-        const id = 'sec-' + Date.now();
-        state.planes.push({
-          id,
-          name: code,
+        addSectionPlane({
           cx: 0,
           cy: -20,
           angleDeg: (plane.angleDeg + 90) % 180,
@@ -7680,9 +8073,6 @@
           enabled: true,
           projDepth: 18
         });
-        state.activePlaneId = id;
-        refreshAll({ forceSidebar: true });
-        sectionView.fitSection();
       });
     }
     const delBtn = secPanel.querySelector('#btnDelPlane');
@@ -8677,6 +9067,13 @@
       toast(view3D.boxSelectMode ? '3D Box Select ON (L→R Window / R→L Crossing)' : '3D Orbit Mode ON');
     });
   }
+  document.querySelectorAll('#sectionTypeSwitch .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.sectionDrawMode = ['offset', 'aligned'].includes(btn.dataset.smode) ? btn.dataset.smode : 'straight';
+      planView.secPolyDraft = [];
+      refreshAll();
+    });
+  });
   document.querySelectorAll('#terrainShapeSwitch .seg-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       state.terrainDrawShape = btn.dataset.shape === 'poly' ? 'poly' : 'rect';
@@ -8751,6 +9148,12 @@
     state.layers.translucentTerrain = !state.layers.translucentTerrain;
     refreshAll();
   });
+  const btn3dArctic = document.getElementById('btn3dArcticToggle');
+  if (btn3dArctic) {
+    btn3dArctic.addEventListener('click', () => {
+      set3DDisplayMode(state.view3dDisplayMode === 'arctic' ? 'shaded' : 'arctic');
+    });
+  }
 
   // Theme Toggle
   document.getElementById('btnTheme').addEventListener('click', () => {
@@ -9570,6 +9973,7 @@
     if (toolName !== 'line') planView.penDraft = null;
     planView.polyDraft = [];
     planView.waterDraft = [];
+    planView.secPolyDraft = [];
     view3D.dimDraft = null;
     sectionView.dimDraft = null;
     sectionView.lineDraft = null;
@@ -9646,6 +10050,10 @@
     else if (k === 'h') { setTool('water'); }
     else if (k === 'd') { setTool('dimension'); }
     else if (k === 'l') { setTool('line'); }
+    else if (k === 'a' && e.shiftKey) {
+      e.preventDefault();
+      set3DDisplayMode(state.view3dDisplayMode === 'arctic' ? 'shaded' : 'arctic');
+    }
     else if (k === 'a') { setTool('text'); }
     else if (k === 's' && e.shiftKey) {
       if (state.selectedIds.length === 1) {
@@ -9814,6 +10222,11 @@
     updatePlacedTree,
     deletePlacedTree,
     addSectionPlane,
+    convertActivePlaneKind,
+    addOffsetJogToActivePlane,
+    removeOffsetJogFromActivePlane,
+    addAlignedVertexToActivePlane,
+    removeAlignedVertexFromActivePlane,
     groupSelected,
     ungroupSelected,
     splitVolume,
@@ -9875,6 +10288,7 @@
     sendAnnotationBack,
     updateAnnotation,
     set3DProjection,
+    set3DDisplayMode,
     saveViewportView,
     applyViewportView,
     deleteViewportView,
